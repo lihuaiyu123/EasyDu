@@ -1,4 +1,6 @@
 use ab_glyph::{point, Font, FontRef, GlyphId, PxScale, ScaleFont};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::io::AsRawFd;
 use std::ptr;
@@ -76,6 +78,7 @@ impl MmapFont {
 pub struct FontSet {
     latin: MmapFont,
     cjk: Option<MmapFont>,
+    advance_cache: RefCell<HashMap<(char, u16), f32>>,
 }
 
 impl FontSet {
@@ -112,6 +115,7 @@ impl FontSet {
         Ok(Self {
             latin,
             cjk: cjk_font,
+            advance_cache: RefCell::new(HashMap::new()),
         })
     }
 
@@ -139,13 +143,27 @@ impl FontSet {
         }
     }
 
-    pub fn measure_text(&self, text: &str, size: f32) -> f32 {
+    #[inline]
+    pub fn char_advance(&self, ch: char, size: f32) -> f32 {
+        let key = (ch, (size * 10.0).round() as u16);
+        if let Some(&w) = self.advance_cache.borrow().get(&key) {
+            return w;
+        }
         let scale = PxScale::from(size);
+        let (font, gid) = self.pick_font_ref(ch);
+        let w = font.as_scaled(scale).h_advance(gid);
+        let mut cache = self.advance_cache.borrow_mut();
+        if cache.len() > 8192 {
+            cache.clear();
+        }
+        cache.insert(key, w);
+        w
+    }
+
+    pub fn measure_text(&self, text: &str, size: f32) -> f32 {
         let mut width = 0.0f32;
         for ch in text.chars() {
-            let (font, gid) = self.pick_font_ref(ch);
-            let scaled = font.as_scaled(scale);
-            width += scaled.h_advance(gid);
+            width += self.char_advance(ch, size);
         }
         width
     }
@@ -154,6 +172,28 @@ impl FontSet {
         let latin = self.latin.font_ref();
         let scaled = latin.as_scaled(PxScale::from(size));
         (scaled.ascent(), scaled.height() + scaled.line_gap())
+    }
+
+    /// Truncates text with `…` so it fits within `max_w`.
+    pub fn truncate_text(&self, text: &str, size: f32, max_w: f32) -> String {
+        if self.measure_text(text, size) <= max_w {
+            return text.to_string();
+        }
+        let ellipsis = "…";
+        let ellipsis_w = self.measure_text(ellipsis, size);
+        let limit = (max_w - ellipsis_w).max(0.0);
+        let mut out = String::new();
+        let mut w = 0.0f32;
+        for ch in text.chars() {
+            let cw = self.char_advance(ch, size);
+            if w + cw > limit {
+                break;
+            }
+            out.push(ch);
+            w += cw;
+        }
+        out.push_str(ellipsis);
+        out
     }
 }
 
@@ -280,41 +320,6 @@ impl Canvas {
         let draw_y = rect_y + ((rect_h as f32 - ascent * 1.15) * 0.5).round() as i32;
         self.draw_text_line(fonts, draw_x, draw_y, text, size, color);
     }
-
-    /// Draws wrapped bilingual text inside the given box.
-    pub fn draw_wrapped_text(
-        &mut self,
-        fonts: &FontSet,
-        x: i32,
-        y: i32,
-        max_width: i32,
-        max_height: i32,
-        text: &str,
-        size: f32,
-        line_height_mult: f32,
-        color: u8,
-    ) {
-        let max_w = max_width as f32;
-        let line_step = (size * line_height_mult).round() as i32;
-        let para_gap = (size * 0.45).round() as i32;
-        let mut cursor_y = y;
-
-        for paragraph in text.split('\n') {
-            if paragraph.is_empty() {
-                cursor_y += para_gap;
-                continue;
-            }
-            let lines = wrap_paragraph(fonts, paragraph, size, max_w);
-            for line in lines {
-                if cursor_y + size.round() as i32 > y + max_height {
-                    return;
-                }
-                self.draw_text_line(fonts, x, cursor_y, &line, size, color);
-                cursor_y += line_step;
-            }
-            cursor_y += para_gap;
-        }
-    }
 }
 
 fn is_break_before_cjk(ch: char) -> bool {
@@ -325,7 +330,10 @@ fn is_break_before_cjk(ch: char) -> bool {
 }
 
 /// Tokenizes text so English words wrap cleanly together while CJK wraps per character.
-fn wrap_paragraph(fonts: &FontSet, paragraph: &str, size: f32, max_w: f32) -> Vec<String> {
+pub fn wrap_paragraph_lines<F>(measure: F, paragraph: &str, max_w: f32) -> Vec<String>
+where
+    F: Fn(&str) -> f32,
+{
     let mut lines = Vec::new();
     let mut current = String::new();
     let mut current_w = 0.0f32;
@@ -345,7 +353,7 @@ fn wrap_paragraph(fonts: &FontSet, paragraph: &str, size: f32, max_w: f32) -> Ve
             }
         }
 
-        let token_w = fonts.measure_text(&token, size);
+        let token_w = measure(&token);
         if current.is_empty() && token.trim().is_empty() {
             continue;
         }
@@ -359,8 +367,10 @@ fn wrap_paragraph(fonts: &FontSet, paragraph: &str, size: f32, max_w: f32) -> Ve
         }
 
         if token_w > max_w && token.chars().count() > 1 {
+            let mut single = [0u8; 4];
             for t_ch in token.chars() {
-                let cw = fonts.measure_text(&t_ch.to_string(), size);
+                let s = t_ch.encode_utf8(&mut single);
+                let cw = measure(s);
                 if !current.is_empty() && current_w + cw > max_w {
                     lines.push(current.trim_end().to_string());
                     current.clear();

@@ -1,11 +1,17 @@
 mod app;
 mod display;
+mod epub;
 mod input;
+mod reader;
+mod state;
 
 use app::{App, UpdateResult};
 use display::canvas::{Canvas, FontSet};
 use display::fbink::Framebuffer;
+use epub::scan_books;
 use input::evdev::EvdevInput;
+use state::{AppState, DEFAULT_STATE_PATH};
+use std::path::PathBuf;
 
 const LATIN_FONTS: &[&str] = &[
     "/usr/java/lib/fonts/Bookerly-Regular.ttf",
@@ -18,6 +24,8 @@ const CJK_FONTS: &[&str] = &[
     "/usr/java/lib/fonts/STSongMedium.ttf",
 ];
 
+const BOOK_DIRS: &[&str] = &["/mnt/us/documents/books", "/mnt/us/documents"];
+
 fn run() -> Result<(), String> {
     let mut fb = Framebuffer::open()?;
     let width = fb.width();
@@ -27,8 +35,19 @@ fn run() -> Result<(), String> {
     let fonts = FontSet::from_system_paths(LATIN_FONTS, CJK_FONTS)?;
     let mut input = EvdevInput::open(width as i32, height as i32)?;
 
+    let state_path = PathBuf::from(DEFAULT_STATE_PATH);
+    let state = AppState::load(&state_path);
+    let books = scan_books(BOOK_DIRS);
+    eprintln!("[easydu] scanned {} EPUB book(s)", books.len());
+
     let mut canvas = Canvas::new(width, height);
-    let mut app = App::new(width as i32, height as i32);
+    let mut app = App::new(
+        width as i32,
+        height as i32,
+        books,
+        state,
+        Some(state_path),
+    );
 
     // Initial full flashing draw
     app.render(&mut canvas, &fonts);
@@ -36,7 +55,7 @@ fn run() -> Result<(), String> {
 
     loop {
         let ev = input.next_event()?;
-        match app.handle_event(ev) {
+        match app.handle_event(ev, Some(&fonts)) {
             UpdateResult::None => {}
             UpdateResult::Redraw { flashing } => {
                 app.render(&mut canvas, &fonts);
