@@ -1,0 +1,461 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputEvent {
+    Tap { x: i32, y: i32 },
+    /// 向左滑: 下一页
+    SwipeLeft,
+    /// 向右滑: 上一页
+    SwipeRight,
+    /// 上键 (KEY_PAGEUP = 104): 上一页 / 回退
+    KeyPrevPage,
+    /// 下键 (KEY_PAGEDOWN = 109): 下一页
+    KeyNextPage,
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::InputEvent;
+    use std::collections::VecDeque;
+    use std::ffi::CStr;
+    use std::fs::{File, OpenOptions};
+    use std::io::Read;
+    use std::mem;
+    use std::os::unix::io::AsRawFd;
+
+    const EV_SYN: u16 = 0x00;
+    const EV_KEY: u16 = 0x01;
+    const EV_ABS: u16 = 0x03;
+
+    const KEY_PAGEUP: u16 = 104;
+    const KEY_PAGEDOWN: u16 = 109;
+    const BTN_TOUCH: u16 = 330;
+
+    const ABS_MT_SLOT: u16 = 0x2f;
+    const ABS_MT_POSITION_X: u16 = 0x35;
+    const ABS_MT_POSITION_Y: u16 = 0x36;
+    const ABS_MT_TRACKING_ID: u16 = 0x39;
+
+    const MAX_SLOTS: usize = 10;
+    const SWIPE_MIN_PX: i32 = 80;
+
+    const IOC_WRITE: libc::c_ulong = 1;
+    const IOC_READ: libc::c_ulong = 2;
+
+    const fn ioc(dir: libc::c_ulong, ty: u8, nr: u8, size: usize) -> libc::c_ulong {
+        (dir << 30)
+            | ((size as libc::c_ulong) << 16)
+            | ((ty as libc::c_ulong) << 8)
+            | (nr as libc::c_ulong)
+    }
+
+    const fn eviocgname(len: usize) -> libc::c_ulong {
+        ioc(IOC_READ, b'E', 0x06, len)
+    }
+
+    const fn eviocgbit(ev: u8, len: usize) -> libc::c_ulong {
+        ioc(IOC_READ, b'E', 0x20 + ev, len)
+    }
+
+    const fn eviocgabs(axis: u8) -> libc::c_ulong {
+        ioc(IOC_READ, b'E', 0x40 + axis, mem::size_of::<InputAbsInfo>())
+    }
+
+    const fn eviocgrab() -> libc::c_ulong {
+        ioc(IOC_WRITE, b'E', 0x90, mem::size_of::<libc::c_int>())
+    }
+
+    /// Matches Linux 4.1.15 armv7l kernel `struct input_event` (strictly 16 bytes,
+    /// NOT musl 1.2's 64-bit `time_t`).
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct RawInputEvent {
+        tv_sec: i32,
+        tv_usec: i32,
+        type_: u16,
+        code: u16,
+        value: i32,
+    }
+
+    const _: () = assert!(mem::size_of::<RawInputEvent>() == 16);
+
+    #[repr(C)]
+    #[derive(Default, Copy, Clone)]
+    struct InputAbsInfo {
+        value: i32,
+        minimum: i32,
+        maximum: i32,
+        fuzz: i32,
+        flat: i32,
+        resolution: i32,
+    }
+
+    #[derive(Clone, Copy)]
+    struct AbsRange {
+        min: i32,
+        max: i32,
+    }
+
+    impl AbsRange {
+        fn scale(self, raw: i32, target: i32) -> i32 {
+            if self.max <= self.min || target <= 1 {
+                return raw.clamp(0, target.saturating_sub(1));
+            }
+            let clamped = raw.clamp(self.min, self.max) as i64;
+            let span = (self.max - self.min) as i64;
+            (((clamped - self.min as i64) * (target - 1) as i64) / span) as i32
+        }
+    }
+
+    #[derive(Default, Clone, Copy)]
+    struct SlotState {
+        active: bool,
+        has_start_x: bool,
+        has_start_y: bool,
+        start_x: i32,
+        start_y: i32,
+        x: i32,
+        y: i32,
+        pending_release: bool,
+    }
+
+    struct TouchState {
+        current_slot: usize,
+        slots: [SlotState; MAX_SLOTS],
+        x_range: AbsRange,
+        y_range: AbsRange,
+    }
+
+    pub struct EvdevInput {
+        touch_file: File,
+        keys_file: Option<File>,
+        touch_state: TouchState,
+        pending_events: VecDeque<InputEvent>,
+        screen_w: i32,
+        screen_h: i32,
+    }
+
+    fn test_bit(bits: &[u8], bit: u16) -> bool {
+        let idx = (bit / 8) as usize;
+        let mask = 1u8 << (bit % 8);
+        bits.get(idx).map(|b| (b & mask) != 0).unwrap_or(false)
+    }
+
+    fn device_name(file: &File) -> String {
+        let mut buf = [0u8; 128];
+        let ret = unsafe {
+            libc::ioctl(file.as_raw_fd(), eviocgname(buf.len()) as _, buf.as_mut_ptr())
+        };
+        if ret < 0 {
+            return String::new();
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        CStr::from_bytes_with_nul(&buf[..=end.min(buf.len() - 1)])
+            .ok()
+            .and_then(|s| s.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    }
+
+    fn query_abs(file: &File, axis: u8, fallback_max: i32) -> AbsRange {
+        let mut info = InputAbsInfo::default();
+        let ret = unsafe { libc::ioctl(file.as_raw_fd(), eviocgabs(axis) as _, &mut info) };
+        if ret == 0 && info.maximum > info.minimum {
+            AbsRange {
+                min: info.minimum,
+                max: info.maximum,
+            }
+        } else {
+            AbsRange {
+                min: 0,
+                max: fallback_max,
+            }
+        }
+    }
+
+    fn set_grab(file: &File, enable: bool) {
+        let val: libc::c_int = if enable { 1 } else { 0 };
+        let ret = unsafe { libc::ioctl(file.as_raw_fd(), eviocgrab() as _, val) };
+        if ret != 0 {
+            eprintln!(
+                "[easydu] warning: EVIOCGRAB({val}) failed on fd {}",
+                file.as_raw_fd()
+            );
+        }
+    }
+
+    impl EvdevInput {
+        pub fn open(screen_w: i32, screen_h: i32) -> Result<Self, String> {
+            let mut touch_file: Option<(File, String, AbsRange, AbsRange)> = None;
+            let mut keys_file: Option<(File, String)> = None;
+
+            for idx in 0..24 {
+                let path = format!("/dev/input/event{idx}");
+                let Ok(file) = OpenOptions::new().read(true).open(&path) else {
+                    continue;
+                };
+                let name = device_name(&file);
+
+                let mut ev_bits = [0u8; 4];
+                let ev_ok = unsafe {
+                    libc::ioctl(
+                        file.as_raw_fd(),
+                        eviocgbit(0, ev_bits.len()) as _,
+                        ev_bits.as_mut_ptr(),
+                    )
+                } >= 0;
+                if !ev_ok {
+                    continue;
+                }
+
+                // Detect touchscreen (prefer cyttsp5_mt or ABS_MT_POSITION_X capability).
+                if touch_file.is_none() && test_bit(&ev_bits, EV_ABS) {
+                    let mut abs_bits = [0u8; 16];
+                    let abs_ok = unsafe {
+                        libc::ioctl(
+                            file.as_raw_fd(),
+                            eviocgbit(EV_ABS as u8, abs_bits.len()) as _,
+                            abs_bits.as_mut_ptr(),
+                        )
+                    } >= 0;
+                    if abs_ok && test_bit(&abs_bits, ABS_MT_POSITION_X) {
+                        let xr = query_abs(&file, ABS_MT_POSITION_X as u8, screen_w - 1);
+                        let yr = query_abs(&file, ABS_MT_POSITION_Y as u8, screen_h - 1);
+                        eprintln!(
+                            "[easydu] touch device: {path} ({name}) x=[{}..{}] y=[{}..{}]",
+                            xr.min, xr.max, yr.min, yr.max
+                        );
+                        touch_file = Some((file, path, xr, yr));
+                        continue;
+                    }
+                }
+
+                // Detect physical page-turn keys (gpio-keys with KEY_PAGEUP & KEY_PAGEDOWN).
+                if keys_file.is_none() && test_bit(&ev_bits, EV_KEY) {
+                    let mut key_bits = [0u8; 32];
+                    let key_ok = unsafe {
+                        libc::ioctl(
+                            file.as_raw_fd(),
+                            eviocgbit(EV_KEY as u8, key_bits.len()) as _,
+                            key_bits.as_mut_ptr(),
+                        )
+                    } >= 0;
+                    if key_ok
+                        && test_bit(&key_bits, KEY_PAGEUP)
+                        && test_bit(&key_bits, KEY_PAGEDOWN)
+                    {
+                        eprintln!("[easydu] keys device: {path} ({name})");
+                        keys_file = Some((file, path));
+                    }
+                }
+            }
+
+            let (touch, _, x_range, y_range) =
+                touch_file.ok_or_else(|| "touchscreen evdev device not found".to_string())?;
+            set_grab(&touch, true);
+
+            let keys = keys_file.map(|(f, _)| {
+                set_grab(&f, true);
+                f
+            });
+            if keys.is_none() {
+                eprintln!("[easydu] warning: physical page-turn key device not found");
+            }
+
+            Ok(Self {
+                touch_file: touch,
+                keys_file: keys,
+                touch_state: TouchState {
+                    current_slot: 0,
+                    slots: [SlotState::default(); MAX_SLOTS],
+                    x_range,
+                    y_range,
+                },
+                pending_events: VecDeque::new(),
+                screen_w,
+                screen_h,
+            })
+        }
+
+        pub fn next_event(&mut self) -> Result<InputEvent, String> {
+            if let Some(ev) = self.pending_events.pop_front() {
+                return Ok(ev);
+            }
+
+            let mut fds = [
+                libc::pollfd {
+                    fd: self.touch_file.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.keys_file.as_ref().map(|f| f.as_raw_fd()).unwrap_or(-1),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let nfds: libc::nfds_t = if self.keys_file.is_some() { 2 } else { 1 };
+
+            loop {
+                let ret = unsafe { libc::poll(fds.as_mut_ptr(), nfds, -1) };
+                if ret < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(format!("poll failed: {err}"));
+                }
+
+                if (fds[1].revents & libc::POLLIN) != 0 {
+                    if let Some(ev) = self.read_key_event()? {
+                        return Ok(ev);
+                    }
+                }
+                if (fds[0].revents & libc::POLLIN) != 0 {
+                    self.read_touch_event()?;
+                    if let Some(ev) = self.pending_events.pop_front() {
+                        return Ok(ev);
+                    }
+                }
+            }
+        }
+
+        fn read_raw(file: &mut File) -> Result<RawInputEvent, String> {
+            let mut buf = [0u8; mem::size_of::<RawInputEvent>()];
+            file.read_exact(&mut buf)
+                .map_err(|e| format!("evdev read failed: {e}"))?;
+            Ok(unsafe { mem::transmute_copy(&buf) })
+        }
+
+        fn read_key_event(&mut self) -> Result<Option<InputEvent>, String> {
+            let Some(ref mut file) = self.keys_file else {
+                return Ok(None);
+            };
+            let ev = Self::read_raw(file)?;
+            if ev.type_ == EV_KEY && ev.value == 1 {
+                match ev.code {
+                    KEY_PAGEUP => return Ok(Some(InputEvent::KeyPrevPage)),
+                    KEY_PAGEDOWN => return Ok(Some(InputEvent::KeyNextPage)),
+                    _ => {}
+                }
+            }
+            Ok(None)
+        }
+
+        fn read_touch_event(&mut self) -> Result<(), String> {
+            let ev = Self::read_raw(&mut self.touch_file)?;
+            let ts = &mut self.touch_state;
+            match ev.type_ {
+                EV_ABS => match ev.code {
+                    ABS_MT_SLOT => {
+                        if ev.value >= 0 {
+                            ts.current_slot = (ev.value as usize).min(MAX_SLOTS - 1);
+                        }
+                    }
+                    ABS_MT_TRACKING_ID => {
+                        let s = &mut ts.slots[ts.current_slot];
+                        if ev.value >= 0 {
+                            s.active = true;
+                            s.has_start_x = false;
+                            s.has_start_y = false;
+                            s.pending_release = false;
+                        } else if s.active {
+                            s.pending_release = true;
+                        }
+                    }
+                    ABS_MT_POSITION_X => {
+                        let s = &mut ts.slots[ts.current_slot];
+                        let x = ts.x_range.scale(ev.value, self.screen_w);
+                        s.x = x;
+                        if !s.has_start_x {
+                            s.start_x = x;
+                            s.has_start_x = true;
+                        }
+                    }
+                    ABS_MT_POSITION_Y => {
+                        let s = &mut ts.slots[ts.current_slot];
+                        let y = ts.y_range.scale(ev.value, self.screen_h);
+                        s.y = y;
+                        if !s.has_start_y {
+                            s.start_y = y;
+                            s.has_start_y = true;
+                        }
+                    }
+                    _ => {}
+                },
+                EV_KEY if ev.code == BTN_TOUCH => {
+                    if ev.value == 0 {
+                        let any_pending = ts.slots.iter().any(|s| s.pending_release);
+                        if !any_pending {
+                            for s in ts.slots.iter_mut() {
+                                if s.active {
+                                    s.pending_release = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                EV_SYN => {
+                    for (idx, s) in ts.slots.iter_mut().enumerate() {
+                        if !s.pending_release {
+                            continue;
+                        }
+                        let start_x = if s.has_start_x { s.start_x } else { s.x };
+                        let start_y = if s.has_start_y { s.start_y } else { s.y };
+                        let x = s.x;
+                        let y = s.y;
+                        let dx = x - start_x;
+                        let dy = y - start_y;
+
+                        s.pending_release = false;
+                        s.active = false;
+                        s.has_start_x = false;
+                        s.has_start_y = false;
+
+                        eprintln!(
+                            "[easydu] touch slot={idx} ({start_x},{start_y})->({x},{y}) dx={dx} dy={dy}"
+                        );
+
+                        if dx.abs() >= SWIPE_MIN_PX && dx.abs() > dy.abs() {
+                            if dx < 0 {
+                                self.pending_events.push_back(InputEvent::SwipeLeft);
+                            } else {
+                                self.pending_events.push_back(InputEvent::SwipeRight);
+                            }
+                        } else {
+                            self.pending_events.push_back(InputEvent::Tap { x, y });
+                        }
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for EvdevInput {
+        fn drop(&mut self) {
+            set_grab(&self.touch_file, false);
+            if let Some(ref keys) = self.keys_file {
+                set_grab(keys, false);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod platform {
+    use super::InputEvent;
+
+    pub struct EvdevInput;
+
+    impl EvdevInput {
+        pub fn open(_screen_w: i32, _screen_h: i32) -> Result<Self, String> {
+            Err("evdev input is only available on Linux".to_string())
+        }
+
+        pub fn next_event(&mut self) -> Result<InputEvent, String> {
+            Err("evdev input is only available on Linux".to_string())
+        }
+    }
+}
+
+pub use platform::EvdevInput;

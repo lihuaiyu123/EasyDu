@@ -1,0 +1,11 @@
+{
+  "items": [
+    {
+      "name": "EasyDu",
+      "priority": 1,
+      "action": "/mnt/us/easydu/run_easydu.sh",
+      "status": false,
+      "internal": "status Starting EasyDu . . ."
+    }
+  ]
+}
