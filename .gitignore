@@ -1,0 +1,22 @@
+# Rust 编译产物
+/target/
+**/*.rs.bk
+
+# macOS 与编辑器文件
+.DS_Store
+._*
+
+# 原始设备备份（不纳入版本库）
+.kindle-backup/
+
+# 密钥与敏感配置（严禁提交 API Key）
+*api_key*
+*api-key*
+*secret*
+*.key
+.env
+.env.*
+
+# 运行日志与临时文件
+*.log
+*.tmp
