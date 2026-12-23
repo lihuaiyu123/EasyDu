@@ -2133,7 +2133,14 @@ impl App {
         }
         for b in boxes {
             let word = &line.text[b.byte_start..b.byte_end];
-            canvas.draw_text_line(fonts, b.x0, line.y, word, line.font_size, COLOR_BLACK);
+            if line.is_heading {
+                canvas.draw_text_line_bold(fonts, b.x0, line.y, word, line.font_size, COLOR_BLACK);
+            } else {
+                canvas.draw_text_line(fonts, b.x0, line.y, word, line.font_size, COLOR_BLACK);
+            }
+        }
+        if line.heading_level == 1 && line.is_last_in_para {
+            canvas.draw_hline(margin, line.y + line.line_height + 2, 96, 3, COLOR_DARK);
         }
     }
 
@@ -3268,6 +3275,7 @@ mod tests {
             .map(|i| Paragraph {
                 text: format!("Line {i}: Reading on Kindle Oasis should feel effortless and crisp."),
                 is_heading: i == 0,
+                heading_level: if i == 0 { 1 } else { 0 },
             })
             .collect();
         let settings = LayoutSettings::default();

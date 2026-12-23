@@ -18,6 +18,8 @@ pub struct BookEntry {
 pub struct Paragraph {
     pub text: String,
     pub is_heading: bool,
+    /// 0 = body, 1 = major heading (h1 / chapter title), 2 = subheading (h2..h6 / subhead)
+    pub heading_level: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -941,6 +943,7 @@ impl EpubBook {
             Ok(vec![Paragraph {
                 text: "（本节为封面或图片页，请继续翻页）".to_string(),
                 is_heading: false,
+                heading_level: 0,
             }])
         } else {
             Ok(paras)
@@ -955,19 +958,83 @@ fn is_skip_tag(tag: &[u8]) -> bool {
     )
 }
 
+fn tag_heading_level(tag: &[u8]) -> u8 {
+    match tag {
+        b"h1" => 1,
+        b"h2" | b"h3" | b"h4" | b"h5" | b"h6" => 2,
+        _ => 0,
+    }
+}
+
+fn class_heading_level(tag: &[u8], e: &quick_xml::events::BytesStart<'_>) -> (u8, bool) {
+    let tl = tag_heading_level(tag);
+    if tl > 0 {
+        return (tl, false);
+    }
+    // Only inspect class heuristic on <p> and <header> so an outer <div class="chapter">
+    // wrapper never bleeds heading status into inner body paragraphs.
+    if tag != b"p" && tag != b"header" {
+        return (0, false);
+    }
+    for attr in e.attributes().flatten() {
+        if !attr.key.as_ref().eq_ignore_ascii_case(b"class") {
+            continue;
+        }
+        let Ok(val) = attr.unescape_value() else {
+            continue;
+        };
+        let low = val.to_ascii_lowercase();
+        for tok in low.split_whitespace() {
+            if tok.contains("subtitle")
+                || tok.contains("subhead")
+                || tok.contains("running")
+            {
+                if !tok.contains("running") {
+                    return (2, true);
+                }
+                continue;
+            }
+            if tok.contains("chapter")
+                || tok.contains("part")
+                || tok == "h1"
+                || tok == "ct"
+                || tok == "cn"
+                || tok.contains("title")
+            {
+                return (1, true);
+            }
+            if tok.contains("heading")
+                || tok.contains("section")
+                || tok == "h2"
+                || tok == "h3"
+                || tok.ends_with("-head")
+                || tok == "head"
+            {
+                return (2, true);
+            }
+        }
+    }
+    (0, false)
+}
+
 fn is_heading_tag(tag: &[u8]) -> bool {
-    matches!(tag, b"h1" | b"h2" | b"h3" | b"h4" | b"h5" | b"h6")
+    tag_heading_level(tag) > 0
 }
 
 fn is_block_tag(tag: &[u8]) -> bool {
     is_heading_tag(tag)
         || matches!(
             tag,
-            b"p" | b"div" | b"li" | b"blockquote" | b"tr" | b"section" | b"article"
+            b"p" | b"div" | b"li" | b"blockquote" | b"tr" | b"section" | b"article" | b"header"
         )
 }
 
-fn flush_paragraph(buf: &mut String, is_heading: bool, out: &mut Vec<Paragraph>) {
+fn flush_paragraph(
+    buf: &mut String,
+    heading_level: u8,
+    from_class_heuristic: bool,
+    out: &mut Vec<Paragraph>,
+) {
     let mut normalized = String::with_capacity(buf.len());
     let mut prev_space = false;
     for ch in buf.chars() {
@@ -984,9 +1051,15 @@ fn flush_paragraph(buf: &mut String, is_heading: bool, out: &mut Vec<Paragraph>)
     let trimmed = normalized.trim().to_string();
     buf.clear();
     if !trimmed.is_empty() {
+        let final_level = if from_class_heuristic && trimmed.chars().count() > 120 {
+            0
+        } else {
+            heading_level
+        };
         out.push(Paragraph {
             text: trimmed,
-            is_heading,
+            is_heading: final_level > 0,
+            heading_level: final_level,
         });
     }
 }
@@ -997,7 +1070,8 @@ pub fn parse_xhtml_paragraphs(html: &str) -> Vec<Paragraph> {
 
     let mut paragraphs = Vec::new();
     let mut current = String::new();
-    let mut current_heading = false;
+    let mut current_heading_level: u8 = 0;
+    let mut current_from_heuristic = false;
     let mut skip_depth: usize = 0;
 
     loop {
@@ -1012,11 +1086,24 @@ pub fn parse_xhtml_paragraphs(html: &str) -> Vec<Paragraph> {
                     continue;
                 }
                 if is_block_tag(&tag) {
-                    flush_paragraph(&mut current, current_heading, &mut paragraphs);
-                    current_heading = is_heading_tag(&tag);
+                    flush_paragraph(
+                        &mut current,
+                        current_heading_level,
+                        current_from_heuristic,
+                        &mut paragraphs,
+                    );
+                    let (lvl, heur) = class_heading_level(&tag, e);
+                    current_heading_level = lvl;
+                    current_from_heuristic = heur;
                 } else if tag == b"br" || tag == b"hr" {
-                    flush_paragraph(&mut current, current_heading, &mut paragraphs);
-                    current_heading = false;
+                    flush_paragraph(
+                        &mut current,
+                        current_heading_level,
+                        current_from_heuristic,
+                        &mut paragraphs,
+                    );
+                    current_heading_level = 0;
+                    current_from_heuristic = false;
                 }
             }
             Ok(Event::Empty(ref e)) => {
@@ -1025,8 +1112,14 @@ pub fn parse_xhtml_paragraphs(html: &str) -> Vec<Paragraph> {
                 }
                 let tag = local_name(e.name().as_ref()).to_ascii_lowercase();
                 if tag == b"br" || tag == b"hr" {
-                    flush_paragraph(&mut current, current_heading, &mut paragraphs);
-                    current_heading = false;
+                    flush_paragraph(
+                        &mut current,
+                        current_heading_level,
+                        current_from_heuristic,
+                        &mut paragraphs,
+                    );
+                    current_heading_level = 0;
+                    current_from_heuristic = false;
                 }
             }
             Ok(Event::End(ref e)) => {
@@ -1039,8 +1132,14 @@ pub fn parse_xhtml_paragraphs(html: &str) -> Vec<Paragraph> {
                     continue;
                 }
                 if is_block_tag(&tag) {
-                    flush_paragraph(&mut current, current_heading, &mut paragraphs);
-                    current_heading = false;
+                    flush_paragraph(
+                        &mut current,
+                        current_heading_level,
+                        current_from_heuristic,
+                        &mut paragraphs,
+                    );
+                    current_heading_level = 0;
+                    current_from_heuristic = false;
                 }
             }
             Ok(Event::Text(ref e)) => {
@@ -1067,7 +1166,12 @@ pub fn parse_xhtml_paragraphs(html: &str) -> Vec<Paragraph> {
             _ => {}
         }
     }
-    flush_paragraph(&mut current, current_heading, &mut paragraphs);
+    flush_paragraph(
+        &mut current,
+        current_heading_level,
+        current_from_heuristic,
+        &mut paragraphs,
+    );
     paragraphs
 }
 
@@ -1231,5 +1335,27 @@ mod tests {
         assert_eq!((nav_items[0].title.as_str(), nav_items[0].level), ("第一部", 0));
         assert_eq!((nav_items[1].title.as_str(), nav_items[1].level), ("第一章", 1));
         assert_eq!((nav_items[2].title.as_str(), nav_items[2].level), ("1.1 小节", 2));
+    }
+
+    #[test]
+    fn heading_detection_handles_tags_and_classes_without_wrapper_bleed() {
+        let html = r#"<html><body>
+            <div class="chapter">
+                <h1>Chapter One</h1>
+                <p class="chapter-title">The Black Swan</p>
+                <p class="subhead">Prologue</p>
+                <h2>1.1 Early Days</h2>
+                <p>This is an ordinary body paragraph inside a div with class chapter.</p>
+                <p class="chapter-title">This sentence is way too long to possibly be a chapter heading because it contains over one hundred and twenty characters of regular prose text inside a misstyled paragraph.</p>
+            </div>
+        </body></html>"#;
+        let paras = parse_xhtml_paragraphs(html);
+        assert_eq!(paras.len(), 6);
+        assert_eq!((paras[0].is_heading, paras[0].heading_level), (true, 1));
+        assert_eq!((paras[1].is_heading, paras[1].heading_level), (true, 1));
+        assert_eq!((paras[2].is_heading, paras[2].heading_level), (true, 2));
+        assert_eq!((paras[3].is_heading, paras[3].heading_level), (true, 2));
+        assert_eq!((paras[4].is_heading, paras[4].heading_level), (false, 0));
+        assert_eq!((paras[5].is_heading, paras[5].heading_level), (false, 0));
     }
 }

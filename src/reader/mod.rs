@@ -9,8 +9,8 @@ pub struct RenderedLine {
     pub font_size: f32,
     pub line_height: i32,
     pub para_idx: usize,
-    #[allow(dead_code)]
     pub is_heading: bool,
+    pub heading_level: u8,
     pub is_last_in_para: bool,
 }
 
@@ -63,13 +63,13 @@ pub fn paginate_chapter(
     settings: &LayoutSettings,
     fonts: &FontSet,
 ) -> Vec<Page> {
-    paginate_chapter_with_measure(
+    paginate_chapter_with_styled_measure(
         paragraphs,
         body_top,
         body_height,
         body_width,
         settings,
-        |s, sz| fonts.measure_text(s, sz),
+        |s, sz, bold| fonts.measure_text_styled(s, sz, bold),
     )
 }
 
@@ -84,12 +84,40 @@ pub fn paginate_chapter_with_measure<F>(
 where
     F: Fn(&str, f32) -> f32,
 {
+    paginate_chapter_with_styled_measure(
+        paragraphs,
+        body_top,
+        body_height,
+        body_width,
+        settings,
+        |s, sz, _bold| measure(s, sz),
+    )
+}
+
+pub fn paginate_chapter_with_styled_measure<F>(
+    paragraphs: &[Paragraph],
+    body_top: i32,
+    body_height: i32,
+    body_width: i32,
+    settings: &LayoutSettings,
+    measure: F,
+) -> Vec<Page>
+where
+    F: Fn(&str, f32, bool) -> f32,
+{
     let body_size = settings.font_size;
-    let heading_size = (body_size * 1.18).min(60.0);
+    let h1_size = (body_size * 1.42).round().min(72.0);
+    let h2_size = (body_size * 1.20).round().min(62.0);
     let line_step = (body_size * settings.line_height).round().max(body_size) as i32;
-    let heading_step = (heading_size * settings.line_height).round().max(heading_size) as i32;
+    let heading_lh = settings.line_height.min(1.45);
+    let h1_step = (h1_size * heading_lh).round().max(h1_size) as i32;
+    let h2_step = (h2_size * heading_lh).round().max(h2_size) as i32;
     let para_gap = (body_size * 0.45).round() as i32;
-    let max_y = body_top + body_height.max(heading_step);
+    let h1_pre_gap = (body_size * 0.95).round() as i32;
+    let h1_post_gap = (body_size * 0.65).round() as i32;
+    let h2_pre_gap = (body_size * 0.70).round() as i32;
+    let h2_post_gap = (body_size * 0.50).round() as i32;
+    let max_y = body_top + body_height.max(h1_step);
     let max_w = body_width.max(100) as f32;
 
     let mut pages: Vec<Page> = Vec::new();
@@ -98,26 +126,33 @@ where
     let mut cursor_y = body_top;
 
     for (para_idx, para) in paragraphs.iter().enumerate() {
-        let size = if para.is_heading {
-            heading_size
+        let level = if para.heading_level > 0 {
+            para.heading_level
+        } else if para.is_heading {
+            1
         } else {
-            body_size
+            0
         };
-        let step = if para.is_heading {
-            heading_step
-        } else {
-            line_step
+        let is_bold = level > 0;
+        let (size, step, pre_gap, post_gap) = match level {
+            1 => (h1_size, h1_step, h1_pre_gap, h1_post_gap),
+            2.. => (h2_size, h2_step, h2_pre_gap, h2_post_gap),
+            0 => (body_size, line_step, 0, para_gap),
         };
 
-        if para.is_heading && !cur_lines.is_empty() && cursor_y + step * 2 > max_y {
-            pages.push(Page {
-                lines: std::mem::take(&mut cur_lines),
-                first_para_idx: cur_first_para,
-            });
-            cursor_y = body_top;
+        if level > 0 && !cur_lines.is_empty() {
+            if cursor_y + pre_gap + step * 2 > max_y {
+                pages.push(Page {
+                    lines: std::mem::take(&mut cur_lines),
+                    first_para_idx: cur_first_para,
+                });
+                cursor_y = body_top;
+            } else {
+                cursor_y += pre_gap;
+            }
         }
 
-        let lines = wrap_paragraph_lines(|s| measure(s, size), &para.text, max_w);
+        let lines = wrap_paragraph_lines(|s| measure(s, size, is_bold), &para.text, max_w);
         let line_count = lines.len();
         for (idx, line) in lines.into_iter().enumerate() {
             if !cur_lines.is_empty() && cursor_y + size.round() as i32 > max_y {
@@ -136,12 +171,13 @@ where
                 font_size: size,
                 line_height: step,
                 para_idx,
-                is_heading: para.is_heading,
+                is_heading: is_bold,
+                heading_level: level,
                 is_last_in_para: idx + 1 == line_count,
             });
             cursor_y += step;
         }
-        cursor_y += para_gap;
+        cursor_y += post_gap;
     }
 
     if !cur_lines.is_empty() {
@@ -393,7 +429,9 @@ pub fn line_word_boxes(
     body_width: i32,
     fonts: &FontSet,
 ) -> Vec<WordBox> {
-    line_word_boxes_with_measure(line, margin, body_width, |s, sz| fonts.measure_text(s, sz))
+    line_word_boxes_with_measure(line, margin, body_width, |s, sz| {
+        fonts.measure_text_styled(s, sz, line.is_heading)
+    })
 }
 
 pub fn line_word_boxes_with_measure<F>(
@@ -720,6 +758,7 @@ mod tests {
             .map(|i| Paragraph {
                 text: format!("Paragraph {i} with enough words to wrap across multiple lines cleanly."),
                 is_heading: i == 0,
+                heading_level: if i == 0 { 1 } else { 0 },
             })
             .collect();
 
@@ -762,6 +801,7 @@ mod tests {
         let paras = vec![Paragraph {
             text: "It is not scalable, since the older we get, the less likely we are to live.".to_string(),
             is_heading: false,
+            heading_level: 0,
         }];
         let settings = LayoutSettings::default();
         let pages = paginate_chapter_with_measure(
@@ -786,6 +826,7 @@ mod tests {
         let paras = vec![Paragraph {
             text: "Reading books on an e-ink screen should feel calm, balanced, and effortless across every paragraph and every single line.".to_string(),
             is_heading: false,
+            heading_level: 0,
         }];
         let settings = LayoutSettings {
             font_size: 38.0,
@@ -811,6 +852,7 @@ mod tests {
             .map(|i| Paragraph {
                 text: format!("Alpha beta gamma delta epsilon zeta {i}."),
                 is_heading: false,
+                heading_level: 0,
             })
             .collect();
         let settings = LayoutSettings {
