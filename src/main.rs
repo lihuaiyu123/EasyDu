@@ -6,6 +6,7 @@ mod display;
 mod epub;
 mod input;
 mod reader;
+mod screensaver;
 mod state;
 
 use ai::cache::{AiCache, DEFAULT_CACHE_PATH};
@@ -14,13 +15,18 @@ use ai::client::{
 };
 use ai::config::{AiConfig, DEFAULT_CONFIG_PATH};
 use app::{AiRequestKind, App, UpdateResult};
+use device::PowerEvent;
 use dict::DictEngine;
 use display::canvas::{Canvas, FontSet};
 use display::fbink::Framebuffer;
 use epub::scan_books;
 use input::evdev::EvdevInput;
+use screensaver::{
+    pick_daily_thought, render_screensaver, DEFAULT_THOUGHT_HISTORY_PATH, DEFAULT_THOUGHT_LIB_PATH,
+};
 use state::{AppState, DEFAULT_STATE_PATH};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const LATIN_FONTS: &[&str] = &[
     "/usr/java/lib/fonts/Bookerly-Regular.ttf",
@@ -44,6 +50,23 @@ const CJK_BOLD_FONTS: &[&str] = &[
 ];
 
 const BOOK_DIRS: &[&str] = &["/mnt/us/documents/books", "/mnt/us/documents"];
+
+fn draw_quote_screensaver(
+    canvas: &mut Canvas,
+    fonts: &FontSet,
+    fb: &mut Framebuffer,
+    utc_offset_minutes: i32,
+) -> Result<(), String> {
+    let dt = device::current_local_datetime(utc_offset_minutes);
+    let battery = device::read_battery_percent();
+    let thought = pick_daily_thought(
+        &dt.date_key(),
+        Path::new(DEFAULT_THOUGHT_LIB_PATH),
+        Path::new(DEFAULT_THOUGHT_HISTORY_PATH),
+    );
+    render_screensaver(canvas, fonts, &dt, battery, &thought);
+    fb.draw_y8(&canvas.pixels, canvas.width, canvas.height, true)
+}
 
 fn run() -> Result<(), String> {
     let mut fb = Framebuffer::open()?;
@@ -82,19 +105,97 @@ fn run() -> Result<(), String> {
         Some(ai_cache_path),
     );
 
+    let power_rx = device::spawn_power_monitor();
+    let mut last_activity = Instant::now();
+    let mut in_screensaver = false;
+    let mut saved_frontlight: Option<u8> = None;
+    let mut sleep_triggered_at: Option<Instant> = None;
+
     // Initial full flashing draw
     app.render(&mut canvas, &fonts);
     fb.draw_y8(&canvas.pixels, width, height, true)?;
 
     loop {
-        let ev = input.next_event()?;
+        let ev_opt = input.next_event_timeout(Duration::from_millis(500))?;
+
+        while let Ok(pev) = power_rx.try_recv() {
+            match pev {
+                PowerEvent::GoingToScreenSaver => {
+                    eprintln!("[easydu] powerd: goingToScreenSaver");
+                    app.save_current_state();
+                    in_screensaver = true;
+                    saved_frontlight = device::get_frontlight();
+                    if let Err(err) = draw_quote_screensaver(
+                        &mut canvas,
+                        &fonts,
+                        &mut fb,
+                        app.utc_offset_minutes(),
+                    ) {
+                        eprintln!("[easydu] screensaver draw failed: {err}");
+                    }
+                }
+                PowerEvent::ReadyToSuspend => {
+                    if in_screensaver {
+                        eprintln!("[easydu] powerd: readyToSuspend (redraw quote)");
+                        let _ = draw_quote_screensaver(
+                            &mut canvas,
+                            &fonts,
+                            &mut fb,
+                            app.utc_offset_minutes(),
+                        );
+                    }
+                }
+                PowerEvent::OutOfScreenSaver | PowerEvent::Resuming => {
+                    if in_screensaver {
+                        eprintln!("[easydu] powerd: waking up, restoring reader");
+                        in_screensaver = false;
+                        sleep_triggered_at = None;
+                        last_activity = Instant::now();
+                        input.drain_stale();
+                        if let Some(level) = saved_frontlight.take() {
+                            device::set_frontlight(level);
+                            app.frontlight = level;
+                        }
+                        app.render(&mut canvas, &fonts);
+                        fb.draw_y8(&canvas.pixels, width, height, true)?;
+                    }
+                }
+            }
+        }
+
+        if !in_screensaver {
+            let timeout_mins = app.sleep_timeout_mins();
+            if timeout_mins > 0
+                && last_activity.elapsed() >= Duration::from_secs(timeout_mins as u64 * 60)
+                && sleep_triggered_at
+                    .map(|t| t.elapsed() >= Duration::from_secs(15))
+                    .unwrap_or(true)
+            {
+                app.save_current_state();
+                sleep_triggered_at = Some(Instant::now());
+                device::trigger_sleep();
+            }
+        }
+
+        let Some(ev) = ev_opt else {
+            continue;
+        };
+        if in_screensaver {
+            continue;
+        }
+        last_activity = Instant::now();
+        sleep_triggered_at = None;
+
         match app.handle_event(ev, Some(&fonts)) {
             UpdateResult::None => {}
             UpdateResult::Redraw { flashing } => {
                 app.render(&mut canvas, &fonts);
                 fb.draw_y8(&canvas.pixels, width, height, flashing)?;
             }
-            UpdateResult::RedrawRegion { top_y, height: reg_h } => {
+            UpdateResult::RedrawRegion {
+                top_y,
+                height: reg_h,
+            } => {
                 app.render_reader_band(&mut canvas, &fonts, top_y, reg_h);
                 fb.draw_y8_region(&canvas.pixels, width, height, top_y, reg_h, false)?;
             }

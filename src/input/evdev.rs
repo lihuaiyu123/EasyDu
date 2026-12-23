@@ -342,11 +342,24 @@ mod platform {
             (None, min_rem_ms.unwrap_or(-1))
         }
 
+        #[allow(dead_code)]
         pub fn next_event(&mut self) -> Result<InputEvent, String> {
+            loop {
+                if let Some(ev) = self.next_event_timeout(Duration::from_secs(3600))? {
+                    return Ok(ev);
+                }
+            }
+        }
+
+        pub fn next_event_timeout(
+            &mut self,
+            max_wait: Duration,
+        ) -> Result<Option<InputEvent>, String> {
             if let Some(ev) = self.pending_events.pop_front() {
-                return Ok(ev);
+                return Ok(Some(ev));
             }
 
+            let deadline = Instant::now() + max_wait;
             let mut fds = [
                 libc::pollfd {
                     fd: self.touch_file.as_raw_fd(),
@@ -362,10 +375,21 @@ mod platform {
             let nfds: libc::nfds_t = if self.keys_file.is_some() { 2 } else { 1 };
 
             loop {
-                let (lp_ev, timeout_ms) = self.check_long_press_and_timeout();
+                let (lp_ev, lp_timeout_ms) = self.check_long_press_and_timeout();
                 if let Some(ev) = lp_ev {
-                    return Ok(ev);
+                    return Ok(Some(ev));
                 }
+
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Ok(None);
+                }
+                let rem_ms = rem.as_millis().min(i32::MAX as u128).max(1) as libc::c_int;
+                let timeout_ms = if lp_timeout_ms < 0 {
+                    rem_ms
+                } else {
+                    lp_timeout_ms.min(rem_ms)
+                };
 
                 let ret = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout_ms) };
                 if ret < 0 {
@@ -376,12 +400,15 @@ mod platform {
                     return Err(format!("poll failed: {err}"));
                 }
                 if ret == 0 {
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
                     continue;
                 }
 
                 if (fds[1].revents & libc::POLLIN) != 0 {
                     if let Some(ev) = self.read_key_event()? {
-                        return Ok(ev);
+                        return Ok(Some(ev));
                     }
                 }
                 if (fds[0].revents & libc::POLLIN) != 0 {
@@ -400,9 +427,42 @@ mod platform {
                         self.read_touch_event()?;
                     }
                     if let Some(ev) = self.pending_events.pop_front() {
-                        return Ok(ev);
+                        return Ok(Some(ev));
                     }
                 }
+            }
+        }
+
+        pub fn drain_stale(&mut self) {
+            self.pending_events.clear();
+            let mut touch_fd = libc::pollfd {
+                fd: self.touch_file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            while unsafe { libc::poll(&mut touch_fd, 1, 0) } > 0
+                && (touch_fd.revents & libc::POLLIN) != 0
+            {
+                if Self::read_raw(&mut self.touch_file).is_err() {
+                    break;
+                }
+            }
+            if let Some(ref mut kf) = self.keys_file {
+                let mut key_fd = libc::pollfd {
+                    fd: kf.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                while unsafe { libc::poll(&mut key_fd, 1, 0) } > 0
+                    && (key_fd.revents & libc::POLLIN) != 0
+                {
+                    if Self::read_raw(kf).is_err() {
+                        break;
+                    }
+                }
+            }
+            for s in &mut self.touch_state.slots {
+                *s = SlotState::default();
             }
         }
 
@@ -591,6 +651,7 @@ mod platform {
 #[cfg(not(target_os = "linux"))]
 mod platform {
     use super::InputEvent;
+    use std::time::Duration;
 
     pub struct EvdevInput;
 
@@ -599,9 +660,19 @@ mod platform {
             Err("evdev input is only available on Linux".to_string())
         }
 
+        #[allow(dead_code)]
         pub fn next_event(&mut self) -> Result<InputEvent, String> {
             Err("evdev input is only available on Linux".to_string())
         }
+
+        pub fn next_event_timeout(
+            &mut self,
+            _max_wait: Duration,
+        ) -> Result<Option<InputEvent>, String> {
+            Err("evdev input is only available on Linux".to_string())
+        }
+
+        pub fn drain_stale(&mut self) {}
     }
 }
 

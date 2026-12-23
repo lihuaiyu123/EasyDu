@@ -112,6 +112,12 @@ fn default_utc_offset() -> i32 {
     480
 }
 
+fn default_sleep_timeout() -> u32 {
+    5
+}
+
+pub const SLEEP_TIMEOUT_OPTIONS: [u32; 4] = [3, 5, 10, 0];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppState {
     #[serde(default)]
@@ -120,6 +126,8 @@ pub struct AppState {
     pub utc_offset_minutes: i32,
     #[serde(default)]
     pub progress_mode: ProgressMode,
+    #[serde(default = "default_sleep_timeout")]
+    pub sleep_timeout_mins: u32,
     #[serde(default)]
     pub books: HashMap<String, BookProgress>,
 }
@@ -130,7 +138,26 @@ impl Default for AppState {
             settings: LayoutSettings::default(),
             utc_offset_minutes: default_utc_offset(),
             progress_mode: ProgressMode::default(),
+            sleep_timeout_mins: default_sleep_timeout(),
             books: HashMap::new(),
+        }
+    }
+}
+
+impl AppState {
+    pub fn adjust_sleep_timeout(&mut self, dir: i32) -> bool {
+        let cur_idx = SLEEP_TIMEOUT_OPTIONS
+            .iter()
+            .position(|&v| v == self.sleep_timeout_mins)
+            .unwrap_or(1);
+        let len = SLEEP_TIMEOUT_OPTIONS.len() as i32;
+        let next_idx = ((cur_idx as i32 + dir).rem_euclid(len)) as usize;
+        let next_val = SLEEP_TIMEOUT_OPTIONS[next_idx];
+        if next_val != self.sleep_timeout_mins {
+            self.sleep_timeout_mins = next_val;
+            true
+        } else {
+            false
         }
     }
 }
@@ -218,5 +245,19 @@ mod tests {
         assert!(!s.adjust_font_size(-4.0));
         s.adjust_margin(500);
         assert_eq!(s.side_margin, LayoutSettings::MAX_MARGIN);
+    }
+
+    #[test]
+    fn sleep_timeout_cycles_properly() {
+        let mut state = AppState::default();
+        assert_eq!(state.sleep_timeout_mins, 5);
+        assert!(state.adjust_sleep_timeout(1));
+        assert_eq!(state.sleep_timeout_mins, 10);
+        assert!(state.adjust_sleep_timeout(1));
+        assert_eq!(state.sleep_timeout_mins, 0);
+        assert!(state.adjust_sleep_timeout(1));
+        assert_eq!(state.sleep_timeout_mins, 3);
+        assert!(state.adjust_sleep_timeout(-1));
+        assert_eq!(state.sleep_timeout_mins, 0);
     }
 }

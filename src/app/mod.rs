@@ -45,7 +45,7 @@ const MENU_TAB_W: i32 = 156;
 const MENU_TAB_GAP: i32 = 20;
 const MENU_BTN_H: i32 = 72;
 
-const SETTINGS_DROPDOWN_H: i32 = 448;
+const SETTINGS_DROPDOWN_H: i32 = 548;
 const OVERLAY_ROW_H: i32 = 100;
 const OVERLAY_BTN_W: i32 = 104;
 const OVERLAY_BTN_H: i32 = 72;
@@ -635,6 +635,18 @@ impl App {
         };
         let overall = ((chapter_idx as f32 + ch_frac) / chapter_count as f32) * 100.0;
         overall.round().clamp(0.0, 100.0) as u8
+    }
+
+    pub fn sleep_timeout_mins(&self) -> u32 {
+        self.state.sleep_timeout_mins
+    }
+
+    pub fn utc_offset_minutes(&self) -> i32 {
+        self.state.utc_offset_minutes
+    }
+
+    pub fn save_current_state(&mut self) {
+        self.record_current_progress();
     }
 
     fn record_current_progress(&mut self) {
@@ -1641,6 +1653,17 @@ impl App {
                 .state
                 .settings
                 .adjust_margin(sign * LayoutSettings::MARGIN_STEP),
+            4 => {
+                let ok = self.state.adjust_sleep_timeout(sign);
+                if ok {
+                    self.save_state();
+                }
+                return if ok {
+                    UpdateResult::Redraw { flashing: false }
+                } else {
+                    UpdateResult::None
+                };
+            }
             _ => false,
         };
 
@@ -2966,10 +2989,16 @@ impl App {
             COLOR_LIGHT_GRAY,
         );
 
-        let rows: [(&str, String); 3] = [
+        let sleep_label = if self.state.sleep_timeout_mins == 0 {
+            "从不".to_string()
+        } else {
+            format!("{} 分钟", self.state.sleep_timeout_mins)
+        };
+        let rows: [(&str, String); 4] = [
             ("字号", format!("{}", self.state.settings.font_size.round() as i32)),
             ("行距", format!("{:.2}", self.state.settings.line_height)),
             ("边距", format!("{}", self.state.settings.side_margin)),
+            ("休眠", sleep_label),
         ];
 
         for (idx, (label, val)) in rows.iter().enumerate() {

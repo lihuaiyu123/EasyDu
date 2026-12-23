@@ -9,7 +9,6 @@ LOG_FILE="${EASYDU_DIR}/easydu.log"
 AWESOME_STOPPED="no"
 VOLUMD_STOPPED="no"
 PILLOW_DISABLED="no"
-SCREENSAVER_PREVENTED="no"
 
 log() {
     echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] $*" >> "${LOG_FILE}"
@@ -21,9 +20,6 @@ cleanup() {
 
     rm -f "${BIN_RUN}" 2>/dev/null || true
 
-    if [ "${SCREENSAVER_PREVENTED}" = "yes" ] && command -v lipc-set-prop >/dev/null 2>&1; then
-        lipc-set-prop com.lab126.powerd preventScreenSaver 0 >/dev/null 2>&1 || true
-    fi
     if [ "${VOLUMD_STOPPED}" = "yes" ]; then
         killall -CONT volumd >/dev/null 2>&1 || true
     fi
@@ -55,7 +51,6 @@ cp -f "${BIN_SRC}" "${BIN_RUN}"
 chmod 755 "${BIN_RUN}"
 
 if command -v lipc-set-prop >/dev/null 2>&1; then
-    lipc-set-prop com.lab126.powerd preventScreenSaver 1 >/dev/null 2>&1 && SCREENSAVER_PREVENTED="yes"
     lipc-set-prop com.lab126.pillow disableEnablePillow disable >/dev/null 2>&1 && PILLOW_DISABLED="yes"
 fi
 

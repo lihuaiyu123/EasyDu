@@ -35,7 +35,6 @@ impl LocalDateTime {
         }
     }
 
-    #[allow(dead_code)]
     pub fn year_progress_percent(&self) -> f32 {
         if self.days_in_year == 0 {
             return 0.0;
@@ -140,7 +139,6 @@ pub fn set_frontlight(level: u8) {
 pub fn set_frontlight(_level: u8) {}
 
 #[cfg(target_os = "linux")]
-#[allow(dead_code)]
 pub fn read_battery_percent() -> Option<u8> {
     if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
         for entry in entries.flatten() {
@@ -168,6 +166,93 @@ pub fn read_battery_percent() -> Option<u8> {
 pub fn read_battery_percent() -> Option<u8> {
     None
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum PowerEvent {
+    GoingToScreenSaver,
+    ReadyToSuspend,
+    OutOfScreenSaver,
+    Resuming,
+}
+
+#[cfg(target_os = "linux")]
+pub fn spawn_power_monitor() -> std::sync::mpsc::Receiver<PowerEvent> {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut child = match Command::new("lipc-wait-event")
+            .args([
+                "-m",
+                "com.lab126.powerd",
+                "goingToScreenSaver,readyToSuspend,outOfScreenSaver,resuming",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("[easydu] power monitor unavailable: {err}");
+                return;
+            }
+        };
+        let Some(stdout) = child.stdout.take() else {
+            return;
+        };
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            let ev = if line.contains("goingToScreenSaver") {
+                Some(PowerEvent::GoingToScreenSaver)
+            } else if line.contains("readyToSuspend") {
+                Some(PowerEvent::ReadyToSuspend)
+            } else if line.contains("outOfScreenSaver") {
+                Some(PowerEvent::OutOfScreenSaver)
+            } else if line.contains("resuming") {
+                Some(PowerEvent::Resuming)
+            } else {
+                None
+            };
+            if let Some(e) = ev {
+                if tx.send(e).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = child.kill();
+    });
+    rx
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn spawn_power_monitor() -> std::sync::mpsc::Receiver<PowerEvent> {
+    let (_tx, rx) = std::sync::mpsc::channel();
+    rx
+}
+
+#[cfg(target_os = "linux")]
+pub fn trigger_sleep() {
+    let state_out = std::process::Command::new("lipc-get-prop")
+        .args(["com.lab126.powerd", "state"])
+        .output();
+    let is_active = state_out
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "active")
+        .unwrap_or(false);
+    if is_active {
+        eprintln!("[easydu] idle timeout: requesting native powerd sleep");
+        let _ = std::process::Command::new("lipc-set-prop")
+            .args(["com.lab126.powerd", "powerButton", "1"])
+            .output();
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn trigger_sleep() {}
 
 #[cfg(test)]
 mod tests {
