@@ -759,6 +759,7 @@ mod tests {
                 text: format!("Paragraph {i} with enough words to wrap across multiple lines cleanly."),
                 is_heading: i == 0,
                 heading_level: if i == 0 { 1 } else { 0 },
+                anchors: Vec::new(),
             })
             .collect();
 
@@ -802,6 +803,7 @@ mod tests {
             text: "It is not scalable, since the older we get, the less likely we are to live.".to_string(),
             is_heading: false,
             heading_level: 0,
+            anchors: Vec::new(),
         }];
         let settings = LayoutSettings::default();
         let pages = paginate_chapter_with_measure(
@@ -827,6 +829,7 @@ mod tests {
             text: "Reading books on an e-ink screen should feel calm, balanced, and effortless across every paragraph and every single line.".to_string(),
             is_heading: false,
             heading_level: 0,
+            anchors: Vec::new(),
         }];
         let settings = LayoutSettings {
             font_size: 38.0,
@@ -853,6 +856,7 @@ mod tests {
                 text: format!("Alpha beta gamma delta epsilon zeta {i}."),
                 is_heading: false,
                 heading_level: 0,
+                anchors: Vec::new(),
             })
             .collect();
         let settings = LayoutSettings {

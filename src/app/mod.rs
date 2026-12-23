@@ -6,7 +6,7 @@ use crate::device;
 use crate::dict::cleaner::is_pos_header;
 use crate::dict::{DictEngine, LookupResult};
 use crate::display::canvas::{wrap_paragraph_lines, wrap_rich_spans, Canvas, FontSet, TextSpan};
-use crate::epub::{BookEntry, EpubBook, Paragraph};
+use crate::epub::{BookEntry, EpubBook, Paragraph, TocItem};
 use crate::input::evdev::InputEvent;
 use crate::reader::{
     build_scrolled_lines, extract_passage_context, extract_text_range, hit_test_visible_pos,
@@ -15,7 +15,7 @@ use crate::reader::{
     VisibleLine, WordHit,
 };
 use crate::state::{AppState, BookProgress, LayoutSettings, ProgressMode};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -60,10 +60,12 @@ const OVERLAY_VAL_W: i32 = 180;
 const BRIGHTNESS_BAR_H: i32 = 34;
 
 const TOC_BOTTOM_RESERVE: i32 = 120;
-const TOC_ROW_H: i32 = 108;
-const TOC_FOOTER_H: i32 = 100;
-const TOC_BTN_W: i32 = 190;
-const TOC_BTN_H: i32 = 66;
+const TOC_ROW_H: i32 = 128;
+const TOC_TRIANGLE_COL_W: i32 = 88;
+const TOC_INDENT_STEP: i32 = 52;
+const TOC_TRIANGLE_SIZE: i32 = 28;
+const TOC_SCROLLBAR_W: i32 = 34;
+const TOC_SCROLLBAR_HIT_W: i32 = 72;
 
 const CARD_MARGIN_X: i32 = 52;
 const CARD_PAD_X: i32 = 42;
@@ -187,7 +189,7 @@ pub enum ReaderMenuState {
     Closed,
     TopBar,
     Settings,
-    Toc { page: usize },
+    Toc { scroll_px: i32 },
 }
 
 pub struct ReaderSession {
@@ -197,6 +199,8 @@ pub struct ReaderSession {
     pub pages: Vec<Page>,
     pub page_idx: usize,
     pub menu_state: ReaderMenuState,
+    pub toc_expanded: HashSet<usize>,
+    pub toc_pending_scroll_px: Option<i32>,
     pub book_page_counts: Option<Vec<usize>>,
     pub word_card: Option<WordCard>,
     pub selection: Option<TextSelection>,
@@ -212,6 +216,7 @@ pub enum UpdateResult {
     None,
     Redraw { flashing: bool },
     RedrawRegion { top_y: i32, height: i32 },
+    RedrawRegionFast { top_y: i32, height: i32 },
     FetchAi,
     Exit,
 }
@@ -339,7 +344,7 @@ impl App {
         let body_height = self.height - READER_TOP_PAD - READER_FOOTER_H - READER_BOTTOM_PAD;
         let body_width = self.width - self.state.settings.side_margin * 2;
         format!(
-            "{book_key}|{:.1}|{:.2}|{}|{body_width}x{body_height}",
+            "{book_key}|{:.1}|{:.2}|{}|{body_width}x{body_height}|v2",
             self.state.settings.font_size,
             self.state.settings.line_height,
             self.state.settings.side_margin
@@ -562,7 +567,9 @@ impl App {
             InputEvent::SwipeUp
             | InputEvent::SwipeDown
             | InputEvent::HoldMove { .. }
-            | InputEvent::HoldEnd { .. } => UpdateResult::None,
+            | InputEvent::HoldEnd { .. }
+            | InputEvent::VerticalDrag { .. }
+            | InputEvent::VerticalDragEnd => UpdateResult::None,
             InputEvent::Tap { x, y } | InputEvent::LongPress { x, y } => {
                 if y < TOP_BAR_H && x >= self.width - LIB_SIDE_MARGIN - EXIT_BTN_W {
                     self.save_state();
@@ -632,6 +639,8 @@ impl App {
             pages,
             page_idx,
             menu_state: ReaderMenuState::Closed,
+            toc_expanded: HashSet::new(),
+            toc_pending_scroll_px: None,
             book_page_counts: None,
             word_card: None,
             selection: None,
@@ -902,7 +911,10 @@ impl App {
 
         match event {
             InputEvent::LongPress { x, y } => self.handle_start_selection(x, y, fonts),
-            InputEvent::HoldMove { .. } | InputEvent::HoldEnd { .. } => UpdateResult::None,
+            InputEvent::HoldMove { .. }
+            | InputEvent::HoldEnd { .. }
+            | InputEvent::VerticalDrag { .. }
+            | InputEvent::VerticalDragEnd => UpdateResult::None,
             InputEvent::KeyPrevPage | InputEvent::SwipeRight => self.reader_prev_page(fonts),
             InputEvent::KeyNextPage | InputEvent::SwipeLeft => self.reader_next_page(fonts),
             InputEvent::SwipeUp | InputEvent::SwipeDown => UpdateResult::None,
@@ -1398,7 +1410,9 @@ impl App {
             InputEvent::SwipeLeft
             | InputEvent::SwipeRight
             | InputEvent::HoldMove { .. }
-            | InputEvent::HoldEnd { .. } => UpdateResult::None,
+            | InputEvent::HoldEnd { .. }
+            | InputEvent::VerticalDrag { .. }
+            | InputEvent::VerticalDragEnd => UpdateResult::None,
             InputEvent::Tap { x, y } | InputEvent::LongPress { x, y } => {
                 // Tap outside card closes it
                 if !rect.contains(x, y) {
@@ -1490,19 +1504,113 @@ impl App {
     }
 
     fn toc_panel_height(&self) -> i32 {
-        (self.height - TOP_BAR_H - TOC_BOTTOM_RESERVE).max(TOC_ROW_H * 4 + TOC_FOOTER_H)
+        (self.height - TOP_BAR_H - TOC_BOTTOM_RESERVE).max(TOC_ROW_H * 4)
     }
 
-    fn toc_rows_per_page(&self) -> usize {
-        let avail = (self.toc_panel_height() - TOC_FOOTER_H - 20).max(TOC_ROW_H);
-        (avail / TOC_ROW_H) as usize
+    fn toc_viewport_height(&self) -> i32 {
+        (self.toc_panel_height() - 24).max(TOC_ROW_H)
+    }
+
+    fn toc_max_scroll_px(&self, visible_len: usize) -> i32 {
+        ((visible_len as i32) * TOC_ROW_H - self.toc_viewport_height()).max(0)
+    }
+
+    fn toc_redraw_region(&self) -> UpdateResult {
+        UpdateResult::RedrawRegion {
+            top_y: TOP_BAR_H,
+            height: self.toc_panel_height(),
+        }
+    }
+
+    fn toc_has_children(toc: &[TocItem], idx: usize) -> bool {
+        toc.get(idx + 1)
+            .map(|next| next.level > toc[idx].level)
+            .unwrap_or(false)
+    }
+
+    fn toc_parent(toc: &[TocItem], idx: usize) -> Option<usize> {
+        let level = toc.get(idx)?.level;
+        if level == 0 {
+            return None;
+        }
+        (0..idx).rev().find(|&j| toc[j].level < level)
+    }
+
+    fn toc_visible_indices(toc: &[TocItem], expanded: &HashSet<usize>) -> Vec<usize> {
+        let mut visible = Vec::with_capacity(toc.len());
+        let mut stack: Vec<(usize, u8)> = Vec::new();
+        for (i, item) in toc.iter().enumerate() {
+            while stack.last().is_some_and(|&(_, lvl)| lvl >= item.level) {
+                stack.pop();
+            }
+            if stack.iter().all(|&(anc, _)| expanded.contains(&anc)) {
+                visible.push(i);
+            }
+            stack.push((i, item.level));
+        }
+        visible
+    }
+
+    fn toc_expand_ancestors(toc: &[TocItem], target_idx: usize) -> HashSet<usize> {
+        let mut expanded = HashSet::new();
+        let mut cur = target_idx;
+        while let Some(parent) = Self::toc_parent(toc, cur) {
+            expanded.insert(parent);
+            cur = parent;
+        }
+        expanded
+    }
+
+    fn find_anchor_page(paragraphs: &[Paragraph], pages: &[Page], anchor: &str) -> Option<usize> {
+        let para_idx = paragraphs
+            .iter()
+            .position(|p| p.anchors.iter().any(|a| a == anchor))?;
+        Some(page_for_para(pages, para_idx))
+    }
+
+    fn toc_item_book_page(s: &ReaderSession, item: &TocItem) -> usize {
+        if let Some(ref counts) = s.book_page_counts {
+            if !counts.is_empty() {
+                let before: usize = counts.iter().take(item.chapter_idx).sum();
+                let offset = if item.chapter_idx == s.chapter_idx {
+                    item.anchor
+                        .as_deref()
+                        .and_then(|a| Self::find_anchor_page(&s.paragraphs, &s.pages, a))
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let total: usize = counts.iter().sum::<usize>().max(1);
+                return (before + offset + 1).min(total);
+            }
+        }
+        item.chapter_idx + 1
     }
 
     fn active_toc_index(s: &ReaderSession) -> usize {
+        let cur_last_para = s
+            .pages
+            .get(s.page_idx)
+            .and_then(|p| p.lines.last().map(|l| l.para_idx))
+            .unwrap_or(0);
         let mut active = 0usize;
         for (i, item) in s.book.toc.iter().enumerate() {
-            if item.chapter_idx <= s.chapter_idx {
+            if item.chapter_idx < s.chapter_idx {
                 active = i;
+            } else if item.chapter_idx == s.chapter_idx {
+                if let Some(ref anc) = item.anchor {
+                    if let Some(p_idx) = s
+                        .paragraphs
+                        .iter()
+                        .position(|p| p.anchors.iter().any(|a| a == anc))
+                    {
+                        if p_idx <= cur_last_para {
+                            active = i;
+                        }
+                    }
+                } else {
+                    active = i;
+                }
             } else {
                 break;
             }
@@ -1548,25 +1656,85 @@ impl App {
             _ => return UpdateResult::None,
         };
 
-        if let ReaderMenuState::Toc { page } = menu_state {
+        if let ReaderMenuState::Toc { scroll_px } = menu_state {
             match event {
-                InputEvent::KeyPrevPage | InputEvent::SwipeRight | InputEvent::SwipeDown => {
+                InputEvent::VerticalDrag {
+                    start_x, y, dy, ..
+                } => {
+                    let panel_bottom = TOP_BAR_H + self.toc_panel_height();
+                    let vp_h = self.toc_viewport_height();
+                    let list_start = TOP_BAR_H + 12;
+                    let list_bottom = panel_bottom - 12;
                     if let Screen::Reader(ref mut s) = self.screen {
-                        s.menu_state = ReaderMenuState::Toc {
-                            page: page.saturating_sub(1),
-                        };
+                        let vis_len =
+                            Self::toc_visible_indices(&s.book.toc, &s.toc_expanded).len();
+                        let max_px = ((vis_len as i32) * TOC_ROW_H - vp_h).max(0);
+                        if max_px > 0 {
+                            let base_px = s.toc_pending_scroll_px.unwrap_or(scroll_px);
+                            let target_px = if start_x >= self.width - TOC_SCROLLBAR_HIT_W {
+                                let frac = ((y - list_start) as f32
+                                    / (list_bottom - list_start).max(1) as f32)
+                                    .clamp(0.0, 1.0);
+                                (frac * max_px as f32).round() as i32
+                            } else {
+                                (base_px - dy).clamp(0, max_px)
+                            };
+                            s.toc_pending_scroll_px = Some(target_px);
+                        }
                     }
-                    return UpdateResult::Redraw { flashing: false };
+                    // Commit once on VerticalDragEnd to avoid e-ink flashing storm during drag.
+                    return UpdateResult::None;
                 }
-                InputEvent::KeyNextPage | InputEvent::SwipeLeft | InputEvent::SwipeUp => {
-                    let per_page = self.toc_rows_per_page().max(1);
+                InputEvent::VerticalDragEnd => {
+                    let mut changed = false;
                     if let Screen::Reader(ref mut s) = self.screen {
-                        let total_pages = s.book.toc.len().max(1).div_ceil(per_page);
-                        s.menu_state = ReaderMenuState::Toc {
-                            page: (page + 1).min(total_pages - 1),
-                        };
+                        if let Some(target_px) = s.toc_pending_scroll_px.take() {
+                            if target_px != scroll_px {
+                                s.menu_state = ReaderMenuState::Toc {
+                                    scroll_px: target_px,
+                                };
+                                changed = true;
+                            }
+                        }
                     }
-                    return UpdateResult::Redraw { flashing: false };
+                    return if changed {
+                        self.toc_redraw_region()
+                    } else {
+                        UpdateResult::None
+                    };
+                }
+                InputEvent::KeyPrevPage | InputEvent::SwipeDown | InputEvent::SwipeRight => {
+                    let step_px = (self.toc_viewport_height() / 2).max(TOC_ROW_H);
+                    let next = (scroll_px - step_px).max(0);
+                    if next != scroll_px {
+                        if let Screen::Reader(ref mut s) = self.screen {
+                            s.menu_state = ReaderMenuState::Toc { scroll_px: next };
+                            s.toc_pending_scroll_px = None;
+                        }
+                        return self.toc_redraw_region();
+                    }
+                    return UpdateResult::None;
+                }
+                InputEvent::KeyNextPage | InputEvent::SwipeUp | InputEvent::SwipeLeft => {
+                    let vp_h = self.toc_viewport_height();
+                    let step_px = (vp_h / 2).max(TOC_ROW_H);
+                    let mut changed = false;
+                    if let Screen::Reader(ref mut s) = self.screen {
+                        let vis_len =
+                            Self::toc_visible_indices(&s.book.toc, &s.toc_expanded).len();
+                        let max_px = ((vis_len as i32) * TOC_ROW_H - vp_h).max(0);
+                        let next = (scroll_px + step_px).min(max_px);
+                        if next != scroll_px {
+                            s.menu_state = ReaderMenuState::Toc { scroll_px: next };
+                            s.toc_pending_scroll_px = None;
+                            changed = true;
+                        }
+                    }
+                    return if changed {
+                        self.toc_redraw_region()
+                    } else {
+                        UpdateResult::None
+                    };
                 }
                 InputEvent::Tap { .. } => {}
                 _ => return UpdateResult::None,
@@ -1596,14 +1764,31 @@ impl App {
                 return UpdateResult::Redraw { flashing: true };
             }
             if x >= toc_x0 - 10 && x <= toc_x1 + 10 {
-                let per_page = self.toc_rows_per_page().max(1);
+                let is_open = matches!(
+                    self.screen,
+                    Screen::Reader(ReaderSession {
+                        menu_state: ReaderMenuState::Toc { .. },
+                        ..
+                    })
+                );
+                if !is_open {
+                    self.ensure_book_page_counts(fonts);
+                }
+                let vp_h = self.toc_viewport_height();
                 if let Screen::Reader(ref mut s) = self.screen {
-                    if matches!(s.menu_state, ReaderMenuState::Toc { .. }) {
+                    if is_open {
                         s.menu_state = ReaderMenuState::TopBar;
                     } else {
                         let active = Self::active_toc_index(s);
+                        s.toc_expanded = Self::toc_expand_ancestors(&s.book.toc, active);
+                        let visible = Self::toc_visible_indices(&s.book.toc, &s.toc_expanded);
+                        let vis_pos = visible.iter().position(|&idx| idx == active).unwrap_or(0);
+                        let max_px = ((visible.len() as i32) * TOC_ROW_H - vp_h).max(0);
+                        let initial_px =
+                            ((vis_pos as i32 - 2).max(0) * TOC_ROW_H).clamp(0, max_px);
+                        s.toc_pending_scroll_px = None;
                         s.menu_state = ReaderMenuState::Toc {
-                            page: active / per_page,
+                            scroll_px: initial_px,
                         };
                     }
                 }
@@ -1631,7 +1816,9 @@ impl App {
                 UpdateResult::Redraw { flashing: false }
             }
             ReaderMenuState::Settings => self.handle_settings_dropdown_tap(x, y, fonts),
-            ReaderMenuState::Toc { page } => self.handle_toc_panel_tap(x, y, page, fonts),
+            ReaderMenuState::Toc { scroll_px } => {
+                self.handle_toc_panel_tap(x, y, scroll_px, fonts)
+            }
         }
     }
 
@@ -1734,7 +1921,7 @@ impl App {
         &mut self,
         x: i32,
         y: i32,
-        page: usize,
+        scroll_px: i32,
         fonts: Option<&FontSet>,
     ) -> UpdateResult {
         let panel_h = self.toc_panel_height();
@@ -1746,68 +1933,138 @@ impl App {
             return UpdateResult::Redraw { flashing: false };
         }
 
-        let footer_y = panel_bottom - TOC_FOOTER_H;
-        let per_page = self.toc_rows_per_page().max(1);
-        let (total_pages, target_ch) = match self.screen {
-            Screen::Reader(ref s) => {
-                let total = s.book.toc.len().max(1).div_ceil(per_page);
-                if y >= footer_y {
-                    (total, None)
-                } else {
-                    let list_start = TOP_BAR_H + 12;
-                    let idx_in_page = (y - list_start).div_euclid(TOC_ROW_H);
-                    if y >= list_start && idx_in_page >= 0 && (idx_in_page as usize) < per_page {
-                        let toc_idx = page * per_page + idx_in_page as usize;
-                        (total, s.book.toc.get(toc_idx).map(|t| t.chapter_idx))
+        let list_start = TOP_BAR_H + 12;
+        let list_bottom = panel_bottom - 12;
+
+        enum TocTapAction {
+            None,
+            Redraw,
+            Jump {
+                chapter_idx: usize,
+                anchor: Option<String>,
+            },
+        }
+
+        let vp_h = self.toc_viewport_height();
+        let action = match self.screen {
+            Screen::Reader(ref mut s) => {
+                let visible = Self::toc_visible_indices(&s.book.toc, &s.toc_expanded);
+                let max_px = ((visible.len() as i32) * TOC_ROW_H - vp_h).max(0);
+                let cur_px = scroll_px.clamp(0, max_px);
+
+                // Tap on right-side scrollbar track jumps proportionally
+                if max_px > 0
+                    && x >= self.width - TOC_SCROLLBAR_HIT_W
+                    && y >= list_start
+                    && y <= list_bottom
+                {
+                    let frac = ((y - list_start) as f32 / (list_bottom - list_start).max(1) as f32)
+                        .clamp(0.0, 1.0);
+                    let target_px = (frac * max_px as f32).round() as i32;
+                    if target_px != cur_px {
+                        s.menu_state = ReaderMenuState::Toc {
+                            scroll_px: target_px,
+                        };
+                        s.toc_pending_scroll_px = None;
+                        TocTapAction::Redraw
                     } else {
-                        (total, None)
+                        TocTapAction::None
+                    }
+                } else {
+                    let content_y = cur_px + (y - list_start);
+                    if y >= list_start && y < list_bottom && content_y >= 0 {
+                        let vis_idx = (content_y / TOC_ROW_H) as usize;
+                        if let Some(&toc_idx) = visible.get(vis_idx) {
+                            let has_tree = s
+                                .book
+                                .toc
+                                .iter()
+                                .enumerate()
+                                .any(|(i, _)| Self::toc_has_children(&s.book.toc, i));
+                            let has_children = Self::toc_has_children(&s.book.toc, toc_idx);
+                            let item = &s.book.toc[toc_idx];
+                            let indent = (item.level.min(3) as i32) * TOC_INDENT_STEP;
+                            let tx = MENU_SIDE_MARGIN
+                                + indent
+                                + if has_tree { TOC_TRIANGLE_COL_W } else { 12 };
+                            if has_children && x < tx {
+                                if !s.toc_expanded.remove(&toc_idx) {
+                                    s.toc_expanded.insert(toc_idx);
+                                }
+                                let new_vis_len =
+                                    Self::toc_visible_indices(&s.book.toc, &s.toc_expanded).len();
+                                let new_max_px = ((new_vis_len as i32) * TOC_ROW_H - vp_h).max(0);
+                                s.menu_state = ReaderMenuState::Toc {
+                                    scroll_px: cur_px.clamp(0, new_max_px),
+                                };
+                                s.toc_pending_scroll_px = None;
+                                TocTapAction::Redraw
+                            } else {
+                                TocTapAction::Jump {
+                                    chapter_idx: item.chapter_idx,
+                                    anchor: item.anchor.clone(),
+                                }
+                            }
+                        } else {
+                            TocTapAction::None
+                        }
+                    } else {
+                        TocTapAction::None
                     }
                 }
             }
             _ => return UpdateResult::None,
         };
 
-        if y >= footer_y {
-            let prev_x0 = MENU_SIDE_MARGIN;
-            let prev_x1 = prev_x0 + TOC_BTN_W;
-            let next_x1 = self.width - MENU_SIDE_MARGIN;
-            let next_x0 = next_x1 - TOC_BTN_W;
-            let next_page = if x >= prev_x0 && x <= prev_x1 {
-                page.saturating_sub(1)
-            } else if x >= next_x0 && x <= next_x1 {
-                (page + 1).min(total_pages - 1)
-            } else {
-                return UpdateResult::None;
-            };
-            if next_page != page {
-                if let Screen::Reader(ref mut s) = self.screen {
-                    s.menu_state = ReaderMenuState::Toc { page: next_page };
+        match action {
+            TocTapAction::None => UpdateResult::None,
+            TocTapAction::Redraw => self.toc_redraw_region(),
+            TocTapAction::Jump {
+                chapter_idx: ch_idx,
+                anchor,
+            } => {
+                let same_chapter = matches!(
+                    self.screen,
+                    Screen::Reader(ref s) if s.chapter_idx == ch_idx
+                );
+                if same_chapter {
+                    if let Screen::Reader(ref mut s) = self.screen {
+                        let target_page = anchor
+                            .as_deref()
+                            .and_then(|a| Self::find_anchor_page(&s.paragraphs, &s.pages, a))
+                            .unwrap_or(0);
+                        s.page_idx = target_page;
+                        s.menu_state = ReaderMenuState::Closed;
+                    }
+                    self.record_current_progress();
+                    self.turns_since_full_refresh = 0;
+                    return UpdateResult::Redraw { flashing: true };
                 }
-                return UpdateResult::Redraw { flashing: false };
-            }
-            return UpdateResult::None;
-        }
-
-        if let Some(ch_idx) = target_ch {
-            let loaded = match self.screen {
-                Screen::Reader(ref s) => s.book.load_chapter(ch_idx),
-                _ => return UpdateResult::None,
-            };
-            if let Ok(paras) = loaded {
-                let pages = self.layout_paragraphs(&paras, fonts);
-                if let Screen::Reader(ref mut s) = self.screen {
-                    s.chapter_idx = ch_idx;
-                    s.paragraphs = paras;
-                    s.pages = pages;
-                    s.page_idx = 0;
-                    s.menu_state = ReaderMenuState::Closed;
+                let loaded = match self.screen {
+                    Screen::Reader(ref s) => s.book.load_chapter(ch_idx),
+                    _ => return UpdateResult::None,
+                };
+                if let Ok(paras) = loaded {
+                    let pages = self.layout_paragraphs(&paras, fonts);
+                    let target_page = anchor
+                        .as_deref()
+                        .and_then(|a| Self::find_anchor_page(&paras, &pages, a))
+                        .unwrap_or(0);
+                    if let Screen::Reader(ref mut s) = self.screen {
+                        s.chapter_idx = ch_idx;
+                        s.paragraphs = paras;
+                        s.pages = pages;
+                        s.page_idx = target_page;
+                        s.menu_state = ReaderMenuState::Closed;
+                    }
+                    self.record_current_progress();
+                    self.turns_since_full_refresh = 0;
+                    UpdateResult::Redraw { flashing: true }
+                } else {
+                    UpdateResult::None
                 }
-                self.record_current_progress();
-                self.turns_since_full_refresh = 0;
-                return UpdateResult::Redraw { flashing: true };
             }
         }
-        UpdateResult::None
     }
 
     fn reflow_current_chapter(&mut self, fonts: Option<&FontSet>) {
@@ -2161,6 +2418,10 @@ impl App {
         canvas.fill_rect(0, y0, self.width, y1 - y0, COLOR_WHITE);
 
         if let Screen::Reader(ref s) = self.screen {
+            if let ReaderMenuState::Toc { scroll_px } = s.menu_state {
+                self.render_toc_panel(canvas, fonts, s, scroll_px);
+                return;
+            }
             if let Some(ref sel) = s.selection {
                 let (sel_a, sel_b) = if sel.anchor <= sel.end {
                     (sel.anchor, sel.end)
@@ -3051,7 +3312,9 @@ impl App {
         match s.menu_state {
             ReaderMenuState::Closed | ReaderMenuState::TopBar => {}
             ReaderMenuState::Settings => self.render_settings_dropdown(canvas, fonts),
-            ReaderMenuState::Toc { page } => self.render_toc_panel(canvas, fonts, s, page),
+            ReaderMenuState::Toc { scroll_px } => {
+                self.render_toc_panel(canvas, fonts, s, scroll_px)
+            }
         }
     }
 
@@ -3133,64 +3396,85 @@ impl App {
         canvas: &mut Canvas,
         fonts: &FontSet,
         s: &ReaderSession,
-        page: usize,
+        scroll_px: i32,
     ) {
         let panel_y = TOP_BAR_H;
         let panel_h = self.toc_panel_height();
         let panel_bottom = panel_y + panel_h;
         canvas.fill_rect(0, panel_y, self.width, panel_h, COLOR_WHITE);
-        canvas.draw_hline(0, panel_bottom - 4, self.width, 4, COLOR_BLACK);
 
-        let per_page = self.toc_rows_per_page().max(1);
-        let total = s.book.toc.len();
-        let total_pages = total.max(1).div_ceil(per_page);
-        let page = page.min(total_pages - 1);
-        let start = page * per_page;
-        let end = (start + per_page).min(total);
+        let visible = Self::toc_visible_indices(&s.book.toc, &s.toc_expanded);
+        let total = visible.len();
+        let list_start = panel_y + 12;
+        let list_bottom = panel_bottom - 12;
+        let viewport_h = (list_bottom - list_start).max(TOC_ROW_H);
+        let max_px = self.toc_max_scroll_px(total);
+        let scroll_px = scroll_px.clamp(0, max_px);
         let active_idx = Self::active_toc_index(s);
 
-        let list_start = panel_y + 12;
-        let has_hierarchy = s.book.toc.iter().any(|t| t.level > 0);
+        let right_edge = self.width
+            - MENU_SIDE_MARGIN
+            - if max_px > 0 { TOC_SCROLLBAR_W } else { 0 };
+        let has_tree = s
+            .book
+            .toc
+            .iter()
+            .enumerate()
+            .any(|(i, _)| Self::toc_has_children(&s.book.toc, i));
 
-        for (offset, toc_idx) in (start..end).enumerate() {
+        let first_row = (scroll_px / TOC_ROW_H).max(0) as usize;
+        let last_row = (((scroll_px + viewport_h) / TOC_ROW_H) as usize + 1).min(total);
+
+        canvas.set_clip_y(list_start, list_bottom);
+        for (vis_idx, &toc_idx) in visible[first_row..last_row].iter().enumerate() {
+            let abs_idx = first_row + vis_idx;
             let item = &s.book.toc[toc_idx];
-            let ry = list_start + offset as i32 * TOC_ROW_H;
+            let ry = list_start + (abs_idx as i32) * TOC_ROW_H - scroll_px;
             let is_active = toc_idx == active_idx;
             if is_active {
-                canvas.fill_rect(
-                    MENU_SIDE_MARGIN - 12,
-                    ry + 4,
-                    self.width - (MENU_SIDE_MARGIN - 12) * 2,
-                    TOC_ROW_H - 8,
-                    COLOR_SOFT_BG,
-                );
-                canvas.fill_rect(MENU_SIDE_MARGIN - 12, ry + 4, 8, TOC_ROW_H - 8, COLOR_BLACK);
+                let hl_x = MENU_SIDE_MARGIN - 12;
+                let hl_w = (right_edge + 12 - hl_x).max(0);
+                canvas.fill_rect(hl_x, ry + 4, hl_w, TOC_ROW_H - 8, COLOR_SOFT_BG);
+                canvas.fill_rect(hl_x, ry + 4, 8, TOC_ROW_H - 8, COLOR_BLACK);
             }
 
-            let (font_sz, indent, use_bold, color, prefix) = if !has_hierarchy {
-                (35.0, 0, is_active, COLOR_BLACK, "")
-            } else {
-                match item.level {
-                    0 => (38.0, 0, true, COLOR_BLACK, ""),
-                    1 => (35.0, 36, is_active, COLOR_BLACK, ""),
-                    _ => (
-                        32.0,
-                        76,
-                        is_active,
-                        if is_active { COLOR_BLACK } else { COLOR_DARK },
-                        "· ",
-                    ),
-                }
-            };
+            let indent = (item.level.min(3) as i32) * TOC_INDENT_STEP;
+            let tri_x0 = MENU_SIDE_MARGIN + indent;
+            let tx = tri_x0 + if has_tree { TOC_TRIANGLE_COL_W } else { 12 };
 
-            let tx = MENU_SIDE_MARGIN + 18 + indent;
-            let avail_w = (self.width - MENU_SIDE_MARGIN - tx - 16).max(120) as f32;
-            let raw_title = if prefix.is_empty() {
-                item.title.clone()
-            } else {
-                format!("{prefix}{}", item.title)
+            if Self::toc_has_children(&s.book.toc, toc_idx) {
+                let tri_cx = tri_x0 + TOC_TRIANGLE_COL_W / 2 - 6;
+                let tri_cy = ry + TOC_ROW_H / 2;
+                let tri_color = if is_active { COLOR_BLACK } else { COLOR_DARK };
+                if s.toc_expanded.contains(&toc_idx) {
+                    canvas.fill_triangle_down(tri_cx, tri_cy, TOC_TRIANGLE_SIZE, tri_color);
+                } else {
+                    canvas.fill_triangle_right(tri_cx, tri_cy, TOC_TRIANGLE_SIZE, tri_color);
+                }
+            }
+
+            let num_str = Self::toc_item_book_page(s, item).to_string();
+            let num_sz = 38.0;
+            let num_w = fonts.measure_text(&num_str, num_sz);
+            let num_x = right_edge as f32 - num_w;
+            let num_y = ry + ((TOC_ROW_H as f32 - num_sz * 1.15) / 2.0).round() as i32;
+            canvas.draw_text_line(
+                fonts,
+                num_x.round() as i32,
+                num_y,
+                &num_str,
+                num_sz,
+                if is_active { COLOR_BLACK } else { COLOR_GRAY },
+            );
+
+            let (font_sz, color) = match item.level {
+                0 => (48.0, COLOR_BLACK),
+                1 => (44.0, if is_active { COLOR_BLACK } else { COLOR_DARK }),
+                _ => (40.0, if is_active { COLOR_BLACK } else { COLOR_DARK }),
             };
-            let title = fonts.truncate_text(&raw_title, font_sz, avail_w);
+            let use_bold = is_active;
+            let avail_w = (num_x - 24.0 - tx as f32).max(120.0);
+            let title = fonts.truncate_text_styled(&item.title, font_sz, use_bold, avail_w);
             let ty = ry + ((TOC_ROW_H as f32 - font_sz * 1.15) / 2.0).round() as i32;
             if use_bold {
                 canvas.draw_text_line_bold(fonts, tx, ty, &title, font_sz, color);
@@ -3198,42 +3482,43 @@ impl App {
                 canvas.draw_text_line(fonts, tx, ty, &title, font_sz, color);
             }
 
-            let (div_thick, div_color) = if has_hierarchy && item.level == 0 {
+            let (div_thick, div_color) = if has_tree && item.level == 0 {
                 (2, COLOR_GRAY)
             } else {
                 (1, COLOR_LIGHT_GRAY)
             };
+            let div_x = if has_tree && item.level > 0 {
+                tx
+            } else {
+                MENU_SIDE_MARGIN
+            };
             canvas.draw_hline(
-                MENU_SIDE_MARGIN + if has_hierarchy && item.level > 0 { indent } else { 0 },
+                div_x,
                 ry + TOC_ROW_H - div_thick,
-                self.width - MENU_SIDE_MARGIN * 2 - if has_hierarchy && item.level > 0 { indent } else { 0 },
+                (right_edge - div_x).max(0),
                 div_thick,
                 div_color,
             );
         }
+        canvas.clear_clip_y();
 
-        let footer_y = panel_bottom - TOC_FOOTER_H;
-        canvas.draw_hline(0, footer_y, self.width, 2, COLOR_LIGHT_GRAY);
-        let btn_y = footer_y + (TOC_FOOTER_H - TOC_BTN_H) / 2;
+        canvas.draw_hline(0, panel_bottom - 4, self.width, 4, COLOR_BLACK);
 
-        let prev_x0 = MENU_SIDE_MARGIN;
-        let prev_color = if page > 0 { COLOR_BLACK } else { COLOR_LIGHT_GRAY };
-        canvas.draw_rect_border(prev_x0, btn_y, TOC_BTN_W, TOC_BTN_H, 2, prev_color);
-        canvas.draw_text_centered(fonts, prev_x0, btn_y, TOC_BTN_W, TOC_BTN_H, "上一页", 28.0, prev_color);
+        if max_px > 0 {
+            let track_top = list_start + 4;
+            let track_bottom = panel_bottom - 16;
+            let track_h = (track_bottom - track_top).max(40);
+            let track_w = 10;
+            let track_x = self.width - 26;
+            canvas.fill_rect(track_x, track_top, track_w, track_h, COLOR_LIGHT_GRAY);
 
-        let next_x0 = self.width - MENU_SIDE_MARGIN - TOC_BTN_W;
-        let next_color = if page + 1 < total_pages {
-            COLOR_BLACK
-        } else {
-            COLOR_LIGHT_GRAY
-        };
-        canvas.draw_rect_border(next_x0, btn_y, TOC_BTN_W, TOC_BTN_H, 2, next_color);
-        canvas.draw_text_centered(fonts, next_x0, btn_y, TOC_BTN_W, TOC_BTN_H, "下一页", 28.0, next_color);
-
-        let page_info = format!("第 {} / {} 页", page + 1, total_pages);
-        let mid_x0 = prev_x0 + TOC_BTN_W + 16;
-        let mid_w = (next_x0 - 16 - mid_x0).max(80);
-        canvas.draw_text_centered(fonts, mid_x0, btn_y, mid_w, TOC_BTN_H, &page_info, 28.0, COLOR_DARK);
+            let total_h = (total as i32 * TOC_ROW_H).max(viewport_h) as f32;
+            let thumb_h = ((track_h as f32 * (viewport_h as f32 / total_h)).round() as i32)
+                .clamp(56, track_h);
+            let frac = (scroll_px as f32 / max_px.max(1) as f32).clamp(0.0, 1.0);
+            let thumb_y = track_top + ((track_h - thumb_h) as f32 * frac).round() as i32;
+            canvas.fill_rect(track_x - 1, thumb_y, track_w + 2, thumb_h, COLOR_DARK);
+        }
     }
 }
 
@@ -3269,6 +3554,7 @@ mod tests {
                 title: "Chapter 1".to_string(),
                 chapter_idx: 0,
                 level: 0,
+                anchor: None,
             }],
         };
         let paragraphs: Vec<Paragraph> = (0..18)
@@ -3276,6 +3562,7 @@ mod tests {
                 text: format!("Line {i}: Reading on Kindle Oasis should feel effortless and crisp."),
                 is_heading: i == 0,
                 heading_level: if i == 0 { 1 } else { 0 },
+                anchors: Vec::new(),
             })
             .collect();
         let settings = LayoutSettings::default();
@@ -3294,6 +3581,8 @@ mod tests {
             pages,
             page_idx: 0,
             menu_state: ReaderMenuState::Closed,
+            toc_expanded: HashSet::new(),
+            toc_pending_scroll_px: None,
             book_page_counts: None,
             word_card: None,
             selection: None,
@@ -3949,6 +4238,301 @@ mod tests {
             }
             app.render(&mut canvas, &fonts);
             write_gray_png(&out_dir.join("step3_passage_explain.png"), 1264, 1680, &canvas.pixels);
+        }
+    }
+
+    #[test]
+    fn tree_toc_collapse_expand_split_hit_zones_and_anchor_jump() {
+        let mut app = mock_app(Vec::new());
+        let mut sess = mock_session();
+        sess.book.spine = vec!["ch0.xhtml".to_string()];
+        sess.book.toc = vec![
+            TocItem {
+                title: "Cover".to_string(),
+                chapter_idx: 0,
+                level: 0,
+                anchor: Some("a0".to_string()),
+            },
+            TocItem {
+                title: "Part 1".to_string(),
+                chapter_idx: 0,
+                level: 0,
+                anchor: Some("p1".to_string()),
+            },
+            TocItem {
+                title: "Section 1.1".to_string(),
+                chapter_idx: 0,
+                level: 1,
+                anchor: Some("s11".to_string()),
+            },
+            TocItem {
+                title: "Section 1.2".to_string(),
+                chapter_idx: 0,
+                level: 1,
+                anchor: Some("s12".to_string()),
+            },
+            TocItem {
+                title: "Epilogue".to_string(),
+                chapter_idx: 0,
+                level: 0,
+                anchor: Some("epi".to_string()),
+            },
+        ];
+        // Attach anchors to distinct paragraphs spanning multiple pages.
+        assert!(sess.pages.len() >= 2, "mock session should span at least 2 pages");
+        let p1_idx = sess.pages[1].first_para_idx;
+        let last_idx = sess.paragraphs.len() - 1;
+        sess.paragraphs[0].anchors = vec!["a0".to_string()];
+        sess.paragraphs[p1_idx].anchors = vec!["p1".to_string(), "s11".to_string()];
+        sess.paragraphs[last_idx].anchors = vec!["s12".to_string()];
+        sess.book_page_counts = Some(vec![sess.pages.len()]);
+        // Place reader on the last page so "Section 1.2" (child of "Part 1") is active.
+        sess.page_idx = sess.pages.len() - 1;
+        sess.menu_state = ReaderMenuState::TopBar;
+        app.screen = Screen::Reader(sess);
+
+        // Open TOC -> auto-expands "Part 1" (idx 1) and highlights "Section 1.2" (idx 3).
+        let (_, (toc_x0, toc_x1), _) = app.top_bar_button_bounds();
+        assert_eq!(
+            app.handle_event(InputEvent::Tap { x: (toc_x0 + toc_x1) / 2, y: 60 }, None),
+            UpdateResult::Redraw { flashing: false }
+        );
+        if let Screen::Reader(ref s) = app.screen {
+            assert!(matches!(s.menu_state, ReaderMenuState::Toc { scroll_px: 0 }));
+            assert_eq!(App::active_toc_index(s), 3);
+            assert!(s.toc_expanded.contains(&1));
+            assert!(!App::toc_has_children(&s.book.toc, 0));
+            assert!(App::toc_has_children(&s.book.toc, 1));
+            assert!(!App::toc_has_children(&s.book.toc, 4));
+            assert_eq!(
+                App::toc_visible_indices(&s.book.toc, &s.toc_expanded),
+                vec![0, 1, 2, 3, 4]
+            );
+        } else {
+            panic!("expected reader screen");
+        }
+
+        // Tap triangle of "Part 1" (row 1, left of title tx) -> collapses without jumping!
+        let row1_y = TOP_BAR_H + 12 + TOC_ROW_H + TOC_ROW_H / 2;
+        assert!(matches!(
+            app.handle_event(InputEvent::Tap { x: MENU_SIDE_MARGIN + 30, y: row1_y }, None),
+            UpdateResult::RedrawRegion { .. }
+        ));
+        if let Screen::Reader(ref s) = app.screen {
+            assert!(matches!(s.menu_state, ReaderMenuState::Toc { .. }));
+            assert!(!s.toc_expanded.contains(&1));
+            assert_eq!(
+                App::toc_visible_indices(&s.book.toc, &s.toc_expanded),
+                vec![0, 1, 4]
+            );
+        } else {
+            panic!("expected reader screen");
+        }
+
+        // Tap triangle of "Part 1" again -> expands again without jumping!
+        assert!(matches!(
+            app.handle_event(InputEvent::Tap { x: MENU_SIDE_MARGIN + 30, y: row1_y }, None),
+            UpdateResult::RedrawRegion { .. }
+        ));
+        if let Screen::Reader(ref s) = app.screen {
+            assert!(matches!(s.menu_state, ReaderMenuState::Toc { .. }));
+            assert!(s.toc_expanded.contains(&1));
+        }
+
+        // Tap title text of "Cover" (row 0, right of triangle column) -> jumps to anchor page 0 & closes TOC.
+        let row0_y = TOP_BAR_H + 12 + TOC_ROW_H / 2;
+        assert_eq!(
+            app.handle_event(InputEvent::Tap { x: MENU_SIDE_MARGIN + 220, y: row0_y }, None),
+            UpdateResult::Redraw { flashing: true }
+        );
+        if let Screen::Reader(ref s) = app.screen {
+            assert_eq!(s.menu_state, ReaderMenuState::Closed);
+            assert_eq!(s.page_idx, 0);
+        }
+
+        // Verify collapsed default on open when reading a top-level item ("Cover").
+        if let Screen::Reader(ref mut s) = app.screen {
+            s.menu_state = ReaderMenuState::TopBar;
+        }
+        app.handle_event(InputEvent::Tap { x: (toc_x0 + toc_x1) / 2, y: 60 }, None);
+        if let Screen::Reader(ref s) = app.screen {
+            assert!(s.toc_expanded.is_empty());
+            assert_eq!(
+                App::toc_visible_indices(&s.book.toc, &s.toc_expanded),
+                vec![0, 1, 4]
+            );
+        }
+    }
+
+    #[test]
+    fn tree_toc_vertical_swipe_and_scrollbar_jump() {
+        let mut app = mock_app(Vec::new());
+        let mut sess = mock_session();
+        let mut toc = Vec::new();
+        // 1 parent with 10 children + 15 top-level items => 26 total, 16 visible initially
+        toc.push(TocItem {
+            title: "Part 1".to_string(),
+            chapter_idx: 0,
+            level: 0,
+            anchor: None,
+        });
+        for c in 0..10 {
+            toc.push(TocItem {
+                title: format!("Sub {c}"),
+                chapter_idx: 0,
+                level: 1,
+                anchor: None,
+            });
+        }
+        for k in 0..20 {
+            toc.push(TocItem {
+                title: format!("Chapter {}", k + 2),
+                chapter_idx: 0,
+                level: 0,
+                anchor: None,
+            });
+        }
+        sess.book.toc = toc;
+        sess.book_page_counts = Some(vec![100]);
+        sess.menu_state = ReaderMenuState::Toc { scroll_px: 0 };
+        app.screen = Screen::Reader(sess);
+
+        let step_px = (app.toc_viewport_height() / 2).max(TOC_ROW_H);
+        let expected_max = app.toc_max_scroll_px(21);
+        assert!(expected_max > 0);
+
+        // SwipeUp scrolls down by half viewport (crisp region refresh)
+        assert!(matches!(
+            app.handle_event(InputEvent::SwipeUp, None),
+            UpdateResult::RedrawRegion { .. }
+        ));
+        let after_up = match app.screen {
+            Screen::Reader(ref s) => match s.menu_state {
+                ReaderMenuState::Toc { scroll_px } => scroll_px,
+                other => panic!("unexpected menu state: {other:?}"),
+            },
+            _ => panic!("expected reader"),
+        };
+        assert_eq!(after_up, step_px.min(expected_max));
+
+        // SwipeDown scrolls back up to 0
+        assert!(matches!(
+            app.handle_event(InputEvent::SwipeDown, None),
+            UpdateResult::RedrawRegion { .. }
+        ));
+        assert!(matches!(
+            app.screen,
+            Screen::Reader(ReaderSession {
+                menu_state: ReaderMenuState::Toc { scroll_px: 0 },
+                ..
+            })
+        ));
+
+        // Plan A: accumulate VerticalDrag silently (zero mid-drag refreshes) and commit once on VerticalDragEnd.
+        assert_eq!(
+            app.handle_event(
+                InputEvent::VerticalDrag {
+                    start_x: 400,
+                    x: 400,
+                    y: 700,
+                    dy: -60,
+                },
+                None
+            ),
+            UpdateResult::None
+        );
+        assert_eq!(
+            app.handle_event(
+                InputEvent::VerticalDrag {
+                    start_x: 400,
+                    x: 400,
+                    y: 620,
+                    dy: -80,
+                },
+                None
+            ),
+            UpdateResult::None
+        );
+        // Release commits exact accumulated 140px with 1 crisp RedrawRegion pass.
+        assert!(matches!(
+            app.handle_event(InputEvent::VerticalDragEnd, None),
+            UpdateResult::RedrawRegion { .. }
+        ));
+        assert!(matches!(
+            app.screen,
+            Screen::Reader(ReaderSession {
+                menu_state: ReaderMenuState::Toc { scroll_px: 140 },
+                toc_pending_scroll_px: None,
+                ..
+            })
+        ));
+
+        // Dragging on right scrollbar track also commits once on release proportionally.
+        let panel_bottom = TOP_BAR_H + app.toc_panel_height();
+        let list_start = TOP_BAR_H + 12;
+        let list_bottom = panel_bottom - 12;
+        assert_eq!(
+            app.handle_event(
+                InputEvent::VerticalDrag {
+                    start_x: app.width - 20,
+                    x: app.width - 20,
+                    y: (list_start + list_bottom) / 2,
+                    dy: 50,
+                },
+                None
+            ),
+            UpdateResult::None
+        );
+        assert!(matches!(
+            app.handle_event(InputEvent::VerticalDragEnd, None),
+            UpdateResult::RedrawRegion { .. }
+        ));
+        assert!(matches!(
+            app.screen,
+            Screen::Reader(ReaderSession {
+                menu_state: ReaderMenuState::Toc { scroll_px },
+                ..
+            }) if scroll_px > 140 && scroll_px < expected_max
+        ));
+
+        // Tap bottom of right scrollbar track jumps to max_px without closing TOC
+        assert!(matches!(
+            app.handle_event(
+                InputEvent::Tap {
+                    x: app.width - 20,
+                    y: list_bottom,
+                },
+                None
+            ),
+            UpdateResult::RedrawRegion { .. }
+        ));
+        assert!(matches!(
+            app.screen,
+            Screen::Reader(ReaderSession {
+                menu_state: ReaderMenuState::Toc { scroll_px },
+                ..
+            }) if scroll_px == expected_max
+        ));
+
+        // Collapsing Part 1 clamps scroll_px safely
+        if let Screen::Reader(ref mut s) = app.screen {
+            s.toc_expanded.insert(0);
+            s.menu_state = ReaderMenuState::Toc { scroll_px: 0 };
+        }
+        let row0_y = TOP_BAR_H + 12 + TOC_ROW_H / 2;
+        assert!(matches!(
+            app.handle_event(
+                InputEvent::Tap {
+                    x: MENU_SIDE_MARGIN + 30,
+                    y: row0_y,
+                },
+                None
+            ),
+            UpdateResult::RedrawRegion { .. }
+        ));
+        if let Screen::Reader(ref s) = app.screen {
+            assert!(!s.toc_expanded.contains(&0));
+            assert!(matches!(s.menu_state, ReaderMenuState::Toc { scroll_px: 0 }));
         }
     }
 }

@@ -11,6 +11,13 @@ mod platform {
             region_h: i32,
             flashing: i32,
         ) -> i32;
+        fn easydu_fb_draw_y8_region_fast(
+            buf: *const u8,
+            width: i32,
+            height: i32,
+            top_y: i32,
+            region_h: i32,
+        ) -> i32;
         fn easydu_fb_close();
     }
 
@@ -95,6 +102,36 @@ mod platform {
             }
             Ok(())
         }
+
+        pub fn draw_y8_region_fast(
+            &mut self,
+            buf: &[u8],
+            width: usize,
+            height: usize,
+            top_y: i32,
+            region_h: i32,
+        ) -> Result<(), String> {
+            if buf.len() != width * height {
+                return Err(format!(
+                    "framebuffer buffer length mismatch: got {}, expected {}",
+                    buf.len(),
+                    width * height
+                ));
+            }
+            let rc = unsafe {
+                easydu_fb_draw_y8_region_fast(
+                    buf.as_ptr(),
+                    width as i32,
+                    height as i32,
+                    top_y,
+                    region_h,
+                )
+            };
+            if rc != 0 {
+                return Err(format!("easydu_fb_draw_y8_region_fast failed (rc={rc})"));
+            }
+            Ok(())
+        }
     }
 
     impl Drop for Framebuffer {
@@ -144,6 +181,17 @@ mod platform {
             _top_y: i32,
             _region_h: i32,
             _flashing: bool,
+        ) -> Result<(), String> {
+            Err("FBInk framebuffer is only available on Linux".to_string())
+        }
+
+        pub fn draw_y8_region_fast(
+            &mut self,
+            _buf: &[u8],
+            _width: usize,
+            _height: usize,
+            _top_y: i32,
+            _region_h: i32,
         ) -> Result<(), String> {
             Err("FBInk framebuffer is only available on Linux".to_string())
         }

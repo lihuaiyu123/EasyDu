@@ -200,6 +200,13 @@ fn run() -> Result<(), String> {
                 app.render_reader_band(&mut canvas, &fonts, top_y, reg_h);
                 fb.draw_y8_region(&canvas.pixels, width, height, top_y, reg_h, false)?;
             }
+            UpdateResult::RedrawRegionFast {
+                top_y,
+                height: reg_h,
+            } => {
+                app.render_reader_band(&mut canvas, &fonts, top_y, reg_h);
+                fb.draw_y8_region_fast(&canvas.pixels, width, height, top_y, reg_h)?;
+            }
             UpdateResult::FetchAi => {
                 // Draw loading state immediately so e-ink responds before network call
                 app.render(&mut canvas, &fonts);

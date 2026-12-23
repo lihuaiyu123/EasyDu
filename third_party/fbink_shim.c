@@ -99,8 +99,9 @@ int easydu_fb_draw_y8(const uint8_t *buf, int width, int height, int flashing) {
     return 0;
 }
 
-int easydu_fb_draw_y8_region(const uint8_t *buf, int width, int height,
-                             int top_y, int region_h, int flashing) {
+static int draw_y8_region_with_wfm(const uint8_t *buf, int width, int height,
+                                   int top_y, int region_h, int flashing,
+                                   WFM_MODE_INDEX_T wfm_mode) {
     if (g_fbfd < 0 || !g_fb_ptr || !buf || width <= 0 || height <= 0) {
         return -1;
     }
@@ -141,7 +142,7 @@ int easydu_fb_draw_y8_region(const uint8_t *buf, int width, int height,
     memset(&rcfg, 0, sizeof(rcfg));
     rcfg.is_quiet = true;
     rcfg.is_flashing = (flashing != 0);
-    rcfg.wfm_mode = (flashing != 0) ? WFM_GC16 : WFM_AUTO;
+    rcfg.wfm_mode = wfm_mode;
 
     int rc = fbink_refresh(g_fbfd, (uint32_t)top_y, 0,
                            (uint32_t)width, (uint32_t)region_h, &rcfg);
@@ -150,6 +151,18 @@ int easydu_fb_draw_y8_region(const uint8_t *buf, int width, int height,
         return rc;
     }
     return 0;
+}
+
+int easydu_fb_draw_y8_region(const uint8_t *buf, int width, int height,
+                             int top_y, int region_h, int flashing) {
+    return draw_y8_region_with_wfm(
+        buf, width, height, top_y, region_h, flashing,
+        (flashing != 0) ? WFM_GC16 : WFM_AUTO);
+}
+
+int easydu_fb_draw_y8_region_fast(const uint8_t *buf, int width, int height,
+                                  int top_y, int region_h) {
+    return draw_y8_region_with_wfm(buf, width, height, top_y, region_h, 0, WFM_AUTO);
 }
 
 void easydu_fb_close(void) {

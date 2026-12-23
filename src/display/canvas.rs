@@ -202,6 +202,7 @@ impl FontSet {
         }
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub fn char_advance(&self, ch: char, size: f32) -> f32 {
         self.char_advance_styled(ch, size, false)
@@ -243,16 +244,20 @@ impl FontSet {
     }
 
     pub fn truncate_text(&self, text: &str, size: f32, max_w: f32) -> String {
-        if self.measure_text(text, size) <= max_w {
+        self.truncate_text_styled(text, size, false, max_w)
+    }
+
+    pub fn truncate_text_styled(&self, text: &str, size: f32, bold: bool, max_w: f32) -> String {
+        if self.measure_text_styled(text, size, bold) <= max_w {
             return text.to_string();
         }
         let ellipsis = "…";
-        let ellipsis_w = self.measure_text(ellipsis, size);
+        let ellipsis_w = self.measure_text_styled(ellipsis, size, bold);
         let limit = (max_w - ellipsis_w).max(0.0);
         let mut out = String::new();
         let mut w = 0.0f32;
         for ch in text.chars() {
-            let cw = self.char_advance(ch, size);
+            let cw = self.char_advance_styled(ch, size, bold);
             if w + cw > limit {
                 break;
             }
@@ -272,6 +277,8 @@ pub struct Canvas {
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<u8>,
+    clip_y0: i32,
+    clip_y1: i32,
 }
 
 impl Canvas {
@@ -280,7 +287,20 @@ impl Canvas {
             width,
             height,
             pixels: vec![255u8; width * height],
+            clip_y0: 0,
+            clip_y1: height as i32,
         }
+    }
+
+    pub fn set_clip_y(&mut self, y0: i32, y1: i32) {
+        let h = self.height as i32;
+        self.clip_y0 = y0.clamp(0, h);
+        self.clip_y1 = y1.clamp(self.clip_y0, h);
+    }
+
+    pub fn clear_clip_y(&mut self) {
+        self.clip_y0 = 0;
+        self.clip_y1 = self.height as i32;
     }
 
     pub fn clear(&mut self, color: u8) {
@@ -289,7 +309,7 @@ impl Canvas {
 
     #[inline]
     fn blend_pixel(&mut self, x: i32, y: i32, color: u8, coverage: u8) {
-        if x < 0 || y < 0 || coverage == 0 {
+        if x < 0 || y < self.clip_y0 || y >= self.clip_y1 || coverage == 0 {
             return;
         }
         let ux = x as usize;
@@ -313,9 +333,9 @@ impl Canvas {
             return;
         }
         let x0 = x.max(0) as usize;
-        let y0 = y.max(0) as usize;
+        let y0 = y.max(self.clip_y0).max(0) as usize;
         let x1 = (x + w).min(self.width as i32).max(0) as usize;
-        let y1 = (y + h).min(self.height as i32).max(0) as usize;
+        let y1 = (y + h).min(self.clip_y1).min(self.height as i32).max(y0 as i32) as usize;
         for row in y0..y1 {
             let start = row * self.width + x0;
             let end = row * self.width + x1;
@@ -350,6 +370,35 @@ impl Canvas {
 
     pub fn draw_hline(&mut self, x: i32, y: i32, w: i32, thickness: i32, color: u8) {
         self.fill_rect(x, y, w, thickness, color);
+    }
+
+    pub fn fill_triangle_right(&mut self, cx: i32, cy: i32, size: i32, color: u8) {
+        if size <= 0 {
+            return;
+        }
+        let half = size / 2;
+        let w = (size * 3 / 4).max(4);
+        let x0 = cx - w / 2;
+        for dy in -half..=half {
+            let len = ((w as f32) * (1.0 - (dy.abs() as f32) / (half.max(1) as f32)))
+                .round()
+                .max(1.0) as i32;
+            self.fill_rect(x0, cy + dy, len, 1, color);
+        }
+    }
+
+    pub fn fill_triangle_down(&mut self, cx: i32, cy: i32, size: i32, color: u8) {
+        if size <= 0 {
+            return;
+        }
+        let h = (size * 3 / 4).max(4);
+        let y0 = cy - h / 2;
+        for row in 0..h {
+            let len = ((size as f32) * (1.0 - (row as f32) / (h.max(1) as f32)))
+                .round()
+                .max(1.0) as i32;
+            self.fill_rect(cx - len / 2, y0 + row, len, 1, color);
+        }
     }
 
     pub fn draw_rect_border(&mut self, x: i32, y: i32, w: i32, h: i32, t: i32, color: u8) {

@@ -7,6 +7,15 @@ pub enum InputEvent {
     HoldMove { x: i32, y: i32 },
     /// 长按触发后松手
     HoldEnd { x: i32, y: i32 },
+    /// 纵向拖动中（实时跟手滚动；dy > 0 表示手指向下移动）
+    VerticalDrag {
+        start_x: i32,
+        x: i32,
+        y: i32,
+        dy: i32,
+    },
+    /// 纵向拖动结束
+    VerticalDragEnd,
     /// 向左滑: 下一页
     SwipeLeft,
     /// 向右滑: 上一页
@@ -52,6 +61,9 @@ mod platform {
     const LONG_PRESS_MIN_DURATION: Duration = Duration::from_millis(450);
     const HOLD_MOVE_MIN_PX: i32 = 12;
     const HOLD_MOVE_THROTTLE: Duration = Duration::from_millis(40);
+    const VDRAG_START_PX: i32 = 20;
+    const VDRAG_MIN_STEP_PX: i32 = 8;
+    const VDRAG_THROTTLE: Duration = Duration::from_millis(150);
 
     const IOC_WRITE: libc::c_ulong = 1;
     const IOC_READ: libc::c_ulong = 2;
@@ -136,6 +148,9 @@ mod platform {
         last_hold_x: i32,
         last_hold_y: i32,
         last_hold_emit: Option<Instant>,
+        vdrag_active: bool,
+        last_drag_y: i32,
+        last_drag_emit: Option<Instant>,
     }
 
     struct TouchState {
@@ -300,6 +315,7 @@ mod platform {
                 if !s.active
                     || s.pending_release
                     || s.long_press_fired
+                    || s.vdrag_active
                     || !s.has_start_x
                     || !s.has_start_y
                 {
@@ -413,10 +429,13 @@ mod platform {
                 }
                 if (fds[0].revents & libc::POLLIN) != 0 {
                     self.read_touch_event()?;
-                    // Drain immediately buffered touch events to coalesce stale HoldMove positions
+                    // Drain immediately buffered touch events to coalesce stale HoldMove / VerticalDrag positions
                     for _ in 0..64 {
                         if let Some(ev) = self.pending_events.back() {
-                            if !matches!(ev, InputEvent::HoldMove { .. }) {
+                            if !matches!(
+                                ev,
+                                InputEvent::HoldMove { .. } | InputEvent::VerticalDrag { .. }
+                            ) {
                                 break;
                             }
                         }
@@ -510,6 +529,9 @@ mod platform {
                             s.last_hold_x = 0;
                             s.last_hold_y = 0;
                             s.last_hold_emit = None;
+                            s.vdrag_active = false;
+                            s.last_drag_y = 0;
+                            s.last_drag_emit = None;
                         } else if s.active {
                             s.pending_release = true;
                         }
@@ -572,6 +594,58 @@ mod platform {
                                             .push_back(InputEvent::HoldMove { x: hx, y: hy });
                                     }
                                 }
+                            } else if s.active
+                                && !s.long_press_fired
+                                && s.has_start_x
+                                && s.has_start_y
+                            {
+                                let dx = s.x - s.start_x;
+                                let dy = s.y - s.start_y;
+                                if !s.vdrag_active {
+                                    if dy.abs() >= VDRAG_START_PX && dy.abs() > dx.abs() {
+                                        s.vdrag_active = true;
+                                        s.last_drag_y = s.y;
+                                        s.last_drag_emit = Some(Instant::now());
+                                        self.pending_events.push_back(InputEvent::VerticalDrag {
+                                            start_x: s.start_x,
+                                            x: s.x,
+                                            y: s.y,
+                                            dy,
+                                        });
+                                    }
+                                } else {
+                                    let inc_dy = s.y - s.last_drag_y;
+                                    let ready = s
+                                        .last_drag_emit
+                                        .map(|t| t.elapsed() >= VDRAG_THROTTLE)
+                                        .unwrap_or(true);
+                                    if inc_dy.abs() >= VDRAG_MIN_STEP_PX && ready {
+                                        let vx = s.x;
+                                        let vy = s.y;
+                                        s.last_drag_y = vy;
+                                        s.last_drag_emit = Some(Instant::now());
+                                        if let Some(InputEvent::VerticalDrag {
+                                            x,
+                                            y,
+                                            dy: prev_dy,
+                                            ..
+                                        }) = self.pending_events.back_mut()
+                                        {
+                                            *x = vx;
+                                            *y = vy;
+                                            *prev_dy += inc_dy;
+                                        } else {
+                                            self.pending_events.push_back(
+                                                InputEvent::VerticalDrag {
+                                                    start_x: s.start_x,
+                                                    x: vx,
+                                                    y: vy,
+                                                    dy: inc_dy,
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
                             }
                             continue;
                         }
@@ -587,6 +661,8 @@ mod platform {
                             .unwrap_or(Duration::ZERO);
 
                         let already_fired = s.long_press_fired;
+                        let was_vdrag = s.vdrag_active;
+                        let prev_drag_y = s.last_drag_y;
                         s.pending_release = false;
                         s.active = false;
                         s.has_start_x = false;
@@ -596,11 +672,30 @@ mod platform {
                         s.last_hold_x = 0;
                         s.last_hold_y = 0;
                         s.last_hold_emit = None;
+                        s.vdrag_active = false;
+                        s.last_drag_y = 0;
+                        s.last_drag_emit = None;
 
                         if already_fired {
                             eprintln!("[easydu] touch slot={idx} hold-end ({x},{y})");
                             self.pending_events
                                 .push_back(InputEvent::HoldEnd { x, y });
+                            continue;
+                        }
+                        if was_vdrag {
+                            if y != prev_drag_y {
+                                self.pending_events.push_back(InputEvent::VerticalDrag {
+                                    start_x,
+                                    x,
+                                    y,
+                                    dy: y - prev_drag_y,
+                                });
+                            }
+                            eprintln!(
+                                "[easydu] touch slot={idx} vdrag-end ({start_x},{start_y})->({x},{y}) dy={dy} held={}ms",
+                                held.as_millis()
+                            );
+                            self.pending_events.push_back(InputEvent::VerticalDragEnd);
                             continue;
                         }
 

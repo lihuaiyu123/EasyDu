@@ -20,14 +20,17 @@ pub struct Paragraph {
     pub is_heading: bool,
     /// 0 = body, 1 = major heading (h1 / chapter title), 2 = subheading (h2..h6 / subhead)
     pub heading_level: u8,
+    pub anchors: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TocItem {
     pub title: String,
     pub chapter_idx: usize,
-    /// 0 = top/part (总标题), 1 = chapter (大标题), 2 = section (小标题)
+    /// Nesting depth in the EPUB TOC (0 = top-level, 1 = child, 2 = grandchild, ...)
     pub level: u8,
+    /// Optional `#fragment` anchor inside the chapter XHTML (percent-decoded)
+    pub anchor: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -242,6 +245,7 @@ struct OpfData {
     spine: Vec<String>,
     ncx_path: Option<String>,
     nav_path: Option<String>,
+    guide_toc_path: Option<String>,
 }
 
 fn parse_opf(xml: &str, opf_path: &str) -> Result<OpfData, String> {
@@ -262,6 +266,7 @@ fn parse_opf(xml: &str, opf_path: &str) -> Result<OpfData, String> {
     let mut toc_ncx_id: Option<String> = None;
     let mut ncx_fallback: Option<String> = None;
     let mut nav_path: Option<String> = None;
+    let mut guide_toc_path: Option<String> = None;
 
     loop {
         match reader.read_event() {
@@ -290,6 +295,8 @@ fn parse_opf(xml: &str, opf_path: &str) -> Result<OpfData, String> {
                     );
                 } else if lname.eq_ignore_ascii_case(b"itemref") {
                     register_spine_item(e, &mut spine_ids);
+                } else if lname.eq_ignore_ascii_case(b"reference") && guide_toc_path.is_none() {
+                    guide_toc_path = extract_guide_toc_href(e, base_dir);
                 }
             }
             Ok(Event::Empty(ref e)) => {
@@ -305,6 +312,8 @@ fn parse_opf(xml: &str, opf_path: &str) -> Result<OpfData, String> {
                     );
                 } else if lname.eq_ignore_ascii_case(b"itemref") {
                     register_spine_item(e, &mut spine_ids);
+                } else if lname.eq_ignore_ascii_case(b"reference") && guide_toc_path.is_none() {
+                    guide_toc_path = extract_guide_toc_href(e, base_dir);
                 }
             }
             Ok(Event::Text(ref e)) => {
@@ -354,7 +363,32 @@ fn parse_opf(xml: &str, opf_path: &str) -> Result<OpfData, String> {
         spine,
         ncx_path,
         nav_path,
+        guide_toc_path,
     })
+}
+
+fn extract_guide_toc_href(
+    e: &quick_xml::events::BytesStart<'_>,
+    base_dir: &str,
+) -> Option<String> {
+    let mut is_toc = false;
+    let mut href = None;
+    for attr in e.attributes().flatten() {
+        let key = attr.key.as_ref();
+        let Ok(val) = attr.unescape_value() else {
+            continue;
+        };
+        if key.eq_ignore_ascii_case(b"type") && val.eq_ignore_ascii_case("toc") {
+            is_toc = true;
+        } else if key.eq_ignore_ascii_case(b"href") {
+            href = Some(val.into_owned());
+        }
+    }
+    if is_toc {
+        href.map(|h| resolve_relative_path(base_dir, &h))
+    } else {
+        None
+    }
 }
 
 fn register_manifest_item(
@@ -436,6 +470,16 @@ fn clean_toc_title(raw: &str) -> String {
     out.trim().to_string()
 }
 
+fn extract_fragment(href: &str) -> Option<String> {
+    let (_, frag) = href.split_once('#')?;
+    let decoded = percent_decode(frag).trim().to_string();
+    if decoded.is_empty() {
+        None
+    } else {
+        Some(decoded)
+    }
+}
+
 fn dedup_toc(items: Vec<TocItem>) -> Vec<TocItem> {
     let mut out: Vec<TocItem> = Vec::with_capacity(items.len());
     for item in items {
@@ -443,7 +487,10 @@ fn dedup_toc(items: Vec<TocItem>) -> Vec<TocItem> {
             continue;
         }
         if let Some(last) = out.last() {
-            if last.title == item.title && last.chapter_idx == item.chapter_idx {
+            if last.title == item.title
+                && last.chapter_idx == item.chapter_idx
+                && last.anchor == item.anchor
+            {
                 continue;
             }
         }
@@ -499,7 +546,8 @@ fn parse_ncx_toc(xml: &str, base_dir: &str, spine: &[String]) -> Vec<TocItem> {
                                 items.push(TocItem {
                                     title,
                                     chapter_idx: ch_idx,
-                                    level: (nav_depth.saturating_sub(1)).min(2) as u8,
+                                    level: nav_depth.saturating_sub(1).min(255) as u8,
+                                    anchor: extract_fragment(&src),
                                 });
                                 if let Some(slot) = href_stack.last_mut() {
                                     *slot = None;
@@ -528,7 +576,8 @@ fn parse_ncx_toc(xml: &str, base_dir: &str, spine: &[String]) -> Vec<TocItem> {
                                 items.push(TocItem {
                                     title,
                                     chapter_idx: ch_idx,
-                                    level: (nav_depth.saturating_sub(1)).min(2) as u8,
+                                    level: nav_depth.saturating_sub(1).min(255) as u8,
+                                    anchor: extract_fragment(&src),
                                 });
                             }
                         }
@@ -627,7 +676,8 @@ fn parse_nav_toc(xhtml: &str, base_dir: &str, spine: &[String]) -> Vec<TocItem> 
                                 let entry = TocItem {
                                     title,
                                     chapter_idx: ch_idx,
-                                    level: (list_depth.saturating_sub(1)).min(2) as u8,
+                                    level: list_depth.saturating_sub(1).min(255) as u8,
+                                    anchor: extract_fragment(&href),
                                 };
                                 if nav_is_toc {
                                     toc_items.push(entry);
@@ -662,32 +712,336 @@ fn parse_nav_toc(xhtml: &str, base_dir: &str, spine: &[String]) -> Vec<TocItem> 
     }
 }
 
+fn strip_suffix_ci<'a>(full: &'a str, suffix: &str) -> Option<&'a str> {
+    let mut f_chars = full.char_indices().rev();
+    let mut s_chars = suffix.chars().rev();
+    while let Some(sc) = s_chars.next() {
+        let (_, fc) = f_chars.next()?;
+        if !fc.to_lowercase().eq(sc.to_lowercase()) {
+            return None;
+        }
+    }
+    match f_chars.next() {
+        Some((idx, ch)) => Some(&full[..idx + ch.len_utf8()]),
+        None => Some(""),
+    }
+}
+
+fn enrich_toc_from_guide(
+    items: &mut [TocItem],
+    guide_xhtml: &str,
+    base_dir: &str,
+    spine: &[String],
+) {
+    let mut reader = Reader::from_str(guide_xhtml);
+    reader.config_mut().trim_text(false);
+
+    let mut prefixes: HashMap<(usize, String), String> = HashMap::new();
+    let mut in_block = false;
+    let mut a_depth: usize = 0;
+    let mut link_count: usize = 0;
+    let mut block_text = String::new();
+    let mut link_text = String::new();
+    let mut link_href: Option<String> = None;
+
+    let finish_block = |block_text: &mut String,
+                        link_text: &mut String,
+                        link_href: &mut Option<String>,
+                        link_count: &mut usize,
+                        prefixes: &mut HashMap<(usize, String), String>| {
+        if *link_count == 1 {
+            if let Some(href) = link_href.take() {
+                let full = clean_toc_title(block_text);
+                let link = clean_toc_title(link_text);
+                if !full.is_empty() && !link.is_empty() && full.len() > link.len() {
+                    if let Some(prefix) = strip_suffix_ci(&full, &link) {
+                        let p_trim = prefix.trim();
+                        if !p_trim.is_empty() && p_trim.chars().count() <= 32 {
+                            let resolved = resolve_relative_path(base_dir, &href);
+                            if let Some(ch_idx) = find_spine_index(spine, &resolved) {
+                                let key = normalize_heading_key(&link);
+                                if !key.is_empty() {
+                                    prefixes.entry((ch_idx, key)).or_insert(full);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        block_text.clear();
+        link_text.clear();
+        *link_href = None;
+        *link_count = 0;
+    };
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => {
+                let tag = local_name(e.name().as_ref()).to_ascii_lowercase();
+                if matches!(tag.as_slice(), b"p" | b"div" | b"li" | b"blockquote" | b"tr") {
+                    if in_block {
+                        finish_block(
+                            &mut block_text,
+                            &mut link_text,
+                            &mut link_href,
+                            &mut link_count,
+                            &mut prefixes,
+                        );
+                    }
+                    in_block = true;
+                    a_depth = 0;
+                } else if in_block && tag == b"a" {
+                    a_depth += 1;
+                    if a_depth == 1 {
+                        let mut href_val = None;
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref().eq_ignore_ascii_case(b"href") {
+                                if let Ok(v) = attr.unescape_value() {
+                                    href_val = Some(v.into_owned());
+                                }
+                            }
+                        }
+                        if href_val.is_some() {
+                            link_count += 1;
+                            link_href = href_val;
+                            link_text.clear();
+                        }
+                    }
+                }
+            }
+            Ok(Event::Text(ref e)) => {
+                if in_block {
+                    if let Ok(raw) = std::str::from_utf8(e.as_ref()) {
+                        let decoded = decode_html_entities(raw);
+                        block_text.push_str(&decoded);
+                        if a_depth > 0 {
+                            link_text.push_str(&decoded);
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let tag = local_name(e.name().as_ref()).to_ascii_lowercase();
+                if tag == b"a" && a_depth > 0 {
+                    a_depth -= 1;
+                } else if in_block
+                    && matches!(tag.as_slice(), b"p" | b"div" | b"li" | b"blockquote" | b"tr")
+                {
+                    finish_block(
+                        &mut block_text,
+                        &mut link_text,
+                        &mut link_href,
+                        &mut link_count,
+                        &mut prefixes,
+                    );
+                    in_block = false;
+                    a_depth = 0;
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+    }
+
+    if prefixes.is_empty() {
+        return;
+    }
+    for item in items.iter_mut() {
+        let key = normalize_heading_key(&item.title);
+        if let Some(full) = prefixes.get(&(item.chapter_idx, key)) {
+            if full.len() > item.title.len() {
+                item.title = full.clone();
+            }
+        }
+    }
+}
+
+fn is_part_token(tok: &str) -> bool {
+    let t = tok
+        .trim_end_matches(|c: char| matches!(c, ':' | '：' | '.' | '-' | '—' | '–' | ','))
+        .to_ascii_lowercase();
+    if t.is_empty() {
+        return false;
+    }
+    if t.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    matches!(
+        t.as_str(),
+        "i" | "ii"
+            | "iii"
+            | "iv"
+            | "v"
+            | "vi"
+            | "vii"
+            | "viii"
+            | "ix"
+            | "x"
+            | "xi"
+            | "xii"
+            | "one"
+            | "two"
+            | "three"
+            | "four"
+            | "five"
+            | "six"
+            | "seven"
+            | "eight"
+            | "nine"
+            | "ten"
+            | "eleven"
+            | "twelve"
+            | "first"
+            | "second"
+            | "third"
+            | "fourth"
+            | "fifth"
+            | "sixth"
+            | "seventh"
+            | "eighth"
+            | "ninth"
+            | "tenth"
+    )
+}
+
+fn is_part_heading(title: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    for prefix in ["part ", "book "] {
+        if let Some(rest) = low.strip_prefix(prefix) {
+            if let Some(first_tok) = rest.split_whitespace().next() {
+                if is_part_token(first_tok) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(rest) = t.strip_prefix('第') {
+        if let Some(idx) = rest.chars().take(5).position(|c| matches!(c, '部' | '篇' | '卷')) {
+            return idx > 0;
+        }
+    }
+    if let Some(rest) = t.strip_prefix('卷') {
+        if let Some(ch) = rest.chars().next() {
+            return ch.is_ascii_digit()
+                || "一二三四五六七八九十百".contains(ch);
+        }
+    }
+    false
+}
+
+fn is_backmatter_heading(title: &str) -> bool {
+    let key = normalize_heading_key(title);
+    if key.is_empty() {
+        return false;
+    }
+    const EN_BACK: &[&str] = &[
+        "epilogue",
+        "afterword",
+        "postscript",
+        "glossary",
+        "appendix",
+        "notes",
+        "endnotes",
+        "bibliography",
+        "references",
+        "acknowledgments",
+        "acknowledgements",
+        "index",
+        "about the author",
+        "colophon",
+        "copyright",
+    ];
+    for kw in EN_BACK {
+        if key == *kw
+            || key
+                .strip_prefix(kw)
+                .map(|r| r.starts_with(' ') || r.starts_with(':') || r.starts_with('-'))
+                .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    const ZH_BACK: &[&str] = &["后记", "跋", "附录", "注释", "参考文献", "致谢", "索引", "版权"];
+    ZH_BACK.iter().any(|kw| key.starts_with(kw))
+}
+
+fn group_flat_parts_in_toc(items: &mut [TocItem]) {
+    let needs_grouping = items.iter().enumerate().any(|(i, it)| {
+        it.level == 0
+            && is_part_heading(&it.title)
+            && items[i + 1..]
+                .iter()
+                .take_while(|n| {
+                    !(n.level == 0
+                        && (is_part_heading(&n.title) || is_backmatter_heading(&n.title)))
+                })
+                .any(|n| n.level == 0)
+    });
+    if !needs_grouping {
+        return;
+    }
+
+    let mut in_part = false;
+    let mut in_shifted_chapter = false;
+    for item in items.iter_mut() {
+        if item.level == 0 {
+            if is_part_heading(&item.title) {
+                in_part = true;
+                in_shifted_chapter = false;
+            } else if is_backmatter_heading(&item.title) {
+                in_part = false;
+                in_shifted_chapter = false;
+            } else if in_part {
+                item.level = item.level.saturating_add(1);
+                in_shifted_chapter = true;
+            }
+        } else if in_part && in_shifted_chapter {
+            item.level = item.level.saturating_add(1);
+        }
+    }
+}
+
 fn load_toc(archive: &mut ZipArchive<File>, opf: &OpfData) -> Vec<TocItem> {
+    let mut items = Vec::new();
     if let Some(ref nav_path) = opf.nav_path {
         if let Ok(xhtml) = read_zip_text(archive, nav_path) {
             let base = nav_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-            let items = parse_nav_toc(&xhtml, base, &opf.spine);
-            if !items.is_empty() {
-                return items;
+            items = parse_nav_toc(&xhtml, base, &opf.spine);
+        }
+    }
+    if items.is_empty() {
+        if let Some(ref ncx_path) = opf.ncx_path {
+            if let Ok(xml) = read_zip_text(archive, ncx_path) {
+                let base = ncx_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                items = parse_ncx_toc(&xml, base, &opf.spine);
             }
         }
     }
-    if let Some(ref ncx_path) = opf.ncx_path {
-        if let Ok(xml) = read_zip_text(archive, ncx_path) {
-            let base = ncx_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-            let items = parse_ncx_toc(&xml, base, &opf.spine);
-            if !items.is_empty() {
-                return items;
-            }
+    if items.is_empty() {
+        return (0..opf.spine.len())
+            .map(|i| TocItem {
+                title: format!("第 {} 章", i + 1),
+                chapter_idx: i,
+                level: 0,
+                anchor: None,
+            })
+            .collect();
+    }
+
+    if let Some(ref guide_path) = opf.guide_toc_path {
+        if let Ok(guide_xhtml) = read_zip_text(archive, guide_path) {
+            let base = guide_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+            enrich_toc_from_guide(&mut items, &guide_xhtml, base, &opf.spine);
         }
     }
-    (0..opf.spine.len())
-        .map(|i| TocItem {
-            title: format!("第 {} 章", i + 1),
-            chapter_idx: i,
-            level: 0,
-        })
-        .collect()
+    group_flat_parts_in_toc(&mut items);
+    items
 }
 
 fn register_spine_item(e: &quick_xml::events::BytesStart<'_>, spine_ids: &mut Vec<String>) {
@@ -938,12 +1292,14 @@ impl EpubBook {
         let file = File::open(&self.path).map_err(|e| format!("open epub: {e}"))?;
         let mut archive = ZipArchive::new(file).map_err(|e| format!("zip open: {e}"))?;
         let html = read_zip_text(&mut archive, entry_path)?;
-        let paras = parse_xhtml_paragraphs(&html);
+        let mut paras = parse_xhtml_paragraphs(&html);
+        apply_toc_headings(&mut paras, &self.toc, chapter_idx);
         if paras.is_empty() {
             Ok(vec![Paragraph {
                 text: "（本节为封面或图片页，请继续翻页）".to_string(),
                 is_heading: false,
                 heading_level: 0,
+                anchors: Vec::new(),
             }])
         } else {
             Ok(paras)
@@ -1029,10 +1385,125 @@ fn is_block_tag(tag: &[u8]) -> bool {
         )
 }
 
+fn collect_element_anchors(
+    tag: &[u8],
+    e: &quick_xml::events::BytesStart<'_>,
+    out: &mut Vec<String>,
+) {
+    let is_anchor_tag = tag == b"a";
+    for attr in e.attributes().flatten() {
+        let key = attr.key.as_ref();
+        let is_id = key.eq_ignore_ascii_case(b"id");
+        let is_name = is_anchor_tag && key.eq_ignore_ascii_case(b"name");
+        if !is_id && !is_name {
+            continue;
+        }
+        if let Ok(val) = attr.unescape_value() {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && !out.iter().any(|a| a == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+}
+
+fn is_bold_element(tag: &[u8], e: &quick_xml::events::BytesStart<'_>) -> bool {
+    if tag == b"b" || tag == b"strong" {
+        return true;
+    }
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref().eq_ignore_ascii_case(b"class") {
+            if let Ok(val) = attr.unescape_value() {
+                if val
+                    .split_whitespace()
+                    .any(|tok| tok.to_ascii_lowercase().contains("bold"))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn ends_like_sentence(s: &str) -> bool {
+    matches!(
+        s.chars().last(),
+        Some('.' | '。' | ',' | '，' | ';' | '；' | ':' | '：')
+    )
+}
+
+fn normalize_heading_key(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_ws = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() && !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_ws = false;
+        }
+    }
+    out.trim()
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '“' | '”' | '‘' | '’' | '.' | ':' | '：' | ';' | '；' | '—' | '–' | '-'
+            )
+        })
+        .trim()
+        .to_string()
+}
+
+fn apply_toc_headings(paras: &mut [Paragraph], toc: &[TocItem], chapter_idx: usize) {
+    let promote = |para: &mut Paragraph, desired_level: u8| {
+        if para.heading_level == 0 || desired_level < para.heading_level {
+            para.heading_level = desired_level;
+            para.is_heading = true;
+        }
+    };
+
+    for item in toc.iter().filter(|t| t.chapter_idx == chapter_idx) {
+        let desired_level: u8 = if item.level == 0 { 1 } else { 2 };
+        let mut matched_by_anchor = false;
+        if let Some(ref anc) = item.anchor {
+            if let Some(para) = paras
+                .iter_mut()
+                .find(|p| p.anchors.iter().any(|a| a == anc))
+            {
+                if para.text.chars().count() <= 160 {
+                    promote(para, desired_level);
+                }
+                matched_by_anchor = true;
+            }
+        }
+        if matched_by_anchor {
+            continue;
+        }
+        let key = normalize_heading_key(&item.title);
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(para) = paras
+            .iter_mut()
+            .find(|p| p.text.chars().count() <= 160 && normalize_heading_key(&p.text) == key)
+        {
+            promote(para, desired_level);
+        }
+    }
+}
+
 fn flush_paragraph(
     buf: &mut String,
     heading_level: u8,
     from_class_heuristic: bool,
+    all_bold: bool,
+    pending_anchors: &mut Vec<String>,
     out: &mut Vec<Paragraph>,
 ) {
     let mut normalized = String::with_capacity(buf.len());
@@ -1051,15 +1522,23 @@ fn flush_paragraph(
     let trimmed = normalized.trim().to_string();
     buf.clear();
     if !trimmed.is_empty() {
-        let final_level = if from_class_heuristic && trimmed.chars().count() > 120 {
+        let mut final_level = if from_class_heuristic && trimmed.chars().count() > 120 {
             0
         } else {
             heading_level
         };
+        if final_level == 0
+            && all_bold
+            && trimmed.chars().count() <= 100
+            && !ends_like_sentence(&trimmed)
+        {
+            final_level = 2;
+        }
         out.push(Paragraph {
             text: trimmed,
             is_heading: final_level > 0,
             heading_level: final_level,
+            anchors: std::mem::take(pending_anchors),
         });
     }
 }
@@ -1072,6 +1551,10 @@ pub fn parse_xhtml_paragraphs(html: &str) -> Vec<Paragraph> {
     let mut current = String::new();
     let mut current_heading_level: u8 = 0;
     let mut current_from_heuristic = false;
+    let mut pending_anchors: Vec<String> = Vec::new();
+    let mut bold_stack: Vec<bool> = Vec::new();
+    let mut saw_any_text = false;
+    let mut all_text_bold = true;
     let mut skip_depth: usize = 0;
 
     loop {
@@ -1090,21 +1573,34 @@ pub fn parse_xhtml_paragraphs(html: &str) -> Vec<Paragraph> {
                         &mut current,
                         current_heading_level,
                         current_from_heuristic,
+                        saw_any_text && all_text_bold,
+                        &mut pending_anchors,
                         &mut paragraphs,
                     );
+                    saw_any_text = false;
+                    all_text_bold = true;
                     let (lvl, heur) = class_heading_level(&tag, e);
                     current_heading_level = lvl;
                     current_from_heuristic = heur;
+                    collect_element_anchors(&tag, e, &mut pending_anchors);
                 } else if tag == b"br" || tag == b"hr" {
                     flush_paragraph(
                         &mut current,
                         current_heading_level,
                         current_from_heuristic,
+                        saw_any_text && all_text_bold,
+                        &mut pending_anchors,
                         &mut paragraphs,
                     );
+                    saw_any_text = false;
+                    all_text_bold = true;
                     current_heading_level = 0;
                     current_from_heuristic = false;
+                    collect_element_anchors(&tag, e, &mut pending_anchors);
+                } else {
+                    collect_element_anchors(&tag, e, &mut pending_anchors);
                 }
+                bold_stack.push(is_bold_element(&tag, e));
             }
             Ok(Event::Empty(ref e)) => {
                 if skip_depth > 0 {
@@ -1116,11 +1612,16 @@ pub fn parse_xhtml_paragraphs(html: &str) -> Vec<Paragraph> {
                         &mut current,
                         current_heading_level,
                         current_from_heuristic,
+                        saw_any_text && all_text_bold,
+                        &mut pending_anchors,
                         &mut paragraphs,
                     );
+                    saw_any_text = false;
+                    all_text_bold = true;
                     current_heading_level = 0;
                     current_from_heuristic = false;
                 }
+                collect_element_anchors(&tag, e, &mut pending_anchors);
             }
             Ok(Event::End(ref e)) => {
                 let tag = local_name(e.name().as_ref()).to_ascii_lowercase();
@@ -1136,18 +1637,30 @@ pub fn parse_xhtml_paragraphs(html: &str) -> Vec<Paragraph> {
                         &mut current,
                         current_heading_level,
                         current_from_heuristic,
+                        saw_any_text && all_text_bold,
+                        &mut pending_anchors,
                         &mut paragraphs,
                     );
+                    saw_any_text = false;
+                    all_text_bold = true;
                     current_heading_level = 0;
                     current_from_heuristic = false;
                 }
+                bold_stack.pop();
             }
             Ok(Event::Text(ref e)) => {
                 if skip_depth > 0 {
                     continue;
                 }
                 if let Ok(raw) = std::str::from_utf8(e.as_ref()) {
-                    current.push_str(&decode_html_entities(raw));
+                    let decoded = decode_html_entities(raw);
+                    if decoded.chars().any(|c| !c.is_whitespace()) {
+                        saw_any_text = true;
+                        if !bold_stack.iter().any(|&b| b) {
+                            all_text_bold = false;
+                        }
+                    }
+                    current.push_str(&decoded);
                 }
             }
             Ok(Event::CData(ref e)) => {
@@ -1155,6 +1668,12 @@ pub fn parse_xhtml_paragraphs(html: &str) -> Vec<Paragraph> {
                     continue;
                 }
                 if let Ok(raw) = std::str::from_utf8(e.as_ref()) {
+                    if raw.chars().any(|c| !c.is_whitespace()) {
+                        saw_any_text = true;
+                        if !bold_stack.iter().any(|&b| b) {
+                            all_text_bold = false;
+                        }
+                    }
                     current.push_str(raw);
                 }
             }
@@ -1170,6 +1689,8 @@ pub fn parse_xhtml_paragraphs(html: &str) -> Vec<Paragraph> {
         &mut current,
         current_heading_level,
         current_from_heuristic,
+        saw_any_text && all_text_bold,
+        &mut pending_anchors,
         &mut paragraphs,
     );
     paragraphs
@@ -1315,26 +1836,46 @@ mod tests {
         </navMap></ncx>"#;
         let items = parse_ncx_toc(ncx, "OEBPS", &spine);
         assert_eq!(items.len(), 3);
-        assert_eq!((items[0].title.as_str(), items[0].chapter_idx, items[0].level), ("Part I", 0, 0));
-        assert_eq!((items[1].title.as_str(), items[1].chapter_idx, items[1].level), ("Chapter One", 1, 1));
-        assert_eq!((items[2].title.as_str(), items[2].chapter_idx, items[2].level), ("Section 1.1", 2, 2));
+        assert_eq!((items[0].title.as_str(), items[0].chapter_idx, items[0].level, items[0].anchor.as_deref()), ("Part I", 0, 0, Some("s1")));
+        assert_eq!((items[1].title.as_str(), items[1].chapter_idx, items[1].level, items[1].anchor.as_deref()), ("Chapter One", 1, 1, None));
+        assert_eq!((items[2].title.as_str(), items[2].chapter_idx, items[2].level, items[2].anchor.as_deref()), ("Section 1.1", 2, 2, None));
 
         let nav = r#"<html><body><nav epub:type="toc"><ol>
             <li><a href="text/ch1.xhtml">第一部</a>
                 <ol>
                     <li><a href="text/ch2.xhtml#top">第一章</a>
                         <ol>
-                            <li><a href="text/ch3.xhtml">1.1 小节</a></li>
+                            <li><a href="text/ch3.xhtml">1.1 小节</a>
+                                <ol>
+                                    <li><a href="text/ch3.xhtml#sub%201">1.1.1 深层</a></li>
+                                </ol>
+                            </li>
                         </ol>
                     </li>
                 </ol>
             </li>
         </ol></nav></body></html>"#;
         let nav_items = parse_nav_toc(nav, "OEBPS", &spine);
-        assert_eq!(nav_items.len(), 3);
-        assert_eq!((nav_items[0].title.as_str(), nav_items[0].level), ("第一部", 0));
-        assert_eq!((nav_items[1].title.as_str(), nav_items[1].level), ("第一章", 1));
-        assert_eq!((nav_items[2].title.as_str(), nav_items[2].level), ("1.1 小节", 2));
+        assert_eq!(nav_items.len(), 4);
+        assert_eq!((nav_items[0].title.as_str(), nav_items[0].level, nav_items[0].anchor.as_deref()), ("第一部", 0, None));
+        assert_eq!((nav_items[1].title.as_str(), nav_items[1].level, nav_items[1].anchor.as_deref()), ("第一章", 1, Some("top")));
+        assert_eq!((nav_items[2].title.as_str(), nav_items[2].level, nav_items[2].anchor.as_deref()), ("1.1 小节", 2, None));
+        assert_eq!((nav_items[3].title.as_str(), nav_items[3].level, nav_items[3].anchor.as_deref()), ("1.1.1 深层", 3, Some("sub 1")));
+    }
+
+    #[test]
+    fn xhtml_anchors_attach_to_headings_and_following_paragraphs() {
+        let html = r#"<html><body>
+            <div id="wrap-sec">
+                <a id="empty-anchor"></a>
+                <blockquote id="filepos52554">Section Heading</blockquote>
+            </div>
+            <p><a name="named-mark"/>Following body paragraph.</p>
+        </body></html>"#;
+        let paras = parse_xhtml_paragraphs(html);
+        assert_eq!(paras.len(), 2);
+        assert_eq!(paras[0].anchors, vec!["wrap-sec", "empty-anchor", "filepos52554"]);
+        assert_eq!(paras[1].anchors, vec!["named-mark"]);
     }
 
     #[test]
@@ -1357,5 +1898,127 @@ mod tests {
         assert_eq!((paras[3].is_heading, paras[3].heading_level), (true, 2));
         assert_eq!((paras[4].is_heading, paras[4].heading_level), (false, 0));
         assert_eq!((paras[5].is_heading, paras[5].heading_level), (false, 0));
+    }
+
+    #[test]
+    fn calibre_bold_blockquotes_and_toc_promote_headings() {
+        let html = r#"<html><body>
+            <blockquote id="filepos52453" class="calibre21"><span class="calibre11"><span class="bold">PROLOGUE</span></span></blockquote>
+            <blockquote id="filepos52554" class="calibre22"><span class="calibre2"><span class="bold">ON THE PLUMAGE OF BIRDS</span></span></blockquote>
+            <p><b>Standalone Subhead</b></p>
+            <p>Normal body with an inline <b>bold word</b> inside.</p>
+            <p><b>A bold sentence that ends with a period should remain body text.</b></p>
+        </body></html>"#;
+        let mut paras = parse_xhtml_paragraphs(html);
+        let toc = vec![
+            TocItem {
+                title: "Prologue".to_string(),
+                chapter_idx: 0,
+                level: 0,
+                anchor: Some("filepos52453".to_string()),
+            },
+            TocItem {
+                title: "On the Plumage of Birds".to_string(),
+                chapter_idx: 0,
+                level: 1,
+                anchor: Some("filepos52554".to_string()),
+            },
+        ];
+        apply_toc_headings(&mut paras, &toc, 0);
+        assert_eq!(paras.len(), 5);
+        assert_eq!((paras[0].is_heading, paras[0].heading_level), (true, 1));
+        assert_eq!((paras[1].is_heading, paras[1].heading_level), (true, 2));
+        assert_eq!((paras[2].is_heading, paras[2].heading_level), (true, 2));
+        assert_eq!((paras[3].is_heading, paras[3].heading_level), (false, 0));
+        assert_eq!((paras[4].is_heading, paras[4].heading_level), (false, 0));
+    }
+
+    #[test]
+    fn guide_toc_restores_prefixes_and_groups_flat_parts() {
+        let spine = vec![
+            "ch0.html".to_string(),
+            "ch1.html".to_string(),
+            "ch2.html".to_string(),
+            "ch3.html".to_string(),
+            "ch4.html".to_string(),
+        ];
+        let mut items = vec![
+            TocItem {
+                title: "Prologue".to_string(),
+                chapter_idx: 0,
+                level: 0,
+                anchor: None,
+            },
+            TocItem {
+                title: "UMBERTO ECO'S ANTILIBRARY".to_string(),
+                chapter_idx: 1,
+                level: 0,
+                anchor: None,
+            },
+            TocItem {
+                title: "The Apprenticeship".to_string(),
+                chapter_idx: 2,
+                level: 0,
+                anchor: None,
+            },
+            TocItem {
+                title: "Anatomy of a Black Swan".to_string(),
+                chapter_idx: 2,
+                level: 1,
+                anchor: Some("s1".to_string()),
+            },
+            TocItem {
+                title: "WE JUST CAN'T PREDICT".to_string(),
+                chapter_idx: 3,
+                level: 0,
+                anchor: None,
+            },
+            TocItem {
+                title: "GLOSSARY".to_string(),
+                chapter_idx: 4,
+                level: 0,
+                anchor: None,
+            },
+        ];
+        let guide = r#"<html><body>
+            <p><span class="bold">PART ONE:</span> <a href="ch1.html">UMBERTO ECO'S ANTILIBRARY</a></p>
+            <p><span class="bold">Chapter 1:</span> <a href="ch2.html">The Apprenticeship</a></p>
+            <p><span class="bold">PART TWO:</span> <a href="ch3.html">WE JUST CAN'T PREDICT</a></p>
+        </body></html>"#;
+        enrich_toc_from_guide(&mut items, guide, "", &spine);
+        assert_eq!(items[1].title, "PART ONE: UMBERTO ECO'S ANTILIBRARY");
+        assert_eq!(items[2].title, "Chapter 1: The Apprenticeship");
+        assert_eq!(items[4].title, "PART TWO: WE JUST CAN'T PREDICT");
+
+        group_flat_parts_in_toc(&mut items);
+        let levels: Vec<u8> = items.iter().map(|i| i.level).collect();
+        assert_eq!(levels, vec![0, 0, 1, 2, 0, 0]);
+
+        // Already-nested EPUBs must stay untouched
+        let mut nested = vec![
+            TocItem {
+                title: "Part I".to_string(),
+                chapter_idx: 0,
+                level: 0,
+                anchor: None,
+            },
+            TocItem {
+                title: "Chapter 1".to_string(),
+                chapter_idx: 1,
+                level: 1,
+                anchor: None,
+            },
+            TocItem {
+                title: "Section 1.1".to_string(),
+                chapter_idx: 1,
+                level: 2,
+                anchor: None,
+            },
+        ];
+        group_flat_parts_in_toc(&mut nested);
+        assert_eq!(
+            nested.iter().map(|i| i.level).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
     }
 }
