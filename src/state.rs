@@ -90,6 +90,24 @@ pub struct BookProgress {
     pub percent: u8,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ProgressMode {
+    #[default]
+    ChapterPage,
+    BookPage,
+    BookPercent,
+}
+
+impl ProgressMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::ChapterPage => Self::BookPage,
+            Self::BookPage => Self::BookPercent,
+            Self::BookPercent => Self::ChapterPage,
+        }
+    }
+}
+
 fn default_utc_offset() -> i32 {
     480
 }
@@ -101,6 +119,8 @@ pub struct AppState {
     #[serde(default = "default_utc_offset")]
     pub utc_offset_minutes: i32,
     #[serde(default)]
+    pub progress_mode: ProgressMode,
+    #[serde(default)]
     pub books: HashMap<String, BookProgress>,
 }
 
@@ -109,6 +129,7 @@ impl Default for AppState {
         Self {
             settings: LayoutSettings::default(),
             utc_offset_minutes: default_utc_offset(),
+            progress_mode: ProgressMode::default(),
             books: HashMap::new(),
         }
     }

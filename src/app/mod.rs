@@ -13,7 +13,9 @@ use crate::reader::{
     page_visible_lines, paginate_chapter, paginate_chapter_with_measure, Page, TextPos,
     VisibleLine, WordHit,
 };
-use crate::state::{AppState, BookProgress, LayoutSettings};
+use crate::state::{AppState, BookProgress, LayoutSettings, ProgressMode};
+use std::collections::HashMap;
+use std::fs;
 use std::path::PathBuf;
 
 const COLOR_WHITE: u8 = 255;
@@ -26,7 +28,7 @@ const COLOR_WORD_HL: u8 = 228;
 
 const TOP_BAR_H: i32 = 128;
 const LIB_FOOTER_H: i32 = 96;
-const READER_FOOTER_H: i32 = 86;
+const READER_FOOTER_H: i32 = 96;
 const READER_TOP_PAD: i32 = 56;
 const READER_BOTTOM_PAD: i32 = 24;
 const LIB_SIDE_MARGIN: i32 = 76;
@@ -188,6 +190,7 @@ pub struct ReaderSession {
     pub pages: Vec<Page>,
     pub page_idx: usize,
     pub menu_state: ReaderMenuState,
+    pub book_page_counts: Option<Vec<usize>>,
     pub word_card: Option<WordCard>,
     pub selection: Option<TextSelection>,
 }
@@ -228,6 +231,8 @@ pub struct App {
     ai_cache_path: Option<PathBuf>,
     pub error_banner: Option<String>,
     pub frontlight: u8,
+    page_cache: HashMap<String, Vec<usize>>,
+    page_cache_path: Option<PathBuf>,
     turns_since_full_refresh: u32,
 }
 
@@ -244,6 +249,13 @@ impl App {
         ai_cache_path: Option<PathBuf>,
     ) -> Self {
         let frontlight = device::get_frontlight().unwrap_or(10);
+        let page_cache_path = state_path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.join("pagecache.json")));
+        let page_cache = page_cache_path
+            .as_deref()
+            .map(Self::load_page_cache)
+            .unwrap_or_default();
         Self {
             screen: Screen::Library { page_idx: 0 },
             width,
@@ -257,8 +269,96 @@ impl App {
             ai_cache_path,
             error_banner: None,
             frontlight,
+            page_cache,
+            page_cache_path,
             turns_since_full_refresh: 0,
         }
+    }
+
+    fn load_page_cache(path: &std::path::Path) -> HashMap<String, Vec<usize>> {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return HashMap::new();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    fn save_page_cache(&self) {
+        let Some(ref path) = self.page_cache_path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string(&self.page_cache) {
+            let tmp = path.with_extension("json.tmp");
+            if fs::write(&tmp, json).is_ok() {
+                let _ = fs::rename(&tmp, path);
+            }
+        }
+    }
+
+    fn page_cache_key(&self, book_key: &str) -> String {
+        let body_height = self.height - READER_TOP_PAD - READER_FOOTER_H - READER_BOTTOM_PAD;
+        let body_width = self.width - self.state.settings.side_margin * 2;
+        format!(
+            "{book_key}|{:.1}|{:.2}|{}|{body_width}x{body_height}",
+            self.state.settings.font_size,
+            self.state.settings.line_height,
+            self.state.settings.side_margin
+        )
+    }
+
+    fn ensure_book_page_counts(&mut self, fonts: Option<&FontSet>) {
+        let (book_key, ch_count, needs_compute) = match self.screen {
+            Screen::Reader(ref s) => (
+                s.book.key.clone(),
+                s.book.chapter_count(),
+                s.book_page_counts.is_none(),
+            ),
+            _ => return,
+        };
+        if !needs_compute {
+            return;
+        }
+        let cache_key = self.page_cache_key(&book_key);
+        if let Some(cached) = self.page_cache.get(&cache_key).cloned() {
+            if cached.len() == ch_count {
+                if let Screen::Reader(ref mut s) = self.screen {
+                    s.book_page_counts = Some(cached);
+                }
+                return;
+            }
+        }
+
+        let mut counts = Vec::with_capacity(ch_count);
+        for ch_idx in 0..ch_count {
+            let page_cnt = match self.screen {
+                Screen::Reader(ref s) if ch_idx == s.chapter_idx => s.pages.len().max(1),
+                Screen::Reader(ref s) => match s.book.load_chapter(ch_idx) {
+                    Ok(paras) => self.layout_paragraphs(&paras, fonts).len().max(1),
+                    Err(_) => 1,
+                },
+                _ => 1,
+            };
+            counts.push(page_cnt);
+        }
+
+        self.page_cache.insert(cache_key, counts.clone());
+        self.save_page_cache();
+        if let Screen::Reader(ref mut s) = self.screen {
+            s.book_page_counts = Some(counts);
+        }
+    }
+
+    fn book_page_position(s: &ReaderSession) -> Option<(usize, usize)> {
+        let counts = s.book_page_counts.as_ref()?;
+        if counts.is_empty() {
+            return None;
+        }
+        let before: usize = counts.iter().take(s.chapter_idx).sum();
+        let cur = before + s.page_idx + 1;
+        let total: usize = counts.iter().sum::<usize>().max(1);
+        Some((cur.min(total), total))
     }
 
     pub fn pending_ai_request(&self) -> Option<AiRequest> {
@@ -484,9 +584,13 @@ impl App {
             pages,
             page_idx,
             menu_state: ReaderMenuState::Closed,
+            book_page_counts: None,
             word_card: None,
             selection: None,
         });
+        if self.state.progress_mode != ProgressMode::ChapterPage {
+            self.ensure_book_page_counts(fonts);
+        }
         self.record_current_progress();
         UpdateResult::Redraw { flashing: true }
     }
@@ -542,12 +646,18 @@ impl App {
             .get(s.page_idx)
             .map(|p| p.first_para_idx)
             .unwrap_or(0);
-        let percent = Self::compute_percent(
-            s.chapter_idx,
-            s.book.chapter_count(),
-            s.page_idx,
-            s.pages.len(),
-        );
+        let percent = if let Some((cur, total)) = Self::book_page_position(s) {
+            ((cur as f32 / total as f32) * 100.0)
+                .round()
+                .clamp(1.0, 100.0) as u8
+        } else {
+            Self::compute_percent(
+                s.chapter_idx,
+                s.book.chapter_count(),
+                s.page_idx,
+                s.pages.len(),
+            )
+        };
         let key = s.book.key.clone();
         self.state.set_progress(
             key,
@@ -732,7 +842,14 @@ impl App {
             InputEvent::KeyNextPage | InputEvent::SwipeLeft => self.reader_next_page(fonts),
             InputEvent::SwipeUp | InputEvent::SwipeDown => UpdateResult::None,
             InputEvent::Tap { x, y } => {
-                if y < 140 || (x >= self.width / 3 && x < (self.width * 2) / 3) {
+                if y >= self.height - READER_FOOTER_H && x >= self.width / 2 {
+                    self.state.progress_mode = self.state.progress_mode.next();
+                    if self.state.progress_mode != ProgressMode::ChapterPage {
+                        self.ensure_book_page_counts(fonts);
+                    }
+                    self.save_state();
+                    UpdateResult::Redraw { flashing: false }
+                } else if y < 140 || (x >= self.width / 3 && x < (self.width * 2) / 3) {
                     if let Screen::Reader(ref mut s) = self.screen {
                         s.menu_state = ReaderMenuState::TopBar;
                     }
@@ -1633,6 +1750,10 @@ impl App {
         if let Screen::Reader(ref mut s) = self.screen {
             s.pages = new_pages;
             s.page_idx = new_page_idx;
+            s.book_page_counts = None;
+        }
+        if self.state.progress_mode != ProgressMode::ChapterPage {
+            self.ensure_book_page_counts(fonts);
         }
     }
 
@@ -1995,32 +2116,54 @@ impl App {
 
             let footer_y = self.height - READER_FOOTER_H;
             canvas.draw_hline(margin, footer_y, body_w, 1, COLOR_LIGHT_GRAY);
-            let percent = Self::compute_percent(
-                s.chapter_idx,
-                s.book.chapter_count(),
-                s.page_idx,
-                s.pages.len(),
-            );
-            let right_label = format!(
-                "第 {}/{} 章 · {}/{} · {}%",
-                s.chapter_idx + 1,
-                s.book.chapter_count(),
-                s.page_idx + 1,
-                s.pages.len(),
-                percent
-            );
-            let right_w = fonts.measure_text(&right_label, 22.0).round() as i32;
+            let right_label = match self.state.progress_mode {
+                ProgressMode::ChapterPage => {
+                    format!("本章 {}/{}", s.page_idx + 1, s.pages.len().max(1))
+                }
+                ProgressMode::BookPage => {
+                    if let Some((cur, total)) = Self::book_page_position(s) {
+                        format!("全书 {cur}/{total}")
+                    } else {
+                        format!("本章 {}/{}", s.page_idx + 1, s.pages.len().max(1))
+                    }
+                }
+                ProgressMode::BookPercent => {
+                    let pct = if let Some((cur, total)) = Self::book_page_position(s) {
+                        ((cur as f32 / total as f32) * 100.0)
+                            .round()
+                            .clamp(1.0, 100.0) as u8
+                    } else {
+                        Self::compute_percent(
+                            s.chapter_idx,
+                            s.book.chapter_count(),
+                            s.page_idx,
+                            s.pages.len(),
+                        )
+                    };
+                    format!("{pct}%")
+                }
+            };
+            let right_font_sz = 28.0;
+            let right_w = fonts.measure_text(&right_label, right_font_sz).round() as i32;
             canvas.draw_text_line(
                 fonts,
                 self.width - margin - right_w,
                 footer_y + 28,
                 &right_label,
-                22.0,
+                right_font_sz,
+                COLOR_DARK,
+            );
+            let title_font_sz = 26.0;
+            let title_max_w = (body_w - right_w - 30).max(80) as f32;
+            let short_title = fonts.truncate_text(&s.book.title, title_font_sz, title_max_w);
+            canvas.draw_text_line(
+                fonts,
+                margin,
+                footer_y + 29,
+                &short_title,
+                title_font_sz,
                 COLOR_GRAY,
             );
-            let title_max_w = (body_w - right_w - 30).max(80) as f32;
-            let short_title = fonts.truncate_text(&s.book.title, 22.0, title_max_w);
-            canvas.draw_text_line(fonts, margin, footer_y + 28, &short_title, 22.0, COLOR_GRAY);
 
             if s.menu_state != ReaderMenuState::Closed {
                 self.render_reader_overlay(canvas, fonts, s);
@@ -2994,6 +3137,7 @@ mod tests {
             pages,
             page_idx: 0,
             menu_state: ReaderMenuState::Closed,
+            book_page_counts: None,
             word_card: None,
             selection: None,
         }
@@ -3185,6 +3329,51 @@ mod tests {
             UpdateResult::Redraw { flashing: true }
         );
         assert!(matches!(app.screen, Screen::Library { page_idx: 0 }));
+    }
+
+    #[test]
+    fn footer_progress_cycles_and_does_not_turn_page() {
+        let mut app = mock_app(Vec::new());
+        let mut sess = mock_session();
+        sess.book.spine = vec!["ch1.xhtml".to_string(), "ch2.xhtml".to_string()];
+        sess.chapter_idx = 1;
+        sess.page_idx = 0;
+        sess.book_page_counts = Some(vec![5, 3]);
+        app.screen = Screen::Reader(sess);
+        assert_eq!(app.state.progress_mode, ProgressMode::ChapterPage);
+
+        // Verify book page position summation
+        if let Screen::Reader(ref s) = app.screen {
+            assert_eq!(App::book_page_position(s), Some((6, 8)));
+        }
+
+        // Cycle ChapterPage -> BookPage -> BookPercent -> ChapterPage
+        assert_eq!(
+            app.handle_event(InputEvent::Tap { x: 1000, y: 1640 }, None),
+            UpdateResult::Redraw { flashing: false }
+        );
+        assert_eq!(app.state.progress_mode, ProgressMode::BookPage);
+        if let Screen::Reader(ref s) = app.screen {
+            assert_eq!(s.page_idx, 0, "tapping footer must not turn page");
+        }
+
+        assert_eq!(
+            app.handle_event(InputEvent::Tap { x: 1000, y: 1640 }, None),
+            UpdateResult::Redraw { flashing: false }
+        );
+        assert_eq!(app.state.progress_mode, ProgressMode::BookPercent);
+
+        assert_eq!(
+            app.handle_event(InputEvent::Tap { x: 1000, y: 1640 }, None),
+            UpdateResult::Redraw { flashing: false }
+        );
+        assert_eq!(app.state.progress_mode, ProgressMode::ChapterPage);
+
+        // Reflow invalidates cached book_page_counts
+        app.reflow_current_chapter(None);
+        if let Screen::Reader(ref s) = app.screen {
+            assert!(s.book_page_counts.is_none());
+        }
     }
 
     #[test]
