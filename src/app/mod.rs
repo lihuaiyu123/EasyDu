@@ -1,6 +1,7 @@
 use crate::ai::cache::AiCache;
 use crate::ai::client::{parse_ai_markdown, AiBlock};
 use crate::ai::config::AiConfig;
+use crate::device;
 use crate::dict::cleaner::is_pos_header;
 use crate::dict::{DictEngine, LookupResult};
 use crate::display::canvas::{wrap_paragraph_lines, wrap_rich_spans, Canvas, FontSet, TextSpan};
@@ -23,7 +24,7 @@ const COLOR_LIGHT_GRAY: u8 = 205;
 const COLOR_SOFT_BG: u8 = 238;
 const COLOR_WORD_HL: u8 = 228;
 
-const TOP_BAR_H: i32 = 136;
+const TOP_BAR_H: i32 = 128;
 const LIB_FOOTER_H: i32 = 96;
 const READER_FOOTER_H: i32 = 86;
 const READER_TOP_PAD: i32 = 56;
@@ -37,13 +38,23 @@ const BOOKS_PER_PAGE: usize = 6;
 
 const EXIT_BTN_W: i32 = 210;
 const BACK_BTN_W: i32 = 210;
-const CLOSE_BTN_W: i32 = 190;
+const MENU_SIDE_MARGIN: i32 = 52;
+const MENU_TAB_W: i32 = 156;
+const MENU_TAB_GAP: i32 = 20;
+const MENU_BTN_H: i32 = 72;
 
-const OVERLAY_PANEL_H: i32 = 420;
-const OVERLAY_ROW_H: i32 = 110;
-const OVERLAY_BTN_W: i32 = 140;
-const OVERLAY_BTN_H: i32 = 80;
+const SETTINGS_DROPDOWN_H: i32 = 448;
+const OVERLAY_ROW_H: i32 = 100;
+const OVERLAY_BTN_W: i32 = 104;
+const OVERLAY_BTN_H: i32 = 72;
 const OVERLAY_VAL_W: i32 = 180;
+const BRIGHTNESS_BAR_H: i32 = 34;
+
+const TOC_BOTTOM_RESERVE: i32 = 120;
+const TOC_ROW_H: i32 = 96;
+const TOC_FOOTER_H: i32 = 100;
+const TOC_BTN_W: i32 = 190;
+const TOC_BTN_H: i32 = 66;
 
 const CARD_MARGIN_X: i32 = 52;
 const CARD_PAD_X: i32 = 42;
@@ -162,13 +173,21 @@ pub struct WordCard {
     pub ai_max_scroll: i32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReaderMenuState {
+    Closed,
+    TopBar,
+    Settings,
+    Toc { page: usize },
+}
+
 pub struct ReaderSession {
     pub book: EpubBook,
     pub chapter_idx: usize,
     pub paragraphs: Vec<Paragraph>,
     pub pages: Vec<Page>,
     pub page_idx: usize,
-    pub show_menu: bool,
+    pub menu_state: ReaderMenuState,
     pub word_card: Option<WordCard>,
     pub selection: Option<TextSelection>,
 }
@@ -208,6 +227,7 @@ pub struct App {
     pub ai_cache: AiCache,
     ai_cache_path: Option<PathBuf>,
     pub error_banner: Option<String>,
+    pub frontlight: u8,
     turns_since_full_refresh: u32,
 }
 
@@ -223,6 +243,7 @@ impl App {
         ai_cache: AiCache,
         ai_cache_path: Option<PathBuf>,
     ) -> Self {
+        let frontlight = device::get_frontlight().unwrap_or(10);
         Self {
             screen: Screen::Library { page_idx: 0 },
             width,
@@ -235,6 +256,7 @@ impl App {
             ai_cache,
             ai_cache_path,
             error_banner: None,
+            frontlight,
             turns_since_full_refresh: 0,
         }
     }
@@ -461,7 +483,7 @@ impl App {
             paragraphs,
             pages,
             page_idx,
-            show_menu: false,
+            menu_state: ReaderMenuState::Closed,
             word_card: None,
             selection: None,
         });
@@ -686,8 +708,8 @@ impl App {
     }
 
     fn handle_reader(&mut self, event: InputEvent, fonts: Option<&FontSet>) -> UpdateResult {
-        let (has_card, has_selection, show_menu) = match self.screen {
-            Screen::Reader(ref s) => (s.word_card.is_some(), s.selection.is_some(), s.show_menu),
+        let (has_card, has_selection, menu_state) = match self.screen {
+            Screen::Reader(ref s) => (s.word_card.is_some(), s.selection.is_some(), s.menu_state),
             _ => return UpdateResult::None,
         };
 
@@ -699,7 +721,7 @@ impl App {
             return self.handle_selection(event, fonts);
         }
 
-        if show_menu {
+        if menu_state != ReaderMenuState::Closed {
             return self.handle_reader_overlay(event, fonts);
         }
 
@@ -712,7 +734,7 @@ impl App {
             InputEvent::Tap { x, y } => {
                 if y < 140 || (x >= self.width / 3 && x < (self.width * 2) / 3) {
                     if let Screen::Reader(ref mut s) = self.screen {
-                        s.show_menu = true;
+                        s.menu_state = ReaderMenuState::TopBar;
                     }
                     UpdateResult::Redraw { flashing: false }
                 } else if x < self.width / 3 {
@@ -1285,81 +1307,224 @@ impl App {
         }
     }
 
+    fn toc_panel_height(&self) -> i32 {
+        (self.height - TOP_BAR_H - TOC_BOTTOM_RESERVE).max(TOC_ROW_H * 4 + TOC_FOOTER_H)
+    }
+
+    fn toc_rows_per_page(&self) -> usize {
+        let avail = (self.toc_panel_height() - TOC_FOOTER_H - 20).max(TOC_ROW_H);
+        (avail / TOC_ROW_H) as usize
+    }
+
+    fn active_toc_index(s: &ReaderSession) -> usize {
+        let mut active = 0usize;
+        for (i, item) in s.book.toc.iter().enumerate() {
+            if item.chapter_idx <= s.chapter_idx {
+                active = i;
+            } else {
+                break;
+            }
+        }
+        active
+    }
+
+    fn settings_row_control_bounds(&self) -> (i32, i32, i32, i32, i32, i32) {
+        let plus_x1 = self.width - MENU_SIDE_MARGIN;
+        let plus_x0 = plus_x1 - OVERLAY_BTN_W;
+        let val_x1 = plus_x0;
+        let val_x0 = val_x1 - OVERLAY_VAL_W;
+        let minus_x1 = val_x0;
+        let minus_x0 = minus_x1 - OVERLAY_BTN_W;
+        (minus_x0, minus_x1, val_x0, val_x1, plus_x0, plus_x1)
+    }
+
+    fn brightness_bar_bounds(&self) -> (i32, i32) {
+        let plus_x1 = self.width - MENU_SIDE_MARGIN;
+        let plus_x0 = plus_x1 - OVERLAY_BTN_W;
+        let bar_x1 = plus_x0 - 20;
+        let minus_x1 = 220 + OVERLAY_BTN_W;
+        let bar_x0 = minus_x1 + 20;
+        (bar_x0, bar_x1)
+    }
+
+    fn top_bar_button_bounds(&self) -> ((i32, i32), (i32, i32), (i32, i32)) {
+        let back = (MENU_SIDE_MARGIN, MENU_SIDE_MARGIN + BACK_BTN_W);
+        let settings_x1 = self.width - MENU_SIDE_MARGIN;
+        let settings_x0 = settings_x1 - MENU_TAB_W;
+        let toc_x1 = settings_x0 - MENU_TAB_GAP;
+        let toc_x0 = toc_x1 - MENU_TAB_W;
+        (back, (toc_x0, toc_x1), (settings_x0, settings_x1))
+    }
+
     fn handle_reader_overlay(
         &mut self,
         event: InputEvent,
         fonts: Option<&FontSet>,
     ) -> UpdateResult {
-        let InputEvent::Tap { x, y } = event else {
-            if let Screen::Reader(ref mut s) = self.screen {
-                s.show_menu = false;
+        let menu_state = match self.screen {
+            Screen::Reader(ref s) => s.menu_state,
+            _ => return UpdateResult::None,
+        };
+
+        if let ReaderMenuState::Toc { page } = menu_state {
+            match event {
+                InputEvent::KeyPrevPage | InputEvent::SwipeRight | InputEvent::SwipeDown => {
+                    if let Screen::Reader(ref mut s) = self.screen {
+                        s.menu_state = ReaderMenuState::Toc {
+                            page: page.saturating_sub(1),
+                        };
+                    }
+                    return UpdateResult::Redraw { flashing: false };
+                }
+                InputEvent::KeyNextPage | InputEvent::SwipeLeft | InputEvent::SwipeUp => {
+                    let per_page = self.toc_rows_per_page().max(1);
+                    if let Screen::Reader(ref mut s) = self.screen {
+                        let total_pages = s.book.toc.len().max(1).div_ceil(per_page);
+                        s.menu_state = ReaderMenuState::Toc {
+                            page: (page + 1).min(total_pages - 1),
+                        };
+                    }
+                    return UpdateResult::Redraw { flashing: false };
+                }
+                InputEvent::Tap { .. } => {}
+                _ => return UpdateResult::None,
             }
+        }
+
+        let InputEvent::Tap { x, y } = event else {
             return match event {
-                InputEvent::KeyPrevPage => self.reader_prev_page(fonts),
-                InputEvent::KeyNextPage => self.reader_next_page(fonts),
-                _ => UpdateResult::Redraw { flashing: true },
+                InputEvent::KeyPrevPage | InputEvent::KeyNextPage => {
+                    if let Screen::Reader(ref mut s) = self.screen {
+                        s.menu_state = ReaderMenuState::Closed;
+                    }
+                    UpdateResult::Redraw { flashing: false }
+                }
+                _ => UpdateResult::None,
             };
         };
 
         if y < TOP_BAR_H {
-            if x < LIB_SIDE_MARGIN + BACK_BTN_W + 20 {
+            let ((back_x0, back_x1), (toc_x0, toc_x1), (set_x0, set_x1)) =
+                self.top_bar_button_bounds();
+            if x >= back_x0 - 16 && x <= back_x1 + 16 {
                 self.record_current_progress();
                 self.screen = Screen::Library { page_idx: 0 };
                 self.turns_since_full_refresh = 0;
                 return UpdateResult::Redraw { flashing: true };
             }
-            if x >= self.width - LIB_SIDE_MARGIN - CLOSE_BTN_W - 20 {
+            if x >= toc_x0 - 10 && x <= toc_x1 + 10 {
+                let per_page = self.toc_rows_per_page().max(1);
                 if let Screen::Reader(ref mut s) = self.screen {
-                    s.show_menu = false;
+                    if matches!(s.menu_state, ReaderMenuState::Toc { .. }) {
+                        s.menu_state = ReaderMenuState::TopBar;
+                    } else {
+                        let active = Self::active_toc_index(s);
+                        s.menu_state = ReaderMenuState::Toc {
+                            page: active / per_page,
+                        };
+                    }
                 }
-                return UpdateResult::Redraw { flashing: true };
+                return UpdateResult::Redraw { flashing: false };
+            }
+            if x >= set_x0 - 10 && x <= set_x1 + 10 {
+                if let Screen::Reader(ref mut s) = self.screen {
+                    s.menu_state = if s.menu_state == ReaderMenuState::Settings {
+                        ReaderMenuState::TopBar
+                    } else {
+                        ReaderMenuState::Settings
+                    };
+                }
+                return UpdateResult::Redraw { flashing: false };
             }
             return UpdateResult::None;
         }
 
-        let panel_y = self.height - OVERLAY_PANEL_H;
-        if y < panel_y {
-            if let Screen::Reader(ref mut s) = self.screen {
-                s.show_menu = false;
+        match menu_state {
+            ReaderMenuState::Closed => UpdateResult::None,
+            ReaderMenuState::TopBar => {
+                if let Screen::Reader(ref mut s) = self.screen {
+                    s.menu_state = ReaderMenuState::Closed;
+                }
+                UpdateResult::Redraw { flashing: false }
             }
-            return UpdateResult::Redraw { flashing: true };
+            ReaderMenuState::Settings => self.handle_settings_dropdown_tap(x, y, fonts),
+            ReaderMenuState::Toc { page } => self.handle_toc_panel_tap(x, y, page, fonts),
+        }
+    }
+
+    fn handle_settings_dropdown_tap(
+        &mut self,
+        x: i32,
+        y: i32,
+        fonts: Option<&FontSet>,
+    ) -> UpdateResult {
+        let panel_bottom = TOP_BAR_H + SETTINGS_DROPDOWN_H;
+        if y >= panel_bottom {
+            if let Screen::Reader(ref mut s) = self.screen {
+                s.menu_state = ReaderMenuState::Closed;
+            }
+            return UpdateResult::Redraw { flashing: false };
         }
 
-        let plus_x1 = self.width - LIB_SIDE_MARGIN;
-        let plus_x0 = plus_x1 - OVERLAY_BTN_W;
-        let minus_x1 = plus_x0 - OVERLAY_VAL_W;
-        let minus_x0 = minus_x1 - OVERLAY_BTN_W;
+        let start_y = TOP_BAR_H + 24;
+        if y < start_y {
+            return UpdateResult::None;
+        }
+        let row_idx = (y - start_y).div_euclid(OVERLAY_ROW_H);
 
-        let row_idx = (y - (panel_y + 42)).div_euclid(OVERLAY_ROW_H);
-        let changed = if (0..3).contains(&row_idx) && y >= panel_y + 42 {
-            let delta_sign = if x >= minus_x0 && x <= minus_x1 {
-                Some(-1)
+        if row_idx == 0 {
+            let bl_minus_x0 = 220;
+            let bl_minus_x1 = bl_minus_x0 + OVERLAY_BTN_W;
+            let (bar_x0, bar_x1) = self.brightness_bar_bounds();
+            let plus_x1 = self.width - MENU_SIDE_MARGIN;
+            let plus_x0 = plus_x1 - OVERLAY_BTN_W;
+
+            let new_level = if x >= bl_minus_x0 && x <= bl_minus_x1 {
+                Some(self.frontlight.saturating_sub(1))
             } else if x >= plus_x0 && x <= plus_x1 {
-                Some(1)
+                Some((self.frontlight + 1).min(device::FRONTLIGHT_MAX))
+            } else if x >= bar_x0 && x <= bar_x1 && bar_x1 > bar_x0 {
+                let frac = ((x - bar_x0) as f32 / (bar_x1 - bar_x0) as f32).clamp(0.0, 1.0);
+                Some((frac * device::FRONTLIGHT_MAX as f32).round() as u8)
             } else {
                 None
             };
-            if let Some(sign) = delta_sign {
-                match row_idx {
-                    0 => self
-                        .state
-                        .settings
-                        .adjust_font_size(sign as f32 * LayoutSettings::FONT_SIZE_STEP),
-                    1 => self
-                        .state
-                        .settings
-                        .adjust_line_height(sign as f32 * LayoutSettings::LINE_HEIGHT_STEP),
-                    2 => self
-                        .state
-                        .settings
-                        .adjust_margin(sign * LayoutSettings::MARGIN_STEP),
-                    _ => false,
-                }
-            } else {
-                false
+
+            if let Some(level) = new_level {
+                self.frontlight = level.clamp(device::FRONTLIGHT_MIN, device::FRONTLIGHT_MAX);
+                device::set_frontlight(self.frontlight);
+                return UpdateResult::Redraw { flashing: false };
             }
+            return UpdateResult::None;
+        }
+
+        let (minus_x0, minus_x1, _val_x0, _val_x1, plus_x0, plus_x1) =
+            self.settings_row_control_bounds();
+        let delta_sign = if x >= minus_x0 && x <= minus_x1 {
+            Some(-1)
+        } else if x >= plus_x0 && x <= plus_x1 {
+            Some(1)
         } else {
-            false
+            None
+        };
+        let Some(sign) = delta_sign else {
+            return UpdateResult::None;
+        };
+
+        let changed = match row_idx {
+            1 => self
+                .state
+                .settings
+                .adjust_font_size(sign as f32 * LayoutSettings::FONT_SIZE_STEP),
+            2 => self
+                .state
+                .settings
+                .adjust_line_height(sign as f32 * LayoutSettings::LINE_HEIGHT_STEP),
+            3 => self
+                .state
+                .settings
+                .adjust_margin(sign * LayoutSettings::MARGIN_STEP),
+            _ => false,
         };
 
         if changed {
@@ -1369,6 +1534,86 @@ impl App {
         } else {
             UpdateResult::None
         }
+    }
+
+    fn handle_toc_panel_tap(
+        &mut self,
+        x: i32,
+        y: i32,
+        page: usize,
+        fonts: Option<&FontSet>,
+    ) -> UpdateResult {
+        let panel_h = self.toc_panel_height();
+        let panel_bottom = TOP_BAR_H + panel_h;
+        if y >= panel_bottom {
+            if let Screen::Reader(ref mut s) = self.screen {
+                s.menu_state = ReaderMenuState::Closed;
+            }
+            return UpdateResult::Redraw { flashing: false };
+        }
+
+        let footer_y = panel_bottom - TOC_FOOTER_H;
+        let per_page = self.toc_rows_per_page().max(1);
+        let (total_pages, target_ch) = match self.screen {
+            Screen::Reader(ref s) => {
+                let total = s.book.toc.len().max(1).div_ceil(per_page);
+                if y >= footer_y {
+                    (total, None)
+                } else {
+                    let list_start = TOP_BAR_H + 12;
+                    let idx_in_page = (y - list_start).div_euclid(TOC_ROW_H);
+                    if y >= list_start && idx_in_page >= 0 && (idx_in_page as usize) < per_page {
+                        let toc_idx = page * per_page + idx_in_page as usize;
+                        (total, s.book.toc.get(toc_idx).map(|t| t.chapter_idx))
+                    } else {
+                        (total, None)
+                    }
+                }
+            }
+            _ => return UpdateResult::None,
+        };
+
+        if y >= footer_y {
+            let prev_x0 = MENU_SIDE_MARGIN;
+            let prev_x1 = prev_x0 + TOC_BTN_W;
+            let next_x1 = self.width - MENU_SIDE_MARGIN;
+            let next_x0 = next_x1 - TOC_BTN_W;
+            let next_page = if x >= prev_x0 && x <= prev_x1 {
+                page.saturating_sub(1)
+            } else if x >= next_x0 && x <= next_x1 {
+                (page + 1).min(total_pages - 1)
+            } else {
+                return UpdateResult::None;
+            };
+            if next_page != page {
+                if let Screen::Reader(ref mut s) = self.screen {
+                    s.menu_state = ReaderMenuState::Toc { page: next_page };
+                }
+                return UpdateResult::Redraw { flashing: false };
+            }
+            return UpdateResult::None;
+        }
+
+        if let Some(ch_idx) = target_ch {
+            let loaded = match self.screen {
+                Screen::Reader(ref s) => s.book.load_chapter(ch_idx),
+                _ => return UpdateResult::None,
+            };
+            if let Ok(paras) = loaded {
+                let pages = self.layout_paragraphs(&paras, fonts);
+                if let Screen::Reader(ref mut s) = self.screen {
+                    s.chapter_idx = ch_idx;
+                    s.paragraphs = paras;
+                    s.pages = pages;
+                    s.page_idx = 0;
+                    s.menu_state = ReaderMenuState::Closed;
+                }
+                self.record_current_progress();
+                self.turns_since_full_refresh = 0;
+                return UpdateResult::Redraw { flashing: true };
+            }
+        }
+        UpdateResult::None
     }
 
     fn reflow_current_chapter(&mut self, fonts: Option<&FontSet>) {
@@ -1777,7 +2022,7 @@ impl App {
             let short_title = fonts.truncate_text(&s.book.title, 22.0, title_max_w);
             canvas.draw_text_line(fonts, margin, footer_y + 28, &short_title, 22.0, COLOR_GRAY);
 
-            if s.show_menu {
+            if s.menu_state != ReaderMenuState::Closed {
                 self.render_reader_overlay(canvas, fonts, s);
             }
         }
@@ -2488,28 +2733,95 @@ impl App {
 
     fn render_reader_overlay(&self, canvas: &mut Canvas, fonts: &FontSet, s: &ReaderSession) {
         canvas.fill_rect(0, 0, self.width, TOP_BAR_H, COLOR_WHITE);
-        let back_x = LIB_SIDE_MARGIN;
-        canvas.draw_rect_border(back_x, 32, BACK_BTN_W, 72, 3, COLOR_BLACK);
-        canvas.draw_text_centered(fonts, back_x, 32, BACK_BTN_W, 72, "‹ 书架", 30.0, COLOR_BLACK);
+        let btn_y = (TOP_BAR_H - MENU_BTN_H) / 2;
+        let ((back_x0, _back_x1), (toc_x0, _toc_x1), (set_x0, _set_x1)) =
+            self.top_bar_button_bounds();
 
-        let close_x = self.width - LIB_SIDE_MARGIN - CLOSE_BTN_W;
-        canvas.draw_rect_border(close_x, 32, CLOSE_BTN_W, 72, 3, COLOR_BLACK);
-        canvas.draw_text_centered(fonts, close_x, 32, CLOSE_BTN_W, 72, "关闭", 30.0, COLOR_BLACK);
+        canvas.draw_rect_border(back_x0, btn_y, BACK_BTN_W, MENU_BTN_H, 3, COLOR_BLACK);
+        canvas.draw_text_centered(fonts, back_x0, btn_y, BACK_BTN_W, MENU_BTN_H, "‹ 书架", 30.0, COLOR_BLACK);
 
-        let title_x = back_x + BACK_BTN_W + 24;
-        let title_w = (close_x - 24 - title_x).max(60);
-        let title = fonts.truncate_text(&s.book.title, 28.0, title_w as f32);
-        canvas.draw_text_centered(fonts, title_x, 30, title_w, 76, &title, 28.0, COLOR_DARK);
-        canvas.draw_hline(0, TOP_BAR_H, self.width, 3, COLOR_BLACK);
+        let toc_active = matches!(s.menu_state, ReaderMenuState::Toc { .. });
+        if toc_active {
+            canvas.fill_rect(toc_x0, btn_y, MENU_TAB_W, MENU_BTN_H, COLOR_BLACK);
+            canvas.draw_text_centered(fonts, toc_x0, btn_y, MENU_TAB_W, MENU_BTN_H, "目录", 30.0, COLOR_WHITE);
+        } else {
+            canvas.draw_rect_border(toc_x0, btn_y, MENU_TAB_W, MENU_BTN_H, 3, COLOR_BLACK);
+            canvas.draw_text_centered(fonts, toc_x0, btn_y, MENU_TAB_W, MENU_BTN_H, "目录", 30.0, COLOR_BLACK);
+        }
 
-        let panel_y = self.height - OVERLAY_PANEL_H;
-        canvas.fill_rect(0, panel_y, self.width, OVERLAY_PANEL_H, COLOR_WHITE);
-        canvas.draw_hline(0, panel_y, self.width, 4, COLOR_BLACK);
+        let set_active = s.menu_state == ReaderMenuState::Settings;
+        if set_active {
+            canvas.fill_rect(set_x0, btn_y, MENU_TAB_W, MENU_BTN_H, COLOR_BLACK);
+            canvas.draw_text_centered(fonts, set_x0, btn_y, MENU_TAB_W, MENU_BTN_H, "设置", 30.0, COLOR_WHITE);
+        } else {
+            canvas.draw_rect_border(set_x0, btn_y, MENU_TAB_W, MENU_BTN_H, 3, COLOR_BLACK);
+            canvas.draw_text_centered(fonts, set_x0, btn_y, MENU_TAB_W, MENU_BTN_H, "设置", 30.0, COLOR_BLACK);
+        }
 
-        let plus_x1 = self.width - LIB_SIDE_MARGIN;
-        let plus_x0 = plus_x1 - OVERLAY_BTN_W;
-        let val_x0 = plus_x0 - OVERLAY_VAL_W;
-        let minus_x0 = val_x0 - OVERLAY_BTN_W;
+        let time_str = device::format_hhmm(self.state.utc_offset_minutes);
+        let time_x = back_x0 + BACK_BTN_W + 16;
+        let time_w = (toc_x0 - 16 - time_x).max(80);
+        canvas.draw_text_centered_bold(
+            fonts,
+            time_x,
+            btn_y,
+            time_w,
+            MENU_BTN_H,
+            &time_str,
+            38.0,
+            COLOR_BLACK,
+        );
+        canvas.draw_hline(0, TOP_BAR_H - 3, self.width, 3, COLOR_BLACK);
+
+        match s.menu_state {
+            ReaderMenuState::Closed | ReaderMenuState::TopBar => {}
+            ReaderMenuState::Settings => self.render_settings_dropdown(canvas, fonts),
+            ReaderMenuState::Toc { page } => self.render_toc_panel(canvas, fonts, s, page),
+        }
+    }
+
+    fn render_settings_dropdown(&self, canvas: &mut Canvas, fonts: &FontSet) {
+        let panel_y = TOP_BAR_H;
+        canvas.fill_rect(0, panel_y, self.width, SETTINGS_DROPDOWN_H, COLOR_WHITE);
+        canvas.draw_hline(0, panel_y + SETTINGS_DROPDOWN_H - 4, self.width, 4, COLOR_BLACK);
+
+        let start_y = panel_y + 24;
+
+        // Row 0: 亮度 + interactive progress bar + +/- buttons
+        let bl_btn_y = start_y + (OVERLAY_ROW_H - OVERLAY_BTN_H) / 2;
+        canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, start_y + 32, "亮度", 32.0, COLOR_BLACK);
+        let bl_val = format!("{}", self.frontlight);
+        canvas.draw_text_line(fonts, MENU_SIDE_MARGIN + 84, start_y + 32, &bl_val, 30.0, COLOR_GRAY);
+
+        let bl_minus_x0 = 220;
+        canvas.fill_rect(bl_minus_x0, bl_btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, COLOR_SOFT_BG);
+        canvas.draw_rect_border(bl_minus_x0, bl_btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, 2, COLOR_BLACK);
+        canvas.draw_text_centered(fonts, bl_minus_x0, bl_btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, "-", 40.0, COLOR_BLACK);
+
+        let (bar_x0, bar_x1) = self.brightness_bar_bounds();
+        let bar_w = (bar_x1 - bar_x0).max(60);
+        let bar_y = start_y + (OVERLAY_ROW_H - BRIGHTNESS_BAR_H) / 2;
+        canvas.fill_rect(bar_x0, bar_y, bar_w, BRIGHTNESS_BAR_H, COLOR_SOFT_BG);
+        canvas.draw_rect_border(bar_x0, bar_y, bar_w, BRIGHTNESS_BAR_H, 2, COLOR_BLACK);
+        let fill_w = ((self.frontlight as f32 / device::FRONTLIGHT_MAX as f32) * bar_w as f32)
+            .round() as i32;
+        if fill_w > 0 {
+            canvas.fill_rect(bar_x0, bar_y, fill_w.min(bar_w), BRIGHTNESS_BAR_H, COLOR_BLACK);
+        }
+
+        let (minus_x0, _minus_x1, val_x0, _val_x1, plus_x0, _plus_x1) =
+            self.settings_row_control_bounds();
+        canvas.fill_rect(plus_x0, bl_btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, COLOR_SOFT_BG);
+        canvas.draw_rect_border(plus_x0, bl_btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, 2, COLOR_BLACK);
+        canvas.draw_text_centered(fonts, plus_x0, bl_btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, "+", 40.0, COLOR_BLACK);
+
+        canvas.draw_hline(
+            MENU_SIDE_MARGIN,
+            start_y + OVERLAY_ROW_H,
+            self.width - MENU_SIDE_MARGIN * 2,
+            1,
+            COLOR_LIGHT_GRAY,
+        );
 
         let rows: [(&str, String); 3] = [
             ("字号", format!("{}", self.state.settings.font_size.round() as i32)),
@@ -2518,21 +2830,112 @@ impl App {
         ];
 
         for (idx, (label, val)) in rows.iter().enumerate() {
-            let row_y = panel_y + 42 + idx as i32 * OVERLAY_ROW_H;
+            let row_y = start_y + (idx as i32 + 1) * OVERLAY_ROW_H;
             let btn_y = row_y + (OVERLAY_ROW_H - OVERLAY_BTN_H) / 2;
 
-            canvas.draw_text_line(fonts, LIB_SIDE_MARGIN, row_y + 34, label, 34.0, COLOR_BLACK);
+            canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, row_y + 32, label, 32.0, COLOR_BLACK);
 
             canvas.fill_rect(minus_x0, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, COLOR_SOFT_BG);
             canvas.draw_rect_border(minus_x0, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, 2, COLOR_BLACK);
-            canvas.draw_text_centered(fonts, minus_x0, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, "-", 42.0, COLOR_BLACK);
+            canvas.draw_text_centered(fonts, minus_x0, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, "-", 40.0, COLOR_BLACK);
 
-            canvas.draw_text_centered(fonts, val_x0, btn_y, OVERLAY_VAL_W, OVERLAY_BTN_H, val, 34.0, COLOR_DARK);
+            canvas.draw_text_centered(fonts, val_x0, btn_y, OVERLAY_VAL_W, OVERLAY_BTN_H, val, 32.0, COLOR_DARK);
 
             canvas.fill_rect(plus_x0, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, COLOR_SOFT_BG);
             canvas.draw_rect_border(plus_x0, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, 2, COLOR_BLACK);
-            canvas.draw_text_centered(fonts, plus_x0, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, "+", 42.0, COLOR_BLACK);
+            canvas.draw_text_centered(fonts, plus_x0, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, "+", 40.0, COLOR_BLACK);
         }
+    }
+
+    fn render_toc_panel(
+        &self,
+        canvas: &mut Canvas,
+        fonts: &FontSet,
+        s: &ReaderSession,
+        page: usize,
+    ) {
+        let panel_y = TOP_BAR_H;
+        let panel_h = self.toc_panel_height();
+        let panel_bottom = panel_y + panel_h;
+        canvas.fill_rect(0, panel_y, self.width, panel_h, COLOR_WHITE);
+        canvas.draw_hline(0, panel_bottom - 4, self.width, 4, COLOR_BLACK);
+
+        let per_page = self.toc_rows_per_page().max(1);
+        let total = s.book.toc.len();
+        let total_pages = total.max(1).div_ceil(per_page);
+        let page = page.min(total_pages - 1);
+        let start = page * per_page;
+        let end = (start + per_page).min(total);
+        let active_idx = Self::active_toc_index(s);
+
+        let list_start = panel_y + 12;
+        let text_max_w = (self.width - MENU_SIDE_MARGIN * 2 - 48).max(120) as f32;
+
+        for (offset, toc_idx) in (start..end).enumerate() {
+            let item = &s.book.toc[toc_idx];
+            let ry = list_start + offset as i32 * TOC_ROW_H;
+            let is_active = toc_idx == active_idx;
+            if is_active {
+                canvas.fill_rect(
+                    MENU_SIDE_MARGIN - 12,
+                    ry + 4,
+                    self.width - (MENU_SIDE_MARGIN - 12) * 2,
+                    TOC_ROW_H - 8,
+                    COLOR_SOFT_BG,
+                );
+                canvas.fill_rect(MENU_SIDE_MARGIN - 12, ry + 4, 8, TOC_ROW_H - 8, COLOR_BLACK);
+            }
+            let title = fonts.truncate_text(&item.title, 30.0, text_max_w);
+            if is_active {
+                canvas.draw_text_line_bold(
+                    fonts,
+                    MENU_SIDE_MARGIN + 18,
+                    ry + 30,
+                    &title,
+                    30.0,
+                    COLOR_BLACK,
+                );
+            } else {
+                canvas.draw_text_line(
+                    fonts,
+                    MENU_SIDE_MARGIN + 18,
+                    ry + 30,
+                    &title,
+                    30.0,
+                    COLOR_DARK,
+                );
+            }
+            canvas.draw_hline(
+                MENU_SIDE_MARGIN,
+                ry + TOC_ROW_H - 1,
+                self.width - MENU_SIDE_MARGIN * 2,
+                1,
+                COLOR_LIGHT_GRAY,
+            );
+        }
+
+        let footer_y = panel_bottom - TOC_FOOTER_H;
+        canvas.draw_hline(0, footer_y, self.width, 2, COLOR_LIGHT_GRAY);
+        let btn_y = footer_y + (TOC_FOOTER_H - TOC_BTN_H) / 2;
+
+        let prev_x0 = MENU_SIDE_MARGIN;
+        let prev_color = if page > 0 { COLOR_BLACK } else { COLOR_LIGHT_GRAY };
+        canvas.draw_rect_border(prev_x0, btn_y, TOC_BTN_W, TOC_BTN_H, 2, prev_color);
+        canvas.draw_text_centered(fonts, prev_x0, btn_y, TOC_BTN_W, TOC_BTN_H, "上一页", 28.0, prev_color);
+
+        let next_x0 = self.width - MENU_SIDE_MARGIN - TOC_BTN_W;
+        let next_color = if page + 1 < total_pages {
+            COLOR_BLACK
+        } else {
+            COLOR_LIGHT_GRAY
+        };
+        canvas.draw_rect_border(next_x0, btn_y, TOC_BTN_W, TOC_BTN_H, 2, next_color);
+        canvas.draw_text_centered(fonts, next_x0, btn_y, TOC_BTN_W, TOC_BTN_H, "下一页", 28.0, next_color);
+
+        let page_info = format!("第 {} / {} 页", page + 1, total_pages);
+        let mid_x0 = prev_x0 + TOC_BTN_W + 16;
+        let mid_w = (next_x0 - 16 - mid_x0).max(80);
+        canvas.draw_text_centered(fonts, mid_x0, btn_y, mid_w, TOC_BTN_H, &page_info, 28.0, COLOR_DARK);
     }
 }
 
@@ -2564,6 +2967,10 @@ mod tests {
             title: "Mock".to_string(),
             author: "Author".to_string(),
             spine: vec!["ch1.xhtml".to_string()],
+            toc: vec![crate::epub::TocItem {
+                title: "Chapter 1".to_string(),
+                chapter_idx: 0,
+            }],
         };
         let paragraphs: Vec<Paragraph> = (0..18)
             .map(|i| Paragraph {
@@ -2586,7 +2993,7 @@ mod tests {
             paragraphs,
             pages,
             page_idx: 0,
-            show_menu: false,
+            menu_state: ReaderMenuState::Closed,
             word_card: None,
             selection: None,
         }
@@ -2697,6 +3104,7 @@ mod tests {
         let mut app = mock_app(Vec::new());
         app.screen = Screen::Reader(mock_session());
 
+        // Turn page forward, then tap center to open TopBar
         assert_eq!(
             app.handle_event(InputEvent::Tap { x: 1050, y: 900 }, None),
             UpdateResult::Redraw { flashing: false }
@@ -2707,16 +3115,71 @@ mod tests {
         );
         assert!(matches!(
             app.screen,
-            Screen::Reader(ReaderSession { show_menu: true, .. })
+            Screen::Reader(ReaderSession { menu_state: ReaderMenuState::TopBar, .. })
         ));
 
+        // Open Settings dropdown via [ 设置 ] tab
+        let (_, (toc_x0, toc_x1), (set_x0, set_x1)) = app.top_bar_button_bounds();
+        assert_eq!(
+            app.handle_event(InputEvent::Tap { x: (set_x0 + set_x1) / 2, y: 60 }, None),
+            UpdateResult::Redraw { flashing: false }
+        );
+        assert!(matches!(
+            app.screen,
+            Screen::Reader(ReaderSession { menu_state: ReaderMenuState::Settings, .. })
+        ));
+
+        // Tap brightness bar midpoint -> ~12
+        let (bar_x0, bar_x1) = app.brightness_bar_bounds();
+        assert_eq!(
+            app.handle_event(
+                InputEvent::Tap {
+                    x: (bar_x0 + bar_x1) / 2,
+                    y: TOP_BAR_H + 24 + 50,
+                },
+                None
+            ),
+            UpdateResult::Redraw { flashing: false }
+        );
+        assert_eq!(app.frontlight, 12);
+
+        // Tap font size '+' (row 1)
+        let (_, _, _, _, plus_x0, plus_x1) = app.settings_row_control_bounds();
         let old_size = app.state.settings.font_size;
         assert_eq!(
-            app.handle_event(InputEvent::Tap { x: 1110, y: 1350 }, None),
+            app.handle_event(
+                InputEvent::Tap {
+                    x: (plus_x0 + plus_x1) / 2,
+                    y: TOP_BAR_H + 24 + OVERLAY_ROW_H + 50,
+                },
+                None
+            ),
             UpdateResult::Redraw { flashing: false }
         );
         assert!(app.state.settings.font_size > old_size);
 
+        // Tap [ 目录 ] tab -> opens TOC panel
+        assert_eq!(
+            app.handle_event(InputEvent::Tap { x: (toc_x0 + toc_x1) / 2, y: 60 }, None),
+            UpdateResult::Redraw { flashing: false }
+        );
+        assert!(matches!(
+            app.screen,
+            Screen::Reader(ReaderSession { menu_state: ReaderMenuState::Toc { .. }, .. })
+        ));
+
+        // Tap below TOC panel -> closes menu
+        assert_eq!(
+            app.handle_event(InputEvent::Tap { x: 600, y: 1620 }, None),
+            UpdateResult::Redraw { flashing: false }
+        );
+        assert!(matches!(
+            app.screen,
+            Screen::Reader(ReaderSession { menu_state: ReaderMenuState::Closed, .. })
+        ));
+
+        // Re-open TopBar and tap [ ‹ 书架 ]
+        app.handle_event(InputEvent::Tap { x: 632, y: 900 }, None);
         assert_eq!(
             app.handle_event(InputEvent::Tap { x: 160, y: 60 }, None),
             UpdateResult::Redraw { flashing: true }

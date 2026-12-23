@@ -20,6 +20,12 @@ pub struct Paragraph {
     pub is_heading: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TocItem {
+    pub title: String,
+    pub chapter_idx: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct EpubBook {
     pub key: String,
@@ -27,6 +33,7 @@ pub struct EpubBook {
     pub title: String,
     pub author: String,
     pub spine: Vec<String>,
+    pub toc: Vec<TocItem>,
 }
 
 pub fn scan_books(dirs: &[&str]) -> Vec<BookEntry> {
@@ -229,6 +236,8 @@ struct OpfData {
     title: String,
     author: String,
     spine: Vec<String>,
+    ncx_path: Option<String>,
+    nav_path: Option<String>,
 }
 
 fn parse_opf(xml: &str, opf_path: &str) -> Result<OpfData, String> {
@@ -246,6 +255,9 @@ fn parse_opf(xml: &str, opf_path: &str) -> Result<OpfData, String> {
     let mut in_creator = false;
     let mut manifest: HashMap<String, String> = HashMap::new();
     let mut spine_ids: Vec<String> = Vec::new();
+    let mut toc_ncx_id: Option<String> = None;
+    let mut ncx_fallback: Option<String> = None;
+    let mut nav_path: Option<String> = None;
 
     loop {
         match reader.read_event() {
@@ -256,8 +268,22 @@ fn parse_opf(xml: &str, opf_path: &str) -> Result<OpfData, String> {
                     in_title = true;
                 } else if lname.eq_ignore_ascii_case(b"creator") {
                     in_creator = true;
+                } else if lname.eq_ignore_ascii_case(b"spine") {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref().eq_ignore_ascii_case(b"toc") {
+                            if let Ok(val) = attr.unescape_value() {
+                                toc_ncx_id = Some(val.into_owned());
+                            }
+                        }
+                    }
                 } else if lname.eq_ignore_ascii_case(b"item") {
-                    register_manifest_item(e, base_dir, &mut manifest);
+                    register_manifest_item(
+                        e,
+                        base_dir,
+                        &mut manifest,
+                        &mut ncx_fallback,
+                        &mut nav_path,
+                    );
                 } else if lname.eq_ignore_ascii_case(b"itemref") {
                     register_spine_item(e, &mut spine_ids);
                 }
@@ -266,7 +292,13 @@ fn parse_opf(xml: &str, opf_path: &str) -> Result<OpfData, String> {
                 let qname = e.name();
                 let lname = local_name(qname.as_ref());
                 if lname.eq_ignore_ascii_case(b"item") {
-                    register_manifest_item(e, base_dir, &mut manifest);
+                    register_manifest_item(
+                        e,
+                        base_dir,
+                        &mut manifest,
+                        &mut ncx_fallback,
+                        &mut nav_path,
+                    );
                 } else if lname.eq_ignore_ascii_case(b"itemref") {
                     register_spine_item(e, &mut spine_ids);
                 }
@@ -308,10 +340,16 @@ fn parse_opf(xml: &str, opf_path: &str) -> Result<OpfData, String> {
         .filter_map(|id| manifest.get(&id).cloned())
         .collect::<Vec<_>>();
 
+    let ncx_path = toc_ncx_id
+        .and_then(|id| manifest.get(&id).cloned())
+        .or(ncx_fallback);
+
     Ok(OpfData {
         title,
         author,
         spine,
+        ncx_path,
+        nav_path,
     })
 }
 
@@ -319,10 +357,13 @@ fn register_manifest_item(
     e: &quick_xml::events::BytesStart<'_>,
     base_dir: &str,
     manifest: &mut HashMap<String, String>,
+    ncx_fallback: &mut Option<String>,
+    nav_path: &mut Option<String>,
 ) {
     let mut id = None;
     let mut href = None;
     let mut media_type = None;
+    let mut properties = None;
     for attr in e.attributes().flatten() {
         let key = attr.key.as_ref();
         let Ok(val) = attr.unescape_value() else {
@@ -334,17 +375,304 @@ fn register_manifest_item(
             href = Some(val.into_owned());
         } else if key.eq_ignore_ascii_case(b"media-type") {
             media_type = Some(val.into_owned());
+        } else if key.eq_ignore_ascii_case(b"properties") {
+            properties = Some(val.into_owned());
         }
     }
     if let (Some(id), Some(href)) = (id, href) {
-        let is_doc = media_type
+        let resolved = resolve_relative_path(base_dir, &href);
+        let is_ncx = media_type
             .as_deref()
-            .map(|m| m.contains("html") || m.contains("xml"))
-            .unwrap_or(true);
+            .map(|m| m.eq_ignore_ascii_case("application/x-dtbncx+xml"))
+            .unwrap_or(false)
+            || href.to_ascii_lowercase().ends_with(".ncx");
+        if is_ncx && ncx_fallback.is_none() {
+            *ncx_fallback = Some(resolved.clone());
+        }
+        let is_nav = properties
+            .as_deref()
+            .map(|p| p.split_whitespace().any(|tok| tok.eq_ignore_ascii_case("nav")))
+            .unwrap_or(false);
+        if is_nav && nav_path.is_none() {
+            *nav_path = Some(resolved.clone());
+        }
+        let is_doc = is_ncx
+            || media_type
+                .as_deref()
+                .map(|m| m.contains("html") || m.contains("xml"))
+                .unwrap_or(true);
         if is_doc {
-            manifest.insert(id, resolve_relative_path(base_dir, &href));
+            manifest.insert(id, resolved);
         }
     }
+}
+
+fn find_spine_index(spine: &[String], resolved: &str) -> Option<usize> {
+    let needle = resolved.replace('\\', "/").to_lowercase();
+    spine
+        .iter()
+        .position(|s| s.replace('\\', "/").to_lowercase() == needle)
+}
+
+fn clean_toc_title(raw: &str) -> String {
+    let decoded = decode_html_entities(raw);
+    let mut out = String::with_capacity(decoded.len());
+    let mut prev_ws = false;
+    for ch in decoded.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() && !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn dedup_toc(items: Vec<TocItem>) -> Vec<TocItem> {
+    let mut out: Vec<TocItem> = Vec::with_capacity(items.len());
+    for item in items {
+        if item.title.is_empty() {
+            continue;
+        }
+        if let Some(last) = out.last() {
+            if last.title == item.title && last.chapter_idx == item.chapter_idx {
+                continue;
+            }
+        }
+        out.push(item);
+    }
+    out
+}
+
+fn parse_ncx_toc(xml: &str, base_dir: &str, spine: &[String]) -> Vec<TocItem> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut items = Vec::new();
+    let mut in_nav_label = false;
+    let mut in_text = false;
+    let mut label_stack: Vec<String> = Vec::new();
+    let mut href_stack: Vec<Option<String>> = Vec::new();
+    let mut nav_depth: usize = 0;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => {
+                let lname = local_name(e.name().as_ref()).to_ascii_lowercase();
+                if lname == b"navpoint" {
+                    nav_depth += 1;
+                    label_stack.push(String::new());
+                    href_stack.push(None);
+                } else if lname == b"navlabel" && nav_depth > 0 {
+                    in_nav_label = true;
+                } else if lname == b"text" && in_nav_label {
+                    in_text = true;
+                } else if lname == b"content" && nav_depth > 0 {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref().eq_ignore_ascii_case(b"src") {
+                            if let Ok(val) = attr.unescape_value() {
+                                if let Some(slot) = href_stack.last_mut() {
+                                    if slot.is_none() {
+                                        *slot = Some(val.into_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Emit current navPoint once label & content are available.
+                    if let (Some(label), Some(Some(src))) = (
+                        label_stack.last().cloned(),
+                        href_stack.last().cloned(),
+                    ) {
+                        let resolved = resolve_relative_path(base_dir, &src);
+                        if let Some(ch_idx) = find_spine_index(spine, &resolved) {
+                            let title = clean_toc_title(&label);
+                            if !title.is_empty() {
+                                items.push(TocItem {
+                                    title,
+                                    chapter_idx: ch_idx,
+                                });
+                                if let Some(slot) = href_stack.last_mut() {
+                                    *slot = None;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                let lname = local_name(e.name().as_ref()).to_ascii_lowercase();
+                if lname == b"content" && nav_depth > 0 {
+                    let mut src_val = None;
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref().eq_ignore_ascii_case(b"src") {
+                            if let Ok(val) = attr.unescape_value() {
+                                src_val = Some(val.into_owned());
+                            }
+                        }
+                    }
+                    if let (Some(label), Some(src)) = (label_stack.last(), src_val) {
+                        let resolved = resolve_relative_path(base_dir, &src);
+                        if let Some(ch_idx) = find_spine_index(spine, &resolved) {
+                            let title = clean_toc_title(label);
+                            if !title.is_empty() {
+                                items.push(TocItem {
+                                    title,
+                                    chapter_idx: ch_idx,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Text(ref e)) => {
+                if in_text {
+                    if let (Ok(raw), Some(label)) =
+                        (std::str::from_utf8(e.as_ref()), label_stack.last_mut())
+                    {
+                        label.push_str(raw);
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let lname = local_name(e.name().as_ref()).to_ascii_lowercase();
+                if lname == b"text" {
+                    in_text = false;
+                } else if lname == b"navlabel" {
+                    in_nav_label = false;
+                } else if lname == b"navpoint" && nav_depth > 0 {
+                    nav_depth -= 1;
+                    label_stack.pop();
+                    href_stack.pop();
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+    }
+
+    dedup_toc(items)
+}
+
+fn parse_nav_toc(xhtml: &str, base_dir: &str, spine: &[String]) -> Vec<TocItem> {
+    let mut reader = Reader::from_str(xhtml);
+    reader.config_mut().trim_text(false);
+
+    let mut toc_items = Vec::new();
+    let mut fallback_items = Vec::new();
+    let mut in_nav = false;
+    let mut nav_is_toc = false;
+    let mut cur_href: Option<String> = None;
+    let mut cur_text = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => {
+                let lname = local_name(e.name().as_ref()).to_ascii_lowercase();
+                if lname == b"nav" {
+                    in_nav = true;
+                    nav_is_toc = false;
+                    for attr in e.attributes().flatten() {
+                        let key = local_name(attr.key.as_ref()).to_ascii_lowercase();
+                        if key == b"type" {
+                            if let Ok(val) = attr.unescape_value() {
+                                if val.eq_ignore_ascii_case("toc") {
+                                    nav_is_toc = true;
+                                }
+                            }
+                        }
+                    }
+                } else if in_nav && lname == b"a" {
+                    cur_text.clear();
+                    cur_href = None;
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref().eq_ignore_ascii_case(b"href") {
+                            if let Ok(val) = attr.unescape_value() {
+                                cur_href = Some(val.into_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Text(ref e)) => {
+                if cur_href.is_some() {
+                    if let Ok(raw) = std::str::from_utf8(e.as_ref()) {
+                        cur_text.push_str(raw);
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let lname = local_name(e.name().as_ref()).to_ascii_lowercase();
+                if lname == b"a" {
+                    if let Some(href) = cur_href.take() {
+                        let resolved = resolve_relative_path(base_dir, &href);
+                        if let Some(ch_idx) = find_spine_index(spine, &resolved) {
+                            let title = clean_toc_title(&cur_text);
+                            if !title.is_empty() {
+                                let entry = TocItem {
+                                    title,
+                                    chapter_idx: ch_idx,
+                                };
+                                if nav_is_toc {
+                                    toc_items.push(entry);
+                                } else {
+                                    fallback_items.push(entry);
+                                }
+                            }
+                        }
+                    }
+                    cur_text.clear();
+                } else if lname == b"nav" {
+                    if nav_is_toc && !toc_items.is_empty() {
+                        return dedup_toc(toc_items);
+                    }
+                    in_nav = false;
+                    nav_is_toc = false;
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+    }
+
+    if !toc_items.is_empty() {
+        dedup_toc(toc_items)
+    } else {
+        dedup_toc(fallback_items)
+    }
+}
+
+fn load_toc(archive: &mut ZipArchive<File>, opf: &OpfData) -> Vec<TocItem> {
+    if let Some(ref nav_path) = opf.nav_path {
+        if let Ok(xhtml) = read_zip_text(archive, nav_path) {
+            let base = nav_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+            let items = parse_nav_toc(&xhtml, base, &opf.spine);
+            if !items.is_empty() {
+                return items;
+            }
+        }
+    }
+    if let Some(ref ncx_path) = opf.ncx_path {
+        if let Ok(xml) = read_zip_text(archive, ncx_path) {
+            let base = ncx_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+            let items = parse_ncx_toc(&xml, base, &opf.spine);
+            if !items.is_empty() {
+                return items;
+            }
+        }
+    }
+    (0..opf.spine.len())
+        .map(|i| TocItem {
+            title: format!("第 {} 章", i + 1),
+            chapter_idx: i,
+        })
+        .collect()
 }
 
 fn register_spine_item(e: &quick_xml::events::BytesStart<'_>, spine_ids: &mut Vec<String>) {
@@ -378,6 +706,7 @@ impl EpubBook {
         if opf.spine.is_empty() {
             return Err("EPUB has no readable chapters in spine".to_string());
         }
+        let toc = load_toc(&mut archive, &opf);
         let fallback_title = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -394,6 +723,7 @@ impl EpubBook {
             },
             author: opf.author,
             spine: opf.spine,
+            toc,
         })
     }
 
@@ -666,5 +996,32 @@ mod tests {
         assert_eq!(paras[2].text, "第二段内容。");
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parse_ncx_and_nav_toc() {
+        let spine = vec![
+            "OEBPS/text/ch1.xhtml".to_string(),
+            "OEBPS/text/ch2.xhtml".to_string(),
+        ];
+        let ncx = r#"<ncx><navMap>
+            <navPoint id="p1"><navLabel><text>Intro</text></navLabel><content src="text/ch1.xhtml#s1"/></navPoint>
+            <navPoint id="p2"><navLabel><text>Chapter Two</text></navLabel><content src="text/ch2.xhtml"/></navPoint>
+        </navMap></ncx>"#;
+        let items = parse_ncx_toc(ncx, "OEBPS", &spine);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].title, "Intro");
+        assert_eq!(items[0].chapter_idx, 0);
+        assert_eq!(items[1].title, "Chapter Two");
+        assert_eq!(items[1].chapter_idx, 1);
+
+        let nav = r#"<html><body><nav epub:type="toc"><ol>
+            <li><a href="text/ch1.xhtml">第一节</a></li>
+            <li><a href="text/ch2.xhtml#top">第二节</a></li>
+        </ol></nav></body></html>"#;
+        let nav_items = parse_nav_toc(nav, "OEBPS", &spine);
+        assert_eq!(nav_items.len(), 2);
+        assert_eq!(nav_items[0].title, "第一节");
+        assert_eq!(nav_items[1].chapter_idx, 1);
     }
 }

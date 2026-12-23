@@ -90,12 +90,28 @@ pub struct BookProgress {
     pub percent: u8,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+fn default_utc_offset() -> i32 {
+    480
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppState {
     #[serde(default)]
     pub settings: LayoutSettings,
+    #[serde(default = "default_utc_offset")]
+    pub utc_offset_minutes: i32,
     #[serde(default)]
     pub books: HashMap<String, BookProgress>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            settings: LayoutSettings::default(),
+            utc_offset_minutes: default_utc_offset(),
+            books: HashMap::new(),
+        }
+    }
 }
 
 impl AppState {

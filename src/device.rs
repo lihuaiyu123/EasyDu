@@ -1,0 +1,206 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const FRONTLIGHT_MIN: u8 = 0;
+pub const FRONTLIGHT_MAX: u8 = 24;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalDateTime {
+    pub year: i32,
+    pub month: u32,
+    pub day: u32,
+    /// 0 = Sunday, 1 = Monday, ..., 6 = Saturday
+    pub weekday: u32,
+    pub hour: u32,
+    pub minute: u32,
+    /// 1-based day of year (1..=366)
+    pub day_of_year: u32,
+    pub days_in_year: u32,
+}
+
+impl LocalDateTime {
+    pub fn date_key(&self) -> String {
+        format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
+    }
+
+    pub fn weekday_zh(&self) -> &'static str {
+        match self.weekday {
+            0 => "星期日",
+            1 => "星期一",
+            2 => "星期二",
+            3 => "星期三",
+            4 => "星期四",
+            5 => "星期五",
+            6 => "星期六",
+            _ => "",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn year_progress_percent(&self) -> f32 {
+        if self.days_in_year == 0 {
+            return 0.0;
+        }
+        ((self.day_of_year as f32 / self.days_in_year as f32) * 100.0).clamp(0.0, 100.0)
+    }
+
+    pub fn days_remaining(&self) -> u32 {
+        self.days_in_year.saturating_sub(self.day_of_year)
+    }
+}
+
+pub fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+/// Howard Hinnant's civil_from_days algorithm.
+/// Converts days since 1970-01-01 to (year, month 1..=12, day 1..=31).
+pub fn civil_from_days(days_since_epoch: i64) -> (i32, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
+    (year, m as u32, d as u32)
+}
+
+pub fn datetime_from_unix(unix_secs: i64, utc_offset_minutes: i32) -> LocalDateTime {
+    let local_secs = unix_secs + (utc_offset_minutes as i64) * 60;
+    let days = local_secs.div_euclid(86_400);
+    let secs_of_day = local_secs.rem_euclid(86_400);
+    let hour = (secs_of_day / 3600) as u32;
+    let minute = ((secs_of_day % 3600) / 60) as u32;
+    // 1970-01-01 was Thursday (4)
+    let weekday = (days + 4).rem_euclid(7) as u32;
+    let (year, month, day) = civil_from_days(days);
+    let leap = is_leap_year(year);
+    const MONTH_OFFSETS: [u32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    let day_of_year = MONTH_OFFSETS[(month - 1) as usize]
+        + if month > 2 && leap { 1 } else { 0 }
+        + day;
+    let days_in_year = if leap { 366 } else { 365 };
+
+    LocalDateTime {
+        year,
+        month,
+        day,
+        weekday,
+        hour,
+        minute,
+        day_of_year,
+        days_in_year,
+    }
+}
+
+pub fn current_local_datetime(utc_offset_minutes: i32) -> LocalDateTime {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    datetime_from_unix(secs, utc_offset_minutes)
+}
+
+pub fn format_hhmm(utc_offset_minutes: i32) -> String {
+    let dt = current_local_datetime(utc_offset_minutes);
+    format!("{:02}:{:02}", dt.hour, dt.minute)
+}
+
+#[cfg(target_os = "linux")]
+pub fn get_frontlight() -> Option<u8> {
+    let output = std::process::Command::new("lipc-get-prop")
+        .args(["com.lab126.powerd", "flIntensity"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&output.stdout);
+    let val = s.trim().parse::<u8>().ok()?;
+    Some(val.clamp(FRONTLIGHT_MIN, FRONTLIGHT_MAX))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn get_frontlight() -> Option<u8> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_frontlight(level: u8) {
+    let clamped = level.clamp(FRONTLIGHT_MIN, FRONTLIGHT_MAX);
+    let _ = std::process::Command::new("lipc-set-prop")
+        .args(["com.lab126.powerd", "flIntensity", &clamped.to_string()])
+        .output();
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn set_frontlight(_level: u8) {}
+
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub fn read_battery_percent() -> Option<u8> {
+    if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
+        for entry in entries.flatten() {
+            let cap_path = entry.path().join("capacity");
+            if let Ok(raw) = std::fs::read_to_string(&cap_path) {
+                if let Ok(val) = raw.trim().parse::<u8>() {
+                    return Some(val.min(100));
+                }
+            }
+        }
+    }
+    let output = std::process::Command::new("gasgauge-info")
+        .arg("-s")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&output.stdout);
+    s.trim().trim_end_matches('%').parse::<u8>().ok().map(|v| v.min(100))
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn read_battery_percent() -> Option<u8> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn datetime_conversion_known_dates() {
+        // 1970-01-01 00:00:00 UTC (Thursday)
+        let epoch = datetime_from_unix(0, 0);
+        assert_eq!((epoch.year, epoch.month, epoch.day, epoch.weekday), (1970, 1, 1, 4));
+        assert_eq!((epoch.hour, epoch.minute, epoch.day_of_year, epoch.days_in_year), (0, 0, 1, 365));
+
+        // 2026-12-23 07:35:39 UTC -> 2026-12-23 15:35 UTC+8 (Wednesday)
+        let dt = datetime_from_unix(1_798_011_339, 480);
+        assert_eq!(dt.year, 2026);
+        assert_eq!(dt.month, 12);
+        assert_eq!(dt.day, 23);
+        assert_eq!(dt.weekday, 3); // Wednesday
+        assert_eq!(dt.weekday_zh(), "星期三");
+        assert_eq!(dt.hour, 15);
+        assert_eq!(dt.minute, 35);
+        assert_eq!(dt.day_of_year, 357);
+        assert_eq!(dt.days_in_year, 365);
+        assert_eq!(dt.days_remaining(), 8);
+        assert_eq!(dt.date_key(), "2026-12-23");
+    }
+
+    #[test]
+    fn leap_year_progress() {
+        // 2024-03-01 00:00:00 UTC (leap year, day 61 of 366)
+        let dt = datetime_from_unix(1_709_251_200, 0);
+        assert_eq!((dt.year, dt.month, dt.day), (2024, 3, 1));
+        assert_eq!(dt.day_of_year, 61);
+        assert_eq!(dt.days_in_year, 366);
+    }
+}
