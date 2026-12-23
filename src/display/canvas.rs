@@ -6,6 +6,31 @@ use std::os::unix::io::AsRawFd;
 use std::ptr;
 use std::slice;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextSpan {
+    pub text: String,
+    pub bold: bool,
+    pub color: u8,
+}
+
+impl TextSpan {
+    pub fn plain(text: impl Into<String>, color: u8) -> Self {
+        Self {
+            text: text.into(),
+            bold: false,
+            color,
+        }
+    }
+
+    pub fn bold(text: impl Into<String>, color: u8) -> Self {
+        Self {
+            text: text.into(),
+            bold: true,
+            color,
+        }
+    }
+}
+
 struct MmapFile {
     ptr: *mut libc::c_void,
     len: usize,
@@ -62,7 +87,6 @@ struct MmapFont {
 impl MmapFont {
     fn open(path: &str) -> Result<Self, String> {
         let mmap = MmapFile::open_readonly(path)?;
-        // Validate header only; ab_glyph parses glyphs lazily with near-zero RAM.
         FontRef::try_from_slice(mmap.as_slice())
             .map_err(|e| format!("invalid font {path}: {e}"))?;
         Ok(Self { mmap })
@@ -70,7 +94,6 @@ impl MmapFont {
 
     #[inline]
     fn font_ref(&self) -> FontRef<'_> {
-        // Already validated in `open`.
         FontRef::try_from_slice(self.mmap.as_slice()).expect("validated font mmap")
     }
 }
@@ -78,82 +101,123 @@ impl MmapFont {
 pub struct FontSet {
     latin: MmapFont,
     cjk: Option<MmapFont>,
-    advance_cache: RefCell<HashMap<(char, u16), f32>>,
+    latin_bold: Option<MmapFont>,
+    cjk_bold: Option<MmapFont>,
+    advance_cache: RefCell<HashMap<(char, u16, bool), f32>>,
 }
 
 impl FontSet {
-    pub fn from_system_paths(latin_paths: &[&str], cjk_paths: &[&str]) -> Result<Self, String> {
-        let mut latin_font = None;
-        for path in latin_paths {
-            match MmapFont::open(path) {
-                Ok(f) => {
-                    eprintln!("[easydu] mmapped latin font: {path}");
-                    latin_font = Some(f);
-                    break;
-                }
-                Err(err) => eprintln!("[easydu] skip latin font {path}: {err}"),
-            }
-        }
-        let latin = latin_font
+    pub fn from_system_paths_with_bold(
+        latin_paths: &[&str],
+        cjk_paths: &[&str],
+        latin_bold_paths: &[&str],
+        cjk_bold_paths: &[&str],
+    ) -> Result<Self, String> {
+        let latin = Self::try_open_first(latin_paths, "latin")
             .ok_or_else(|| format!("no usable latin font found in {:?}", latin_paths))?;
-
-        let mut cjk_font = None;
-        for path in cjk_paths {
-            match MmapFont::open(path) {
-                Ok(f) => {
-                    eprintln!("[easydu] mmapped cjk font: {path}");
-                    cjk_font = Some(f);
-                    break;
-                }
-                Err(err) => eprintln!("[easydu] skip cjk font {path}: {err}"),
-            }
-        }
-        if cjk_font.is_none() {
+        let cjk = Self::try_open_first(cjk_paths, "cjk");
+        if cjk.is_none() {
             eprintln!("[easydu] warning: no CJK font found; falling back to latin font");
         }
+        let latin_bold = if latin_bold_paths.is_empty() {
+            None
+        } else {
+            Self::try_open_first(latin_bold_paths, "latin-bold")
+        };
+        let cjk_bold = if cjk_bold_paths.is_empty() {
+            None
+        } else {
+            Self::try_open_first(cjk_bold_paths, "cjk-bold")
+        };
 
         Ok(Self {
             latin,
-            cjk: cjk_font,
+            cjk,
+            latin_bold,
+            cjk_bold,
             advance_cache: RefCell::new(HashMap::new()),
         })
     }
 
-    fn pick_font_ref(&self, ch: char) -> (FontRef<'_>, GlyphId) {
-        let latin = self.latin.font_ref();
-        let latin_gid = latin.glyph_id(ch);
-        if ch.is_ascii() && latin_gid != GlyphId(0) {
-            return (latin, latin_gid);
+    fn try_open_first(paths: &[&str], label: &str) -> Option<MmapFont> {
+        for path in paths {
+            match MmapFont::open(path) {
+                Ok(f) => {
+                    eprintln!("[easydu] mmapped {label} font: {path}");
+                    return Some(f);
+                }
+                Err(err) => eprintln!("[easydu] skip {label} font {path}: {err}"),
+            }
         }
-        if let Some(ref cjk_mmap) = self.cjk {
-            let cjk = cjk_mmap.font_ref();
-            let cjk_gid = cjk.glyph_id(ch);
+        None
+    }
+
+    fn pick_font_ref(&self, ch: char, bold: bool) -> (FontRef<'_>, GlyphId) {
+        let primary_latin = if bold {
+            self.latin_bold.as_ref().unwrap_or(&self.latin)
+        } else {
+            &self.latin
+        };
+        let primary_cjk = if bold {
+            self.cjk_bold.as_ref().or(self.cjk.as_ref())
+        } else {
+            self.cjk.as_ref()
+        };
+
+        let latin_f = primary_latin.font_ref();
+        let latin_gid = latin_f.glyph_id(ch);
+        if ch.is_ascii() && latin_gid != GlyphId(0) {
+            return (latin_f, latin_gid);
+        }
+        if let Some(cjk_m) = primary_cjk {
+            let cjk_f = cjk_m.font_ref();
+            let cjk_gid = cjk_f.glyph_id(ch);
             if cjk_gid != GlyphId(0) {
-                return (cjk, cjk_gid);
+                return (cjk_f, cjk_gid);
+            }
+        }
+        // Fallback to regular font if bold font lacks the glyph
+        if bold {
+            let reg_latin = self.latin.font_ref();
+            let reg_gid = reg_latin.glyph_id(ch);
+            if ch.is_ascii() && reg_gid != GlyphId(0) {
+                return (reg_latin, reg_gid);
+            }
+            if let Some(cjk_m) = self.cjk.as_ref() {
+                let cjk_f = cjk_m.font_ref();
+                let cjk_gid = cjk_f.glyph_id(ch);
+                if cjk_gid != GlyphId(0) {
+                    return (cjk_f, cjk_gid);
+                }
             }
         }
         if latin_gid != GlyphId(0) {
-            (latin, latin_gid)
-        } else if let Some(ref cjk_mmap) = self.cjk {
-            let cjk = cjk_mmap.font_ref();
-            let gid = cjk.glyph_id(ch);
-            (cjk, gid)
+            (latin_f, latin_gid)
+        } else if let Some(cjk_m) = primary_cjk {
+            let cjk_f = cjk_m.font_ref();
+            let gid = cjk_f.glyph_id(ch);
+            (cjk_f, gid)
         } else {
-            (latin, latin_gid)
+            (latin_f, latin_gid)
         }
     }
 
     #[inline]
     pub fn char_advance(&self, ch: char, size: f32) -> f32 {
-        let key = (ch, (size * 10.0).round() as u16);
+        self.char_advance_styled(ch, size, false)
+    }
+
+    #[inline]
+    pub fn char_advance_styled(&self, ch: char, size: f32, bold: bool) -> f32 {
+        let key = (ch, (size * 10.0).round() as u16, bold);
         if let Some(&w) = self.advance_cache.borrow().get(&key) {
             return w;
         }
         let scale = PxScale::from(size);
-        let (font, gid) = self.pick_font_ref(ch);
+        let (font, gid) = self.pick_font_ref(ch, bold);
         let w = font.as_scaled(scale).h_advance(gid);
         let mut cache = self.advance_cache.borrow_mut();
-        if cache.len() > 8192 {
+        if cache.len() > 10240 {
             cache.clear();
         }
         cache.insert(key, w);
@@ -161,9 +225,13 @@ impl FontSet {
     }
 
     pub fn measure_text(&self, text: &str, size: f32) -> f32 {
+        self.measure_text_styled(text, size, false)
+    }
+
+    pub fn measure_text_styled(&self, text: &str, size: f32, bold: bool) -> f32 {
         let mut width = 0.0f32;
         for ch in text.chars() {
-            width += self.char_advance(ch, size);
+            width += self.char_advance_styled(ch, size, bold);
         }
         width
     }
@@ -174,7 +242,6 @@ impl FontSet {
         (scaled.ascent(), scaled.height() + scaled.line_gap())
     }
 
-    /// Truncates text with `…` so it fits within `max_w`.
     pub fn truncate_text(&self, text: &str, size: f32, max_w: f32) -> String {
         if self.measure_text(text, size) <= max_w {
             return text.to_string();
@@ -194,6 +261,10 @@ impl FontSet {
         }
         out.push_str(ellipsis);
         out
+    }
+
+    pub fn has_bold(&self) -> bool {
+        self.latin_bold.is_some() || self.cjk_bold.is_some()
     }
 }
 
@@ -266,8 +337,6 @@ impl Canvas {
         self.fill_rect(x + w - t, y, t, h, color);
     }
 
-    /// Draws a single line of text with top-left at `(x, y)`.
-    /// Returns the ending X coordinate.
     pub fn draw_text_line(
         &mut self,
         fonts: &FontSet,
@@ -277,13 +346,43 @@ impl Canvas {
         size: f32,
         color: u8,
     ) -> i32 {
+        self.draw_text_line_styled(fonts, x, y, text, size, color, false)
+    }
+
+    pub fn draw_text_line_bold(
+        &mut self,
+        fonts: &FontSet,
+        x: i32,
+        y: i32,
+        text: &str,
+        size: f32,
+        color: u8,
+    ) -> i32 {
+        let end = self.draw_text_line_styled(fonts, x, y, text, size, color, true);
+        // Subtle faux-bold pass only if system bold TTF is absent
+        if !fonts.has_bold() {
+            self.draw_text_line_styled(fonts, x + 1, y, text, size, color, false);
+        }
+        end
+    }
+
+    fn draw_text_line_styled(
+        &mut self,
+        fonts: &FontSet,
+        x: i32,
+        y: i32,
+        text: &str,
+        size: f32,
+        color: u8,
+        bold: bool,
+    ) -> i32 {
         let scale = PxScale::from(size);
         let (ascent, _) = fonts.line_metrics(size);
         let baseline = y as f32 + ascent;
         let mut cursor_x = x as f32;
 
         for ch in text.chars() {
-            let (font, gid) = fonts.pick_font_ref(ch);
+            let (font, gid) = fonts.pick_font_ref(ch, bold);
             let scaled = font.as_scaled(scale);
             let glyph = gid.with_scale_and_position(scale, point(cursor_x, baseline));
             if let Some(outlined) = font.outline_glyph(glyph) {
@@ -303,6 +402,25 @@ impl Canvas {
         cursor_x.round() as i32
     }
 
+    pub fn draw_rich_line(
+        &mut self,
+        fonts: &FontSet,
+        x: i32,
+        y: i32,
+        spans: &[TextSpan],
+        size: f32,
+    ) -> i32 {
+        let mut cursor_x = x;
+        for span in spans {
+            cursor_x = if span.bold {
+                self.draw_text_line_bold(fonts, cursor_x, y, &span.text, size, span.color)
+            } else {
+                self.draw_text_line(fonts, cursor_x, y, &span.text, size, span.color)
+            };
+        }
+        cursor_x
+    }
+
     pub fn draw_text_centered(
         &mut self,
         fonts: &FontSet,
@@ -320,6 +438,24 @@ impl Canvas {
         let draw_y = rect_y + ((rect_h as f32 - ascent * 1.15) * 0.5).round() as i32;
         self.draw_text_line(fonts, draw_x, draw_y, text, size, color);
     }
+
+    pub fn draw_text_centered_bold(
+        &mut self,
+        fonts: &FontSet,
+        rect_x: i32,
+        rect_y: i32,
+        rect_w: i32,
+        rect_h: i32,
+        text: &str,
+        size: f32,
+        color: u8,
+    ) {
+        let text_w = fonts.measure_text_styled(text, size, true);
+        let (ascent, _) = fonts.line_metrics(size);
+        let draw_x = rect_x + ((rect_w as f32 - text_w) * 0.5).round() as i32;
+        let draw_y = rect_y + ((rect_h as f32 - ascent * 1.15) * 0.5).round() as i32;
+        self.draw_text_line_bold(fonts, draw_x, draw_y, text, size, color);
+    }
 }
 
 fn is_break_before_cjk(ch: char) -> bool {
@@ -329,7 +465,6 @@ fn is_break_before_cjk(ch: char) -> bool {
     )
 }
 
-/// Tokenizes text so English words wrap cleanly together while CJK wraps per character.
 pub fn wrap_paragraph_lines<F>(measure: F, paragraph: &str, max_w: f32) -> Vec<String>
 where
     F: Fn(&str) -> f32,
@@ -387,6 +522,96 @@ where
 
     if !current.trim().is_empty() {
         lines.push(current.trim_end().to_string());
+    }
+    lines
+}
+
+/// Wraps styled spans across lines while preserving bold/color attributes.
+pub fn wrap_rich_spans(
+    fonts: &FontSet,
+    spans: &[TextSpan],
+    size: f32,
+    max_w: f32,
+) -> Vec<Vec<TextSpan>> {
+    let mut lines: Vec<Vec<TextSpan>> = Vec::new();
+    let mut cur_line: Vec<TextSpan> = Vec::new();
+    let mut cur_w = 0.0f32;
+
+    let push_seg = |line: &mut Vec<TextSpan>, text: &str, bold: bool, color: u8| {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(last) = line.last_mut() {
+            if last.bold == bold && last.color == color {
+                last.text.push_str(text);
+                return;
+            }
+        }
+        line.push(TextSpan {
+            text: text.to_string(),
+            bold,
+            color,
+        });
+    };
+
+    for span in spans {
+        let chars: Vec<char> = span.text.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let ch = chars[i];
+            if ch == '\n' {
+                lines.push(std::mem::take(&mut cur_line));
+                cur_w = 0.0;
+                i += 1;
+                continue;
+            }
+            let mut token = String::new();
+            if ch.is_whitespace() || is_break_before_cjk(ch) {
+                token.push(ch);
+                i += 1;
+            } else {
+                while i < chars.len()
+                    && chars[i] != '\n'
+                    && !chars[i].is_whitespace()
+                    && !is_break_before_cjk(chars[i])
+                {
+                    token.push(chars[i]);
+                    i += 1;
+                }
+            }
+
+            let tw = fonts.measure_text_styled(&token, size, span.bold);
+            if cur_line.is_empty() && token.trim().is_empty() {
+                continue;
+            }
+            if !cur_line.is_empty() && cur_w + tw > max_w {
+                lines.push(std::mem::take(&mut cur_line));
+                cur_w = 0.0;
+                if token.trim().is_empty() {
+                    continue;
+                }
+            }
+
+            if tw > max_w && token.chars().count() > 1 {
+                for tc in token.chars() {
+                    let cw = fonts.char_advance_styled(tc, size, span.bold);
+                    if !cur_line.is_empty() && cur_w + cw > max_w {
+                        lines.push(std::mem::take(&mut cur_line));
+                        cur_w = 0.0;
+                    }
+                    let mut buf = [0u8; 4];
+                    push_seg(&mut cur_line, tc.encode_utf8(&mut buf), span.bold, span.color);
+                    cur_w += cw;
+                }
+            } else {
+                push_seg(&mut cur_line, &token, span.bold, span.color);
+                cur_w += tw;
+            }
+        }
+    }
+
+    if !cur_line.is_empty() {
+        lines.push(cur_line);
     }
     lines
 }

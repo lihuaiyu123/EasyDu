@@ -1,10 +1,16 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputEvent {
     Tap { x: i32, y: i32 },
+    /// 按住 >= 450 ms 且位移 < 40 px 时立即触发，松手忽略
+    LongPress { x: i32, y: i32 },
     /// 向左滑: 下一页
     SwipeLeft,
     /// 向右滑: 上一页
     SwipeRight,
+    /// 向上滑: 卡片内容向下滚动
+    SwipeUp,
+    /// 向下滑: 卡片内容向上滚动
+    SwipeDown,
     /// 上键 (KEY_PAGEUP = 104): 上一页 / 回退
     KeyPrevPage,
     /// 下键 (KEY_PAGEDOWN = 109): 下一页
@@ -20,6 +26,7 @@ mod platform {
     use std::io::Read;
     use std::mem;
     use std::os::unix::io::AsRawFd;
+    use std::time::{Duration, Instant};
 
     const EV_SYN: u16 = 0x00;
     const EV_KEY: u16 = 0x01;
@@ -36,6 +43,9 @@ mod platform {
 
     const MAX_SLOTS: usize = 10;
     const SWIPE_MIN_PX: i32 = 80;
+    const VSWIPE_MIN_PX: i32 = 50;
+    const LONG_PRESS_MAX_MOVE_PX: i32 = 40;
+    const LONG_PRESS_MIN_DURATION: Duration = Duration::from_millis(450);
 
     const IOC_WRITE: libc::c_ulong = 1;
     const IOC_READ: libc::c_ulong = 2;
@@ -114,7 +124,9 @@ mod platform {
         start_y: i32,
         x: i32,
         y: i32,
+        down_at: Option<Instant>,
         pending_release: bool,
+        long_press_fired: bool,
     }
 
     struct TouchState {
@@ -206,7 +218,6 @@ mod platform {
                     continue;
                 }
 
-                // Detect touchscreen (prefer cyttsp5_mt or ABS_MT_POSITION_X capability).
                 if touch_file.is_none() && test_bit(&ev_bits, EV_ABS) {
                     let mut abs_bits = [0u8; 16];
                     let abs_ok = unsafe {
@@ -228,7 +239,6 @@ mod platform {
                     }
                 }
 
-                // Detect physical page-turn keys (gpio-keys with KEY_PAGEUP & KEY_PAGEDOWN).
                 if keys_file.is_none() && test_bit(&ev_bits, EV_KEY) {
                     let mut key_bits = [0u8; 32];
                     let key_ok = unsafe {
@@ -275,6 +285,51 @@ mod platform {
             })
         }
 
+        fn check_long_press_and_timeout(&mut self) -> (Option<InputEvent>, libc::c_int) {
+            let mut min_rem_ms: Option<i32> = None;
+            for (idx, s) in self.touch_state.slots.iter_mut().enumerate() {
+                if !s.active
+                    || s.pending_release
+                    || s.long_press_fired
+                    || !s.has_start_x
+                    || !s.has_start_y
+                {
+                    continue;
+                }
+                if (s.x - s.start_x).abs() >= LONG_PRESS_MAX_MOVE_PX
+                    || (s.y - s.start_y).abs() >= LONG_PRESS_MAX_MOVE_PX
+                {
+                    continue;
+                }
+                let Some(down_at) = s.down_at else {
+                    continue;
+                };
+                let elapsed = down_at.elapsed();
+                if elapsed >= LONG_PRESS_MIN_DURATION {
+                    s.long_press_fired = true;
+                    eprintln!(
+                        "[easydu] long-press fired slot={idx} ({},{}) held={}ms",
+                        s.start_x,
+                        s.start_y,
+                        elapsed.as_millis()
+                    );
+                    return (
+                        Some(InputEvent::LongPress {
+                            x: s.start_x,
+                            y: s.start_y,
+                        }),
+                        0,
+                    );
+                }
+                let rem = (LONG_PRESS_MIN_DURATION - elapsed).as_millis().max(1) as i32;
+                min_rem_ms = Some(match min_rem_ms {
+                    Some(cur) => cur.min(rem),
+                    None => rem,
+                });
+            }
+            (None, min_rem_ms.unwrap_or(-1))
+        }
+
         pub fn next_event(&mut self) -> Result<InputEvent, String> {
             if let Some(ev) = self.pending_events.pop_front() {
                 return Ok(ev);
@@ -295,13 +350,21 @@ mod platform {
             let nfds: libc::nfds_t = if self.keys_file.is_some() { 2 } else { 1 };
 
             loop {
-                let ret = unsafe { libc::poll(fds.as_mut_ptr(), nfds, -1) };
+                let (lp_ev, timeout_ms) = self.check_long_press_and_timeout();
+                if let Some(ev) = lp_ev {
+                    return Ok(ev);
+                }
+
+                let ret = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout_ms) };
                 if ret < 0 {
                     let err = std::io::Error::last_os_error();
                     if err.kind() == std::io::ErrorKind::Interrupted {
                         continue;
                     }
                     return Err(format!("poll failed: {err}"));
+                }
+                if ret == 0 {
+                    continue;
                 }
 
                 if (fds[1].revents & libc::POLLIN) != 0 {
@@ -356,7 +419,9 @@ mod platform {
                             s.active = true;
                             s.has_start_x = false;
                             s.has_start_y = false;
+                            s.down_at = Some(Instant::now());
                             s.pending_release = false;
+                            s.long_press_fired = false;
                         } else if s.active {
                             s.pending_release = true;
                         }
@@ -404,14 +469,27 @@ mod platform {
                         let y = s.y;
                         let dx = x - start_x;
                         let dy = y - start_y;
+                        let held = s
+                            .down_at
+                            .map(|t| t.elapsed())
+                            .unwrap_or(Duration::ZERO);
 
+                        let already_fired = s.long_press_fired;
                         s.pending_release = false;
                         s.active = false;
                         s.has_start_x = false;
                         s.has_start_y = false;
+                        s.down_at = None;
+                        s.long_press_fired = false;
+
+                        if already_fired {
+                            eprintln!("[easydu] touch slot={idx} release ignored (long-press already fired)");
+                            continue;
+                        }
 
                         eprintln!(
-                            "[easydu] touch slot={idx} ({start_x},{start_y})->({x},{y}) dx={dx} dy={dy}"
+                            "[easydu] touch slot={idx} ({start_x},{start_y})->({x},{y}) dx={dx} dy={dy} held={}ms",
+                            held.as_millis()
                         );
 
                         if dx.abs() >= SWIPE_MIN_PX && dx.abs() > dy.abs() {
@@ -420,6 +498,18 @@ mod platform {
                             } else {
                                 self.pending_events.push_back(InputEvent::SwipeRight);
                             }
+                        } else if dy.abs() >= VSWIPE_MIN_PX && dy.abs() > dx.abs() {
+                            if dy < 0 {
+                                self.pending_events.push_back(InputEvent::SwipeUp);
+                            } else {
+                                self.pending_events.push_back(InputEvent::SwipeDown);
+                            }
+                        } else if held >= LONG_PRESS_MIN_DURATION
+                            && dx.abs() < LONG_PRESS_MAX_MOVE_PX
+                            && dy.abs() < LONG_PRESS_MAX_MOVE_PX
+                        {
+                            self.pending_events
+                                .push_back(InputEvent::LongPress { x: start_x, y: start_y });
                         } else {
                             self.pending_events.push_back(InputEvent::Tap { x, y });
                         }

@@ -1,16 +1,22 @@
-use crate::display::canvas::{Canvas, FontSet};
+use crate::ai::cache::AiCache;
+use crate::ai::client::{parse_ai_markdown, AiBlock};
+use crate::ai::config::AiConfig;
+use crate::dict::cleaner::is_pos_header;
+use crate::dict::{DictEngine, LookupResult};
+use crate::display::canvas::{wrap_paragraph_lines, wrap_rich_spans, Canvas, FontSet, TextSpan};
 use crate::epub::{BookEntry, EpubBook, Paragraph};
 use crate::input::evdev::InputEvent;
-use crate::reader::{page_for_para, paginate_chapter, paginate_chapter_with_measure, Page};
+use crate::reader::{hit_test_word, page_for_para, paginate_chapter, paginate_chapter_with_measure, Page, WordHit};
 use crate::state::{AppState, BookProgress, LayoutSettings};
 use std::path::PathBuf;
 
 const COLOR_WHITE: u8 = 255;
 const COLOR_BLACK: u8 = 0;
-const COLOR_DARK: u8 = 48;
-const COLOR_GRAY: u8 = 120;
-const COLOR_LIGHT_GRAY: u8 = 210;
-const COLOR_SOFT_BG: u8 = 242;
+const COLOR_DARK: u8 = 44;
+const COLOR_GRAY: u8 = 115;
+const COLOR_LIGHT_GRAY: u8 = 205;
+const COLOR_SOFT_BG: u8 = 238;
+const COLOR_WORD_HL: u8 = 228;
 
 const TOP_BAR_H: i32 = 136;
 const LIB_FOOTER_H: i32 = 96;
@@ -34,7 +40,61 @@ const OVERLAY_BTN_W: i32 = 140;
 const OVERLAY_BTN_H: i32 = 80;
 const OVERLAY_VAL_W: i32 = 180;
 
+const CARD_MARGIN_X: i32 = 52;
+const CARD_PAD_X: i32 = 42;
+const CARD_SCROLLBAR_RESERVE: i32 = 30;
+const CARD_LOCAL_H: i32 = 820;
+const CARD_FOOTER_H: i32 = 132;
+const CARD_BTN_H: i32 = 88;
+const CARD_AI_BTN_W: i32 = 340;
+const CARD_CLOSE_BTN_W: i32 = 300;
+const CARD_BTN_GAP: i32 = 60;
+
+fn card_footer_button_bounds(rect: &CardRect) -> (i32, i32, i32, i32) {
+    let total_w = CARD_AI_BTN_W + CARD_BTN_GAP + CARD_CLOSE_BTN_W;
+    let left_x0 = rect.x + (rect.w - total_w) / 2;
+    let left_x1 = left_x0 + CARD_AI_BTN_W;
+    let close_x0 = left_x1 + CARD_BTN_GAP;
+    let close_x1 = close_x0 + CARD_CLOSE_BTN_W;
+    (left_x0, left_x1, close_x0, close_x1)
+}
+
 const FULL_REFRESH_EVERY_TURNS: u32 = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardMode {
+    LocalDict,
+    AiLoading,
+    AiExplain,
+}
+
+#[derive(Debug, Clone)]
+pub struct CardRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl CardRect {
+    fn contains(&self, px: i32, py: i32) -> bool {
+        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WordCard {
+    pub hit: WordHit,
+    pub dict: LookupResult,
+    pub mode: CardMode,
+    pub local_scroll: i32,
+    pub local_max_scroll: i32,
+    pub ai_text: Option<String>,
+    pub ai_error: Option<String>,
+    pub ai_cached: bool,
+    pub ai_scroll: i32,
+    pub ai_max_scroll: i32,
+}
 
 pub struct ReaderSession {
     pub book: EpubBook,
@@ -43,6 +103,7 @@ pub struct ReaderSession {
     pub pages: Vec<Page>,
     pub page_idx: usize,
     pub show_menu: bool,
+    pub word_card: Option<WordCard>,
 }
 
 pub enum Screen {
@@ -54,7 +115,16 @@ pub enum Screen {
 pub enum UpdateResult {
     None,
     Redraw { flashing: bool },
+    FetchAi,
     Exit,
+}
+
+pub struct AiRequest {
+    pub cache_key: String,
+    pub word: String,
+    pub title: String,
+    pub author: String,
+    pub context: String,
 }
 
 pub struct App {
@@ -64,6 +134,10 @@ pub struct App {
     pub books: Vec<BookEntry>,
     pub state: AppState,
     state_path: Option<PathBuf>,
+    pub dict: DictEngine,
+    pub ai_config: AiConfig,
+    pub ai_cache: AiCache,
+    ai_cache_path: Option<PathBuf>,
     pub error_banner: Option<String>,
     turns_since_full_refresh: u32,
 }
@@ -75,6 +149,10 @@ impl App {
         books: Vec<BookEntry>,
         state: AppState,
         state_path: Option<PathBuf>,
+        dict: DictEngine,
+        ai_config: AiConfig,
+        ai_cache: AiCache,
+        ai_cache_path: Option<PathBuf>,
     ) -> Self {
         Self {
             screen: Screen::Library { page_idx: 0 },
@@ -83,8 +161,59 @@ impl App {
             books,
             state,
             state_path,
+            dict,
+            ai_config,
+            ai_cache,
+            ai_cache_path,
             error_banner: None,
             turns_since_full_refresh: 0,
+        }
+    }
+
+    pub fn pending_ai_request(&self) -> Option<AiRequest> {
+        let Screen::Reader(ref s) = self.screen else {
+            return None;
+        };
+        let card = s.word_card.as_ref()?;
+        if card.mode != CardMode::AiLoading {
+            return None;
+        }
+        let cache_key = AiCache::make_key(&s.book.key, &card.hit.word, &card.hit.sentence);
+        Some(AiRequest {
+            cache_key,
+            word: card.hit.word.clone(),
+            title: s.book.title.clone(),
+            author: s.book.author.clone(),
+            context: card.hit.sentence.clone(),
+        })
+    }
+
+    pub fn finish_ai_request(&mut self, cache_key: String, result: Result<String, String>) {
+        if let Ok(ref text) = result {
+            self.ai_cache.insert(cache_key, text.clone());
+            if let Some(ref path) = self.ai_cache_path {
+                if let Err(err) = self.ai_cache.save(path) {
+                    eprintln!("[easydu-ai] warning: cache save failed: {err}");
+                }
+            }
+        }
+        if let Screen::Reader(ref mut s) = self.screen {
+            if let Some(ref mut card) = s.word_card {
+                card.mode = CardMode::AiExplain;
+                card.ai_scroll = 0;
+                card.ai_max_scroll = 0;
+                card.ai_cached = false;
+                match result {
+                    Ok(text) => {
+                        card.ai_text = Some(text);
+                        card.ai_error = None;
+                    }
+                    Err(err) => {
+                        card.ai_text = None;
+                        card.ai_error = Some(err);
+                    }
+                }
+            }
         }
     }
 
@@ -139,14 +268,12 @@ impl App {
                 }
                 UpdateResult::None
             }
-            InputEvent::Tap { x, y } => {
-                // Top-right [ 退出 ] button
+            InputEvent::SwipeUp | InputEvent::SwipeDown => UpdateResult::None,
+            InputEvent::Tap { x, y } | InputEvent::LongPress { x, y } => {
                 if y < TOP_BAR_H && x >= self.width - LIB_SIDE_MARGIN - EXIT_BTN_W {
                     self.save_state();
                     return UpdateResult::Exit;
                 }
-
-                // Book cards
                 let start = cur_page * BOOKS_PER_PAGE;
                 let end = (start + BOOKS_PER_PAGE).min(self.books.len());
                 for (slot, idx) in (start..end).enumerate() {
@@ -201,6 +328,7 @@ impl App {
             pages,
             page_idx,
             show_menu: false,
+            word_card: None,
         });
         self.record_current_progress();
         UpdateResult::Redraw { flashing: true }
@@ -230,7 +358,12 @@ impl App {
         }
     }
 
-    fn compute_percent(chapter_idx: usize, chapter_count: usize, page_idx: usize, page_count: usize) -> u8 {
+    fn compute_percent(
+        chapter_idx: usize,
+        chapter_count: usize,
+        page_idx: usize,
+        page_count: usize,
+    ) -> u8 {
         if chapter_count == 0 {
             return 0;
         }
@@ -270,19 +403,54 @@ impl App {
         self.save_state();
     }
 
+    fn card_rect(&self, card: &WordCard) -> CardRect {
+        let w = self.width - CARD_MARGIN_X * 2;
+        match card.mode {
+            CardMode::LocalDict | CardMode::AiLoading => {
+                let h = CARD_LOCAL_H.min(self.height - 160);
+                let y = if card.hit.line_y >= self.height / 2 {
+                    44
+                } else {
+                    self.height - h - 44
+                };
+                CardRect {
+                    x: CARD_MARGIN_X,
+                    y,
+                    w,
+                    h,
+                }
+            }
+            CardMode::AiExplain => {
+                let h = (self.height - 130).max(CARD_LOCAL_H);
+                CardRect {
+                    x: CARD_MARGIN_X,
+                    y: (self.height - h) / 2,
+                    w,
+                    h,
+                }
+            }
+        }
+    }
+
     fn handle_reader(&mut self, event: InputEvent, fonts: Option<&FontSet>) -> UpdateResult {
-        let show_menu = match self.screen {
-            Screen::Reader(ref s) => s.show_menu,
+        let (has_card, show_menu) = match self.screen {
+            Screen::Reader(ref s) => (s.word_card.is_some(), s.show_menu),
             _ => return UpdateResult::None,
         };
+
+        if has_card {
+            return self.handle_word_card(event);
+        }
 
         if show_menu {
             return self.handle_reader_overlay(event, fonts);
         }
 
         match event {
+            InputEvent::LongPress { x, y } => self.handle_long_press_word(x, y, fonts),
             InputEvent::KeyPrevPage | InputEvent::SwipeRight => self.reader_prev_page(fonts),
             InputEvent::KeyNextPage | InputEvent::SwipeLeft => self.reader_next_page(fonts),
+            InputEvent::SwipeUp | InputEvent::SwipeDown => UpdateResult::None,
             InputEvent::Tap { x, y } => {
                 if y < 140 || (x >= self.width / 3 && x < (self.width * 2) / 3) {
                     if let Screen::Reader(ref mut s) = self.screen {
@@ -298,13 +466,216 @@ impl App {
         }
     }
 
+    fn handle_long_press_word(
+        &mut self,
+        x: i32,
+        y: i32,
+        fonts: Option<&FontSet>,
+    ) -> UpdateResult {
+        let Some(f) = fonts else {
+            return UpdateResult::None;
+        };
+        let hit = match self.screen {
+            Screen::Reader(ref s) => {
+                let Some(page) = s.pages.get(s.page_idx) else {
+                    return UpdateResult::None;
+                };
+                hit_test_word(
+                    page,
+                    &s.paragraphs,
+                    x,
+                    y,
+                    self.state.settings.side_margin,
+                    f,
+                )
+            }
+            _ => return UpdateResult::None,
+        };
+
+        let Some(hit) = hit else {
+            return UpdateResult::None;
+        };
+
+        let result = self.dict.lookup(&hit.word);
+        if let Screen::Reader(ref mut s) = self.screen {
+            s.word_card = Some(WordCard {
+                hit,
+                dict: result,
+                mode: CardMode::LocalDict,
+                local_scroll: 0,
+                local_max_scroll: 0,
+                ai_text: None,
+                ai_error: None,
+                ai_cached: false,
+                ai_scroll: 0,
+                ai_max_scroll: 0,
+            });
+        }
+        UpdateResult::Redraw { flashing: false }
+    }
+
+    fn handle_word_card(&mut self, event: InputEvent) -> UpdateResult {
+        let (rect, mode, local_scroll, local_max, ai_scroll, ai_max, cached_text) =
+            match self.screen {
+                Screen::Reader(ref s) => {
+                    let Some(ref card) = s.word_card else {
+                        return UpdateResult::None;
+                    };
+                    let rect = self.card_rect(card);
+                    let key = AiCache::make_key(&s.book.key, &card.hit.word, &card.hit.sentence);
+                    let cached = self.ai_cache.get(&key).map(|t| t.to_string());
+                    (
+                        rect,
+                        card.mode,
+                        card.local_scroll,
+                        card.local_max_scroll,
+                        card.ai_scroll,
+                        card.ai_max_scroll,
+                        cached,
+                    )
+                }
+                _ => return UpdateResult::None,
+            };
+
+        let body_top = rect.y + 136;
+        let body_bottom = rect.y + rect.h - CARD_FOOTER_H - 16;
+        let body_h = (body_bottom - body_top).max(160);
+        let scroll_step = (body_h * 3) / 4;
+
+        match event {
+            InputEvent::SwipeUp | InputEvent::KeyNextPage => {
+                if let Screen::Reader(ref mut s) = self.screen {
+                    if let Some(ref mut c) = s.word_card {
+                        match c.mode {
+                            CardMode::LocalDict if c.local_scroll < c.local_max_scroll => {
+                                c.local_scroll = (c.local_scroll + scroll_step).min(c.local_max_scroll);
+                                return UpdateResult::Redraw { flashing: false };
+                            }
+                            CardMode::AiExplain if c.ai_scroll < c.ai_max_scroll => {
+                                c.ai_scroll = (c.ai_scroll + scroll_step).min(c.ai_max_scroll);
+                                return UpdateResult::Redraw { flashing: false };
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                UpdateResult::None
+            }
+            InputEvent::SwipeDown | InputEvent::KeyPrevPage => {
+                if let Screen::Reader(ref mut s) = self.screen {
+                    if let Some(ref mut c) = s.word_card {
+                        match c.mode {
+                            CardMode::LocalDict if c.local_scroll > 0 => {
+                                c.local_scroll = (c.local_scroll - scroll_step).max(0);
+                                return UpdateResult::Redraw { flashing: false };
+                            }
+                            CardMode::AiExplain if c.ai_scroll > 0 => {
+                                c.ai_scroll = (c.ai_scroll - scroll_step).max(0);
+                                return UpdateResult::Redraw { flashing: false };
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                UpdateResult::None
+            }
+            InputEvent::SwipeLeft | InputEvent::SwipeRight => UpdateResult::None,
+            InputEvent::Tap { x, y } | InputEvent::LongPress { x, y } => {
+                // Tap outside card closes it
+                if !rect.contains(x, y) {
+                    if let Screen::Reader(ref mut s) = self.screen {
+                        s.word_card = None;
+                    }
+                    return UpdateResult::Redraw { flashing: true };
+                }
+
+                // Top-right [ × ] close button
+                if y < rect.y + 112 && x >= rect.x + rect.w - 130 {
+                    if let Screen::Reader(ref mut s) = self.screen {
+                        s.word_card = None;
+                    }
+                    return UpdateResult::Redraw { flashing: true };
+                }
+
+                // Footer buttons
+                let footer_y = rect.y + rect.h - CARD_FOOTER_H;
+                if y >= footer_y {
+                    let (left_x0, left_x1, close_x0, close_x1) = card_footer_button_bounds(&rect);
+                    if x >= close_x0 && x <= close_x1 {
+                        if let Screen::Reader(ref mut s) = self.screen {
+                            s.word_card = None;
+                        }
+                        return UpdateResult::Redraw { flashing: true };
+                    }
+
+                    if x >= left_x0 && x <= left_x1 {
+                        if mode == CardMode::LocalDict {
+                            if let Some(text) = cached_text {
+                                if let Screen::Reader(ref mut s) = self.screen {
+                                    if let Some(ref mut c) = s.word_card {
+                                        c.mode = CardMode::AiExplain;
+                                        c.ai_text = Some(text);
+                                        c.ai_error = None;
+                                        c.ai_cached = true;
+                                        c.ai_scroll = 0;
+                                        c.ai_max_scroll = 0;
+                                    }
+                                }
+                                return UpdateResult::Redraw { flashing: false };
+                            }
+                            if let Screen::Reader(ref mut s) = self.screen {
+                                if let Some(ref mut c) = s.word_card {
+                                    c.mode = CardMode::AiLoading;
+                                    c.ai_error = None;
+                                }
+                            }
+                            return UpdateResult::FetchAi;
+                        } else if mode == CardMode::AiExplain {
+                            if let Screen::Reader(ref mut s) = self.screen {
+                                if let Some(ref mut c) = s.word_card {
+                                    c.mode = CardMode::LocalDict;
+                                }
+                            }
+                            return UpdateResult::Redraw { flashing: true };
+                        }
+                    }
+                    return UpdateResult::None;
+                }
+
+                // Tap on right scrollbar track jumps proportionally
+                let (cur_scroll, max_scroll) = match mode {
+                    CardMode::LocalDict => (local_scroll, local_max),
+                    CardMode::AiExplain => (ai_scroll, ai_max),
+                    CardMode::AiLoading => (0, 0),
+                };
+                if max_scroll > 0 && x >= rect.x + rect.w - 72 && y >= body_top && y <= body_bottom
+                {
+                    let frac = ((y - body_top) as f32 / body_h as f32).clamp(0.0, 1.0);
+                    let target = (frac * max_scroll as f32).round() as i32;
+                    if target != cur_scroll {
+                        if let Screen::Reader(ref mut s) = self.screen {
+                            if let Some(ref mut c) = s.word_card {
+                                match c.mode {
+                                    CardMode::LocalDict => c.local_scroll = target,
+                                    CardMode::AiExplain => c.ai_scroll = target,
+                                    CardMode::AiLoading => {}
+                                }
+                            }
+                        }
+                        return UpdateResult::Redraw { flashing: false };
+                    }
+                }
+                UpdateResult::None
+            }
+        }
+    }
+
     fn handle_reader_overlay(
         &mut self,
         event: InputEvent,
         fonts: Option<&FontSet>,
     ) -> UpdateResult {
         let InputEvent::Tap { x, y } = event else {
-            // Physical keys dismiss menu and turn page normally.
             if let Screen::Reader(ref mut s) = self.screen {
                 s.show_menu = false;
             }
@@ -315,7 +686,6 @@ impl App {
             };
         };
 
-        // Top bar buttons
         if y < TOP_BAR_H {
             if x < LIB_SIDE_MARGIN + BACK_BTN_W + 20 {
                 self.record_current_progress();
@@ -333,7 +703,6 @@ impl App {
         }
 
         let panel_y = self.height - OVERLAY_PANEL_H;
-        // Tapping the middle area dismisses the overlay
         if y < panel_y {
             if let Screen::Reader(ref mut s) = self.screen {
                 s.show_menu = false;
@@ -341,7 +710,6 @@ impl App {
             return UpdateResult::Redraw { flashing: true };
         }
 
-        // Settings panel buttons: [ - ] value [ + ]
         let plus_x1 = self.width - LIB_SIDE_MARGIN;
         let plus_x0 = plus_x1 - OVERLAY_BTN_W;
         let minus_x1 = plus_x0 - OVERLAY_VAL_W;
@@ -509,23 +877,21 @@ impl App {
         }
     }
 
-    pub fn render(&self, canvas: &mut Canvas, fonts: &FontSet) {
+    pub fn render(&mut self, canvas: &mut Canvas, fonts: &FontSet) {
         canvas.clear(COLOR_WHITE);
         match self.screen {
             Screen::Library { page_idx } => self.render_library(canvas, fonts, page_idx),
-            Screen::Reader(ref s) => self.render_reader(canvas, fonts, s),
+            Screen::Reader(_) => self.render_reader(canvas, fonts),
         }
     }
 
     fn render_library(&self, canvas: &mut Canvas, fonts: &FontSet, page_idx: usize) {
-        // Top bar
-        canvas.draw_text_line(fonts, LIB_SIDE_MARGIN, 46, "EasyDu", 46.0, COLOR_BLACK);
+        canvas.draw_text_line_bold(fonts, LIB_SIDE_MARGIN, 46, "EasyDu", 46.0, COLOR_BLACK);
         let btn_x = self.width - LIB_SIDE_MARGIN - EXIT_BTN_W;
         canvas.draw_rect_border(btn_x, 32, EXIT_BTN_W, 72, 3, COLOR_BLACK);
         canvas.draw_text_centered(fonts, btn_x, 32, EXIT_BTN_W, 72, "退出", 34.0, COLOR_BLACK);
         canvas.draw_hline(0, TOP_BAR_H, self.width, 3, COLOR_BLACK);
 
-        // Status / error line
         let info_line = self
             .error_banner
             .as_deref()
@@ -604,7 +970,6 @@ impl App {
             }
         }
 
-        // Footer
         let footer_y = self.height - LIB_FOOTER_H;
         canvas.draw_hline(LIB_SIDE_MARGIN, footer_y, card_w, 2, COLOR_LIGHT_GRAY);
         let total_pages = self.library_page_count();
@@ -627,61 +992,548 @@ impl App {
         );
     }
 
-    fn render_reader(&self, canvas: &mut Canvas, fonts: &FontSet, s: &ReaderSession) {
+    fn render_reader(&mut self, canvas: &mut Canvas, fonts: &FontSet) {
         let margin = self.state.settings.side_margin;
         let body_w = self.width - margin * 2;
 
-        // Body text
-        if let Some(page) = s.pages.get(s.page_idx) {
-            for line in &page.lines {
-                canvas.draw_text_line(
-                    fonts,
-                    margin,
-                    line.y,
-                    &line.text,
-                    line.font_size,
+        if let Screen::Reader(ref s) = self.screen {
+            if let Some(ref card) = s.word_card {
+                let h = card.hit.line_height;
+                canvas.fill_rect(
+                    card.hit.x0 - 6,
+                    card.hit.line_y - 2,
+                    (card.hit.x1 - card.hit.x0) + 12,
+                    h,
+                    COLOR_WORD_HL,
+                );
+                canvas.fill_rect(
+                    card.hit.x0 - 4,
+                    card.hit.line_y + h - 8,
+                    (card.hit.x1 - card.hit.x0) + 8,
+                    4,
                     COLOR_BLACK,
                 );
             }
+
+            if let Some(page) = s.pages.get(s.page_idx) {
+                for line in &page.lines {
+                    canvas.draw_text_line(
+                        fonts,
+                        margin,
+                        line.y,
+                        &line.text,
+                        line.font_size,
+                        COLOR_BLACK,
+                    );
+                }
+            }
+
+            let footer_y = self.height - READER_FOOTER_H;
+            canvas.draw_hline(margin, footer_y, body_w, 1, COLOR_LIGHT_GRAY);
+            let percent = Self::compute_percent(
+                s.chapter_idx,
+                s.book.chapter_count(),
+                s.page_idx,
+                s.pages.len(),
+            );
+            let right_label = format!(
+                "第 {}/{} 章 · {}/{} · {}%",
+                s.chapter_idx + 1,
+                s.book.chapter_count(),
+                s.page_idx + 1,
+                s.pages.len(),
+                percent
+            );
+            let right_w = fonts.measure_text(&right_label, 22.0).round() as i32;
+            canvas.draw_text_line(
+                fonts,
+                self.width - margin - right_w,
+                footer_y + 28,
+                &right_label,
+                22.0,
+                COLOR_GRAY,
+            );
+            let title_max_w = (body_w - right_w - 30).max(80) as f32;
+            let short_title = fonts.truncate_text(&s.book.title, 22.0, title_max_w);
+            canvas.draw_text_line(fonts, margin, footer_y + 28, &short_title, 22.0, COLOR_GRAY);
+
+            if s.show_menu {
+                self.render_reader_overlay(canvas, fonts, s);
+            }
         }
 
-        // Footer
-        let footer_y = self.height - READER_FOOTER_H;
-        canvas.draw_hline(margin, footer_y, body_w, 1, COLOR_LIGHT_GRAY);
-        let percent = Self::compute_percent(
-            s.chapter_idx,
-            s.book.chapter_count(),
-            s.page_idx,
-            s.pages.len(),
-        );
-        let right_label = format!(
-            "第 {}/{} 章 · {}/{} · {}%",
-            s.chapter_idx + 1,
-            s.book.chapter_count(),
-            s.page_idx + 1,
-            s.pages.len(),
-            percent
-        );
-        let right_w = fonts.measure_text(&right_label, 22.0).round() as i32;
-        canvas.draw_text_line(
-            fonts,
-            self.width - margin - right_w,
-            footer_y + 28,
-            &right_label,
-            22.0,
-            COLOR_GRAY,
-        );
-        let title_max_w = (body_w - right_w - 30).max(80) as f32;
-        let short_title = fonts.truncate_text(&s.book.title, 22.0, title_max_w);
-        canvas.draw_text_line(fonts, margin, footer_y + 28, &short_title, 22.0, COLOR_GRAY);
-
-        if s.show_menu {
-            self.render_reader_overlay(canvas, fonts, s);
+        let card_opt = match self.screen {
+            Screen::Reader(ref s) => s.word_card.clone(),
+            _ => None,
+        };
+        if let Some(mut card) = card_opt {
+            let rect = self.card_rect(&card);
+            match card.mode {
+                CardMode::LocalDict => self.render_local_dict_card(canvas, fonts, &rect, &mut card),
+                CardMode::AiLoading => self.render_ai_loading_card(canvas, fonts, &rect, &card),
+                CardMode::AiExplain => self.render_ai_explain_card(canvas, fonts, &rect, &mut card),
+            }
+            if let Screen::Reader(ref mut s) = self.screen {
+                if let Some(ref mut live) = s.word_card {
+                    live.local_scroll = card.local_scroll;
+                    live.local_max_scroll = card.local_max_scroll;
+                    live.ai_scroll = card.ai_scroll;
+                    live.ai_max_scroll = card.ai_max_scroll;
+                }
+            }
         }
     }
 
+    fn draw_card_frame(
+        &self,
+        canvas: &mut Canvas,
+        fonts: &FontSet,
+        rect: &CardRect,
+        title: &str,
+        subtitle: Option<&str>,
+    ) {
+        canvas.fill_rect(rect.x + 6, rect.y + 6, rect.w, rect.h, COLOR_LIGHT_GRAY);
+        canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, COLOR_WHITE);
+        canvas.draw_rect_border(rect.x, rect.y, rect.w, rect.h, 3, COLOR_BLACK);
+
+        let head_max_w = (rect.w - CARD_PAD_X * 2 - 90) as f32;
+        let head_text = fonts.truncate_text(title, 42.0, head_max_w);
+        canvas.draw_text_line_bold(
+            fonts,
+            rect.x + CARD_PAD_X,
+            rect.y + 30,
+            &head_text,
+            42.0,
+            COLOR_BLACK,
+        );
+
+        canvas.draw_text_centered(
+            fonts,
+            rect.x + rect.w - 116,
+            rect.y + 18,
+            84,
+            72,
+            "×",
+            44.0,
+            COLOR_GRAY,
+        );
+
+        if let Some(sub) = subtitle {
+            let sub_text = fonts.truncate_text(sub, 28.0, (rect.w - CARD_PAD_X * 2) as f32);
+            canvas.draw_text_line(
+                fonts,
+                rect.x + CARD_PAD_X,
+                rect.y + 88,
+                &sub_text,
+                28.0,
+                COLOR_GRAY,
+            );
+        }
+    }
+
+    fn draw_scrollbar(
+        &self,
+        canvas: &mut Canvas,
+        rect: &CardRect,
+        track_top: i32,
+        track_bottom: i32,
+        scroll_y: i32,
+        total_h: i32,
+    ) {
+        let track_h = (track_bottom - track_top).max(40);
+        if total_h <= track_h {
+            return;
+        }
+        let max_scroll = (total_h - track_h).max(1);
+        let track_w = 10;
+        let track_x = rect.x + rect.w - 26;
+
+        // Track
+        canvas.fill_rect(track_x, track_top, track_w, track_h, COLOR_LIGHT_GRAY);
+
+        // Proportional thumb
+        let thumb_h = ((track_h as f32 * (track_h as f32 / total_h as f32)).round() as i32)
+            .clamp(56, track_h);
+        let frac = (scroll_y as f32 / max_scroll as f32).clamp(0.0, 1.0);
+        let thumb_y = track_top + ((track_h - thumb_h) as f32 * frac).round() as i32;
+        canvas.fill_rect(track_x - 1, thumb_y, track_w + 2, thumb_h, COLOR_DARK);
+    }
+
+    fn draw_card_footer(
+        &self,
+        canvas: &mut Canvas,
+        fonts: &FontSet,
+        rect: &CardRect,
+        left_label: &str,
+        disable_left: bool,
+    ) {
+        let footer_y = rect.y + rect.h - CARD_FOOTER_H;
+        canvas.draw_hline(rect.x + 24, footer_y, rect.w - 48, 2, COLOR_LIGHT_GRAY);
+        let btn_y = footer_y + (CARD_FOOTER_H - CARD_BTN_H) / 2;
+        let (left_x, _left_x1, close_x, _close_x1) = card_footer_button_bounds(rect);
+
+        canvas.fill_rect(
+            left_x,
+            btn_y,
+            CARD_AI_BTN_W,
+            CARD_BTN_H,
+            if disable_left { COLOR_SOFT_BG } else { COLOR_WHITE },
+        );
+        canvas.draw_rect_border(
+            left_x,
+            btn_y,
+            CARD_AI_BTN_W,
+            CARD_BTN_H,
+            2,
+            if disable_left { COLOR_LIGHT_GRAY } else { COLOR_BLACK },
+        );
+        canvas.draw_text_centered_bold(
+            fonts,
+            left_x,
+            btn_y,
+            CARD_AI_BTN_W,
+            CARD_BTN_H,
+            left_label,
+            33.0,
+            if disable_left { COLOR_GRAY } else { COLOR_BLACK },
+        );
+
+        canvas.fill_rect(close_x, btn_y, CARD_CLOSE_BTN_W, CARD_BTN_H, COLOR_WHITE);
+        canvas.draw_rect_border(close_x, btn_y, CARD_CLOSE_BTN_W, CARD_BTN_H, 2, COLOR_BLACK);
+        canvas.draw_text_centered(
+            fonts,
+            close_x,
+            btn_y,
+            CARD_CLOSE_BTN_W,
+            CARD_BTN_H,
+            "关闭",
+            33.0,
+            COLOR_BLACK,
+        );
+    }
+
+    fn render_local_dict_card(
+        &self,
+        canvas: &mut Canvas,
+        fonts: &FontSet,
+        rect: &CardRect,
+        card: &mut WordCard,
+    ) {
+        let header_word = if !card.dict.query.eq_ignore_ascii_case(&card.dict.headword)
+            && card.dict.relation_label.is_some()
+        {
+            format!("{} → {}", card.dict.query, card.dict.headword)
+        } else {
+            card.dict.query.clone()
+        };
+
+        let mut sub_parts = Vec::new();
+        if let Some(ref ph) = card.dict.phonetic {
+            sub_parts.push(ph.clone());
+        }
+        if let Some(ref rel) = card.dict.relation_label {
+            if card.dict.root_word.is_none() {
+                sub_parts.push(rel.clone());
+            }
+        }
+        sub_parts.push(card.dict.source_name.clone());
+        let subtitle = sub_parts.join("  ·  ");
+
+        self.draw_card_frame(canvas, fonts, rect, &header_word, Some(&subtitle));
+        let div_y = rect.y + 132;
+        canvas.draw_hline(rect.x + 24, div_y, rect.w - 48, 2, COLOR_LIGHT_GRAY);
+
+        let body_x = rect.x + CARD_PAD_X;
+        let body_w = (rect.w - CARD_PAD_X * 2 - CARD_SCROLLBAR_RESERVE) as f32;
+        let body_top = div_y + 20;
+        let body_bottom = rect.y + rect.h - CARD_FOOTER_H - 16;
+        let body_h = (body_bottom - body_top).max(120);
+
+        enum DictRow {
+            Text { text: String, size: f32, bold: bool, color: u8 },
+            RootBanner { text: String },
+            Spacer,
+        }
+
+        let mut rows: Vec<(DictRow, i32)> = Vec::new();
+
+        // 1. Current word's full Chinese definitions FIRST
+        let size = 35.0;
+        let step = 54;
+        for raw in &card.dict.lines {
+            let is_pos = is_pos_header(raw);
+            let wrapped = wrap_paragraph_lines(
+                |s| fonts.measure_text_styled(s, size, is_pos),
+                raw,
+                body_w,
+            );
+            for line in wrapped {
+                rows.push((
+                    DictRow::Text {
+                        text: line,
+                        size,
+                        bold: is_pos,
+                        color: if is_pos { COLOR_DARK } else { COLOR_BLACK },
+                    },
+                    step,
+                ));
+            }
+        }
+
+        // 2. Prominent UN-COLLAPSED, UN-TRUNCATED root word section below
+        if let Some(ref rw) = card.dict.root_word {
+            if !card.dict.root_lines.is_empty() {
+                let pos = card
+                    .dict
+                    .root_pos
+                    .as_deref()
+                    .map(|p| format!(" ({p})"))
+                    .unwrap_or_default();
+                rows.push((DictRow::Spacer, 24));
+                rows.push((
+                    DictRow::RootBanner {
+                        text: format!("原型：{rw}{pos}"),
+                    },
+                    72,
+                ));
+                rows.push((DictRow::Spacer, 12));
+
+                let rsize = 34.0;
+                let rstep = 52;
+                for raw in &card.dict.root_lines {
+                    let is_pos = is_pos_header(raw);
+                    let wrapped = wrap_paragraph_lines(
+                        |s| fonts.measure_text_styled(s, rsize, is_pos),
+                        raw,
+                        body_w,
+                    );
+                    for line in wrapped {
+                        rows.push((
+                            DictRow::Text {
+                                text: line,
+                                size: rsize,
+                                bold: is_pos,
+                                color: if is_pos { COLOR_BLACK } else { COLOR_DARK },
+                            },
+                            rstep,
+                        ));
+                    }
+                }
+            }
+        }
+
+        let total_h: i32 = rows.iter().map(|(_, h)| *h).sum();
+        card.local_max_scroll = (total_h - body_h).max(0);
+        card.local_scroll = card.local_scroll.clamp(0, card.local_max_scroll);
+
+        let mut cy = body_top - card.local_scroll;
+        for (row, rh) in &rows {
+            if cy + *rh > body_top && cy < body_bottom {
+                // Only draw rows fully inside vertical clip bounds for crispness
+                if cy >= body_top - 4 && cy + *rh <= body_bottom + 4 {
+                    match row {
+                        DictRow::Text { text, size, bold, color } => {
+                            if *bold {
+                                canvas.draw_text_line_bold(fonts, body_x, cy, text, *size, *color);
+                            } else {
+                                canvas.draw_text_line(fonts, body_x, cy, text, *size, *color);
+                            }
+                        }
+                        DictRow::RootBanner { text } => {
+                            let bw = body_w.round() as i32;
+                            canvas.fill_rect(body_x, cy, bw, 62, COLOR_SOFT_BG);
+                            canvas.fill_rect(body_x, cy, 8, 62, COLOR_BLACK);
+                            canvas.draw_text_line_bold(
+                                fonts,
+                                body_x + 22,
+                                cy + 10,
+                                text,
+                                36.0,
+                                COLOR_BLACK,
+                            );
+                        }
+                        DictRow::Spacer => {}
+                    }
+                }
+            }
+            cy += *rh;
+        }
+
+        self.draw_scrollbar(canvas, rect, body_top, body_bottom, card.local_scroll, total_h);
+        self.draw_card_footer(canvas, fonts, rect, "AI 解释", false);
+    }
+
+    fn render_ai_loading_card(
+        &self,
+        canvas: &mut Canvas,
+        fonts: &FontSet,
+        rect: &CardRect,
+        card: &WordCard,
+    ) {
+        self.draw_card_frame(canvas, fonts, rect, &card.hit.word, Some("正在请求 DeepSeek AI 解释…"));
+        let div_y = rect.y + 132;
+        canvas.draw_hline(rect.x + 24, div_y, rect.w - 48, 2, COLOR_LIGHT_GRAY);
+        canvas.draw_text_centered(
+            fonts,
+            rect.x + CARD_PAD_X,
+            div_y + 40,
+            rect.w - CARD_PAD_X * 2,
+            rect.h - 320,
+            "正在结合本书语境分析，请稍候…",
+            32.0,
+            COLOR_GRAY,
+        );
+        self.draw_card_footer(canvas, fonts, rect, "请求中…", true);
+    }
+
+    fn render_ai_explain_card(
+        &self,
+        canvas: &mut Canvas,
+        fonts: &FontSet,
+        rect: &CardRect,
+        card: &mut WordCard,
+    ) {
+        let subtitle = if card.ai_cached {
+            Some("AI 语境解释 · 已缓存")
+        } else {
+            Some("AI 语境解释")
+        };
+        self.draw_card_frame(canvas, fonts, rect, &card.hit.word, subtitle);
+
+        let box_x = rect.x + CARD_PAD_X;
+        let box_w = rect.w - CARD_PAD_X * 2 - CARD_SCROLLBAR_RESERVE;
+        let box_y = rect.y + 136;
+
+        let mut excerpt_spans = Vec::new();
+        if !card.hit.excerpt_before.is_empty() {
+            excerpt_spans.push(TextSpan::plain(
+                format!("… {} ", card.hit.excerpt_before),
+                COLOR_DARK,
+            ));
+        }
+        excerpt_spans.push(TextSpan::bold(card.hit.word.clone(), COLOR_BLACK));
+        if !card.hit.excerpt_after.is_empty() {
+            excerpt_spans.push(TextSpan::plain(
+                format!(" {} …", card.hit.excerpt_after),
+                COLOR_DARK,
+            ));
+        }
+
+        let excerpt_size = 30.0;
+        let excerpt_lines = wrap_rich_spans(fonts, &excerpt_spans, excerpt_size, (box_w - 40) as f32);
+        let show_excerpt_lines = excerpt_lines.len().min(3);
+        let box_h = 34 + show_excerpt_lines as i32 * 44;
+        canvas.fill_rect(box_x, box_y, box_w, box_h, COLOR_SOFT_BG);
+        canvas.draw_rect_border(box_x, box_y, box_w, box_h, 1, COLOR_LIGHT_GRAY);
+        for (i, line_spans) in excerpt_lines.iter().take(3).enumerate() {
+            canvas.draw_rich_line(
+                fonts,
+                box_x + 20,
+                box_y + 18 + i as i32 * 44,
+                line_spans,
+                excerpt_size,
+            );
+        }
+
+        let body_top = box_y + box_h + 26;
+        let body_bottom = rect.y + rect.h - CARD_FOOTER_H - 16;
+        let body_h = (body_bottom - body_top).max(200);
+        let body_w = box_w as f32;
+
+        if let Some(ref err_msg) = card.ai_error {
+            let lines = wrap_paragraph_lines(|s| fonts.measure_text(s, 34.0), err_msg, body_w);
+            let mut cy = body_top + 40;
+            canvas.draw_text_line_bold(fonts, box_x, cy, "AI 解释暂不可用", 38.0, COLOR_BLACK);
+            cy += 60;
+            for line in lines {
+                canvas.draw_text_line(fonts, box_x, cy, &line, 34.0, COLOR_DARK);
+                cy += 52;
+            }
+            card.ai_max_scroll = 0;
+            card.ai_scroll = 0;
+        } else if let Some(ref md) = card.ai_text {
+            let blocks = parse_ai_markdown(md, COLOR_DARK, COLOR_BLACK);
+            enum VisualRow {
+                Heading(String),
+                BulletLine { first: bool, spans: Vec<TextSpan> },
+                TextLine(Vec<TextSpan>),
+                Spacer,
+            }
+            let mut rows: Vec<(VisualRow, i32)> = Vec::new();
+            let text_size = 34.0;
+            let head_size = 38.0;
+
+            for block in blocks {
+                match block {
+                    AiBlock::Heading(h) => {
+                        if !rows.is_empty() {
+                            rows.push((VisualRow::Spacer, 18));
+                        }
+                        rows.push((VisualRow::Heading(h), 60));
+                    }
+                    AiBlock::Bullet(spans) => {
+                        let wrapped = wrap_rich_spans(fonts, &spans, text_size, body_w - 34.0);
+                        for (idx, line_spans) in wrapped.into_iter().enumerate() {
+                            rows.push((
+                                VisualRow::BulletLine {
+                                    first: idx == 0,
+                                    spans: line_spans,
+                                },
+                                52,
+                            ));
+                        }
+                        rows.push((VisualRow::Spacer, 8));
+                    }
+                    AiBlock::Paragraph(spans) => {
+                        let wrapped = wrap_rich_spans(fonts, &spans, text_size, body_w);
+                        for line_spans in wrapped {
+                            rows.push((VisualRow::TextLine(line_spans), 52));
+                        }
+                        rows.push((VisualRow::Spacer, 8));
+                    }
+                }
+            }
+
+            let total_h: i32 = rows.iter().map(|(_, h)| *h).sum();
+            card.ai_max_scroll = (total_h - body_h).max(0);
+            card.ai_scroll = card.ai_scroll.clamp(0, card.ai_max_scroll);
+
+            let mut cy = body_top - card.ai_scroll;
+            for (row, rh) in &rows {
+                if cy >= body_top - 4 && cy + *rh <= body_bottom + 4 {
+                    match row {
+                        VisualRow::Heading(h) => {
+                            canvas.draw_text_line_bold(fonts, box_x, cy, h, head_size, COLOR_BLACK);
+                        }
+                        VisualRow::BulletLine { first, spans } => {
+                            if *first {
+                                canvas.draw_text_line_bold(
+                                    fonts,
+                                    box_x + 4,
+                                    cy,
+                                    "•",
+                                    text_size,
+                                    COLOR_BLACK,
+                                );
+                            }
+                            canvas.draw_rich_line(fonts, box_x + 34, cy, spans, text_size);
+                        }
+                        VisualRow::TextLine(spans) => {
+                            canvas.draw_rich_line(fonts, box_x, cy, spans, text_size);
+                        }
+                        VisualRow::Spacer => {}
+                    }
+                }
+                cy += *rh;
+            }
+
+            self.draw_scrollbar(canvas, rect, body_top, body_bottom, card.ai_scroll, total_h);
+        }
+
+        self.draw_card_footer(canvas, fonts, rect, "返回词条", false);
+    }
+
     fn render_reader_overlay(&self, canvas: &mut Canvas, fonts: &FontSet, s: &ReaderSession) {
-        // Top bar
         canvas.fill_rect(0, 0, self.width, TOP_BAR_H, COLOR_WHITE);
         let back_x = LIB_SIDE_MARGIN;
         canvas.draw_rect_border(back_x, 32, BACK_BTN_W, 72, 3, COLOR_BLACK);
@@ -697,7 +1549,6 @@ impl App {
         canvas.draw_text_centered(fonts, title_x, 30, title_w, 76, &title, 28.0, COLOR_DARK);
         canvas.draw_hline(0, TOP_BAR_H, self.width, 3, COLOR_BLACK);
 
-        // Bottom settings card
         let panel_y = self.height - OVERLAY_PANEL_H;
         canvas.fill_rect(0, panel_y, self.width, OVERLAY_PANEL_H, COLOR_WHITE);
         canvas.draw_hline(0, panel_y, self.width, 4, COLOR_BLACK);
@@ -721,40 +1572,13 @@ impl App {
 
             canvas.fill_rect(minus_x0, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, COLOR_SOFT_BG);
             canvas.draw_rect_border(minus_x0, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, 2, COLOR_BLACK);
-            canvas.draw_text_centered(
-                fonts,
-                minus_x0,
-                btn_y,
-                OVERLAY_BTN_W,
-                OVERLAY_BTN_H,
-                "-",
-                42.0,
-                COLOR_BLACK,
-            );
+            canvas.draw_text_centered(fonts, minus_x0, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, "-", 42.0, COLOR_BLACK);
 
-            canvas.draw_text_centered(
-                fonts,
-                val_x0,
-                btn_y,
-                OVERLAY_VAL_W,
-                OVERLAY_BTN_H,
-                val,
-                34.0,
-                COLOR_DARK,
-            );
+            canvas.draw_text_centered(fonts, val_x0, btn_y, OVERLAY_VAL_W, OVERLAY_BTN_H, val, 34.0, COLOR_DARK);
 
             canvas.fill_rect(plus_x0, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, COLOR_SOFT_BG);
             canvas.draw_rect_border(plus_x0, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, 2, COLOR_BLACK);
-            canvas.draw_text_centered(
-                fonts,
-                plus_x0,
-                btn_y,
-                OVERLAY_BTN_W,
-                OVERLAY_BTN_H,
-                "+",
-                42.0,
-                COLOR_BLACK,
-            );
+            canvas.draw_text_centered(fonts, plus_x0, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, "+", 42.0, COLOR_BLACK);
         }
     }
 }
@@ -762,6 +1586,23 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::io::Write;
+
+    fn mock_app(books: Vec<BookEntry>) -> App {
+        let dict = DictEngine::open_default();
+        App::new(
+            1264,
+            1680,
+            books,
+            AppState::default(),
+            None,
+            dict,
+            AiConfig::default(),
+            AiCache::default(),
+            None,
+        )
+    }
 
     fn mock_session() -> ReaderSession {
         let book = EpubBook {
@@ -793,7 +1634,80 @@ mod tests {
             pages,
             page_idx: 0,
             show_menu: false,
+            word_card: None,
         }
+    }
+
+    /// Minimal pure-Rust grayscale PNG writer using uncompressed zlib stored blocks.
+    fn write_gray_png(path: &std::path::Path, w: usize, h: usize, gray: &[u8]) {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    crc = if (crc & 1) != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        fn adler32(data: &[u8]) -> u32 {
+            let mut a: u32 = 1;
+            let mut b: u32 = 0;
+            for &byte in data {
+                a = (a + byte as u32) % 65521;
+                b = (b + a) % 65521;
+            }
+            (b << 16) | a
+        }
+        fn chunk(out: &mut Vec<u8>, ty: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(ty);
+            out.extend_from_slice(data);
+            let mut crc_in = Vec::with_capacity(4 + data.len());
+            crc_in.extend_from_slice(ty);
+            crc_in.extend_from_slice(data);
+            out.extend_from_slice(&crc32(&crc_in).to_be_bytes());
+        }
+
+        let mut raw = Vec::with_capacity((w + 1) * h);
+        for y in 0..h {
+            raw.push(0u8);
+            raw.extend_from_slice(&gray[y * w..(y + 1) * w]);
+        }
+        let mut zlib = Vec::with_capacity(raw.len() + 64);
+        zlib.push(0x78);
+        zlib.push(0x01);
+        let mut pos = 0;
+        while pos < raw.len() {
+            let n = (raw.len() - pos).min(65535);
+            let last = pos + n == raw.len();
+            zlib.push(if last { 1 } else { 0 });
+            zlib.extend_from_slice(&(n as u16).to_le_bytes());
+            zlib.extend_from_slice(&(!(n as u16)).to_le_bytes());
+            zlib.extend_from_slice(&raw[pos..pos + n]);
+            pos += n;
+        }
+        zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+        let mut png = Vec::new();
+        png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+        ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+        ihdr.push(8); // bit depth
+        ihdr.push(0); // grayscale
+        ihdr.push(0);
+        ihdr.push(0);
+        ihdr.push(0);
+        chunk(&mut png, b"IHDR", &ihdr);
+        chunk(&mut png, b"IDAT", &zlib);
+        chunk(&mut png, b"IEND", &[]);
+        let mut f = fs::File::create(path).unwrap();
+        f.write_all(&png).unwrap();
     }
 
     #[test]
@@ -806,23 +1720,18 @@ mod tests {
                 author: "Author".to_string(),
             })
             .collect();
-        let mut app = App::new(1264, 1680, books, AppState::default(), None);
+        let mut app = mock_app(books);
 
-        // Next page of library
         assert_eq!(
             app.handle_event(InputEvent::KeyNextPage, None),
             UpdateResult::Redraw { flashing: false }
         );
         assert!(matches!(app.screen, Screen::Library { page_idx: 1 }));
-
-        // Prev page of library
         assert_eq!(
             app.handle_event(InputEvent::KeyPrevPage, None),
             UpdateResult::Redraw { flashing: false }
         );
         assert!(matches!(app.screen, Screen::Library { page_idx: 0 }));
-
-        // Exit button
         assert_eq!(
             app.handle_event(InputEvent::Tap { x: 1100, y: 60 }, None),
             UpdateResult::Exit
@@ -831,15 +1740,13 @@ mod tests {
 
     #[test]
     fn reader_zones_and_overlay_controls() {
-        let mut app = App::new(1264, 1680, Vec::new(), AppState::default(), None);
+        let mut app = mock_app(Vec::new());
         app.screen = Screen::Reader(mock_session());
 
-        // Right third advances page
         assert_eq!(
             app.handle_event(InputEvent::Tap { x: 1050, y: 900 }, None),
             UpdateResult::Redraw { flashing: false }
         );
-        // Center third opens menu overlay
         assert_eq!(
             app.handle_event(InputEvent::Tap { x: 632, y: 900 }, None),
             UpdateResult::Redraw { flashing: false }
@@ -849,7 +1756,6 @@ mod tests {
             Screen::Reader(ReaderSession { show_menu: true, .. })
         ));
 
-        // Tap font_size [+] button (row 0, right side of bottom panel)
         let old_size = app.state.settings.font_size;
         assert_eq!(
             app.handle_event(InputEvent::Tap { x: 1110, y: 1350 }, None),
@@ -857,11 +1763,170 @@ mod tests {
         );
         assert!(app.state.settings.font_size > old_size);
 
-        // Tap top-left [ ‹ 书架 ] returns to library
         assert_eq!(
             app.handle_event(InputEvent::Tap { x: 160, y: 60 }, None),
             UpdateResult::Redraw { flashing: true }
         );
         assert!(matches!(app.screen, Screen::Library { page_idx: 0 }));
+    }
+
+    #[test]
+    fn word_card_scroll_and_ai_cache() {
+        let mut app = mock_app(Vec::new());
+        let mut sess = mock_session();
+        let hit = WordHit {
+            word: "since".to_string(),
+            line_y: 200,
+            line_height: 58,
+            x0: 100,
+            x1: 200,
+            sentence: "It is not scalable, since...".to_string(),
+            excerpt_before: "It is not scalable,".to_string(),
+            excerpt_after: "the older we get".to_string(),
+        };
+        let key = AiCache::make_key(&sess.book.key, &hit.word, &hit.sentence);
+        app.ai_cache
+            .insert(key, "# 含义与用法\n- **字面义**：因为".to_string());
+
+        sess.word_card = Some(WordCard {
+            hit,
+            dict: LookupResult {
+                query: "since".to_string(),
+                headword: "since".to_string(),
+                source_name: "牛津9".to_string(),
+                relation_label: None,
+                root_word: None,
+                root_pos: None,
+                root_lines: Vec::new(),
+                phonetic: Some("/sɪns/".to_string()),
+                lines: vec!["conj.".to_string(), "1. 因为；既然".to_string()],
+                found: true,
+            },
+            mode: CardMode::LocalDict,
+            local_scroll: 0,
+            local_max_scroll: 500,
+            ai_text: None,
+            ai_error: None,
+            ai_cached: false,
+            ai_scroll: 0,
+            ai_max_scroll: 0,
+        });
+        app.screen = Screen::Reader(sess);
+
+        // Vertical swipe scrolls card down and back up
+        assert_eq!(
+            app.handle_event(InputEvent::SwipeUp, None),
+            UpdateResult::Redraw { flashing: false }
+        );
+        if let Screen::Reader(ref s) = app.screen {
+            assert!(s.word_card.as_ref().unwrap().local_scroll > 0);
+        }
+        assert_eq!(
+            app.handle_event(InputEvent::SwipeDown, None),
+            UpdateResult::Redraw { flashing: false }
+        );
+
+        // Tap [ AI 解释 ] -> hits cache immediately
+        let rect = match app.screen {
+            Screen::Reader(ref s) => app.card_rect(s.word_card.as_ref().unwrap()),
+            _ => unreachable!(),
+        };
+        let (left_x0, left_x1, _close_x0, _close_x1) = card_footer_button_bounds(&rect);
+        let res = app.handle_event(
+            InputEvent::Tap {
+                x: (left_x0 + left_x1) / 2,
+                y: rect.y + rect.h - CARD_FOOTER_H / 2,
+            },
+            None,
+        );
+        assert_eq!(res, UpdateResult::Redraw { flashing: false });
+        if let Screen::Reader(ref s) = app.screen {
+            let c = s.word_card.as_ref().unwrap();
+            assert_eq!(c.mode, CardMode::AiExplain);
+            assert!(c.ai_cached);
+        }
+
+        // Tap outside closes card
+        assert_eq!(
+            app.handle_event(InputEvent::Tap { x: 10, y: 10 }, None),
+            UpdateResult::Redraw { flashing: true }
+        );
+        if let Screen::Reader(ref s) = app.screen {
+            assert!(s.word_card.is_none());
+        }
+    }
+
+    #[test]
+    fn render_four_word_card_screenshots() {
+        let latin = &[
+            "/System/Library/Fonts/Supplemental/Georgia.ttf",
+            "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+        ];
+        let latin_b = &[
+            "/System/Library/Fonts/Supplemental/Georgia Bold.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        ];
+        let cjk = &[
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        ];
+        let cjk_b = &[
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        ];
+        let Ok(fonts) = FontSet::from_system_paths_with_bold(latin, cjk, latin_b, cjk_b) else {
+            return;
+        };
+
+        let (mut engine, dir) = crate::dict::tests::make_real_sample_engine("shots");
+        let out_dir = std::path::PathBuf::from(
+            "/Users/my-mac/.gemini/antigravity-cli/brain/2e31e49b-2007-42e5-a7b3-a5053520b1ed",
+        );
+
+        for word in ["gratification", "randomness", "principally", "aesthetic"] {
+            let lookup = engine.lookup(word);
+            let mut app = App::new(
+                1264,
+                1680,
+                Vec::new(),
+                AppState::default(),
+                None,
+                DictEngine::open_default(),
+                AiConfig::default(),
+                AiCache::default(),
+                None,
+            );
+            let mut sess = mock_session();
+            sess.word_card = Some(WordCard {
+                hit: WordHit {
+                    word: word.to_string(),
+                    line_y: 260,
+                    line_height: 58,
+                    x0: 140,
+                    x1: 360,
+                    sentence: format!("Example sentence containing {word} for visual review."),
+                    excerpt_before: "Example sentence containing".to_string(),
+                    excerpt_after: "for visual review.".to_string(),
+                },
+                dict: lookup,
+                mode: CardMode::LocalDict,
+                local_scroll: 0,
+                local_max_scroll: 0,
+                ai_text: None,
+                ai_error: None,
+                ai_cached: false,
+                ai_scroll: 0,
+                ai_max_scroll: 0,
+            });
+            app.screen = Screen::Reader(sess);
+            let mut canvas = Canvas::new(1264, 1680);
+            app.render(&mut canvas, &fonts);
+            let out_path = out_dir.join(format!("card_{word}.png"));
+            write_gray_png(&out_path, 1264, 1680, &canvas.pixels);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
