@@ -24,6 +24,8 @@ pub struct Paragraph {
 pub struct TocItem {
     pub title: String,
     pub chapter_idx: usize,
+    /// 0 = top/part (总标题), 1 = chapter (大标题), 2 = section (小标题)
+    pub level: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -495,6 +497,7 @@ fn parse_ncx_toc(xml: &str, base_dir: &str, spine: &[String]) -> Vec<TocItem> {
                                 items.push(TocItem {
                                     title,
                                     chapter_idx: ch_idx,
+                                    level: (nav_depth.saturating_sub(1)).min(2) as u8,
                                 });
                                 if let Some(slot) = href_stack.last_mut() {
                                     *slot = None;
@@ -523,6 +526,7 @@ fn parse_ncx_toc(xml: &str, base_dir: &str, spine: &[String]) -> Vec<TocItem> {
                                 items.push(TocItem {
                                     title,
                                     chapter_idx: ch_idx,
+                                    level: (nav_depth.saturating_sub(1)).min(2) as u8,
                                 });
                             }
                         }
@@ -567,6 +571,7 @@ fn parse_nav_toc(xhtml: &str, base_dir: &str, spine: &[String]) -> Vec<TocItem> 
     let mut fallback_items = Vec::new();
     let mut in_nav = false;
     let mut nav_is_toc = false;
+    let mut list_depth: usize = 0;
     let mut cur_href: Option<String> = None;
     let mut cur_text = String::new();
 
@@ -577,6 +582,7 @@ fn parse_nav_toc(xhtml: &str, base_dir: &str, spine: &[String]) -> Vec<TocItem> 
                 if lname == b"nav" {
                     in_nav = true;
                     nav_is_toc = false;
+                    list_depth = 0;
                     for attr in e.attributes().flatten() {
                         let key = local_name(attr.key.as_ref()).to_ascii_lowercase();
                         if key == b"type" {
@@ -587,6 +593,8 @@ fn parse_nav_toc(xhtml: &str, base_dir: &str, spine: &[String]) -> Vec<TocItem> 
                             }
                         }
                     }
+                } else if in_nav && (lname == b"ol" || lname == b"ul") {
+                    list_depth += 1;
                 } else if in_nav && lname == b"a" {
                     cur_text.clear();
                     cur_href = None;
@@ -617,6 +625,7 @@ fn parse_nav_toc(xhtml: &str, base_dir: &str, spine: &[String]) -> Vec<TocItem> 
                                 let entry = TocItem {
                                     title,
                                     chapter_idx: ch_idx,
+                                    level: (list_depth.saturating_sub(1)).min(2) as u8,
                                 };
                                 if nav_is_toc {
                                     toc_items.push(entry);
@@ -627,12 +636,15 @@ fn parse_nav_toc(xhtml: &str, base_dir: &str, spine: &[String]) -> Vec<TocItem> 
                         }
                     }
                     cur_text.clear();
+                } else if in_nav && (lname == b"ol" || lname == b"ul") {
+                    list_depth = list_depth.saturating_sub(1);
                 } else if lname == b"nav" {
                     if nav_is_toc && !toc_items.is_empty() {
                         return dedup_toc(toc_items);
                     }
                     in_nav = false;
                     nav_is_toc = false;
+                    list_depth = 0;
                 }
             }
             Ok(Event::Eof) => break,
@@ -671,6 +683,7 @@ fn load_toc(archive: &mut ZipArchive<File>, opf: &OpfData) -> Vec<TocItem> {
         .map(|i| TocItem {
             title: format!("第 {} 章", i + 1),
             chapter_idx: i,
+            level: 0,
         })
         .collect()
 }
@@ -1187,25 +1200,36 @@ mod tests {
         let spine = vec![
             "OEBPS/text/ch1.xhtml".to_string(),
             "OEBPS/text/ch2.xhtml".to_string(),
+            "OEBPS/text/ch3.xhtml".to_string(),
         ];
         let ncx = r#"<ncx><navMap>
-            <navPoint id="p1"><navLabel><text>Intro</text></navLabel><content src="text/ch1.xhtml#s1"/></navPoint>
-            <navPoint id="p2"><navLabel><text>Chapter Two</text></navLabel><content src="text/ch2.xhtml"/></navPoint>
+            <navPoint id="p1"><navLabel><text>Part I</text></navLabel><content src="text/ch1.xhtml#s1"/>
+                <navPoint id="p1a"><navLabel><text>Chapter One</text></navLabel><content src="text/ch2.xhtml"/>
+                    <navPoint id="p1a1"><navLabel><text>Section 1.1</text></navLabel><content src="text/ch3.xhtml"/></navPoint>
+                </navPoint>
+            </navPoint>
         </navMap></ncx>"#;
         let items = parse_ncx_toc(ncx, "OEBPS", &spine);
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].title, "Intro");
-        assert_eq!(items[0].chapter_idx, 0);
-        assert_eq!(items[1].title, "Chapter Two");
-        assert_eq!(items[1].chapter_idx, 1);
+        assert_eq!(items.len(), 3);
+        assert_eq!((items[0].title.as_str(), items[0].chapter_idx, items[0].level), ("Part I", 0, 0));
+        assert_eq!((items[1].title.as_str(), items[1].chapter_idx, items[1].level), ("Chapter One", 1, 1));
+        assert_eq!((items[2].title.as_str(), items[2].chapter_idx, items[2].level), ("Section 1.1", 2, 2));
 
         let nav = r#"<html><body><nav epub:type="toc"><ol>
-            <li><a href="text/ch1.xhtml">第一节</a></li>
-            <li><a href="text/ch2.xhtml#top">第二节</a></li>
+            <li><a href="text/ch1.xhtml">第一部</a>
+                <ol>
+                    <li><a href="text/ch2.xhtml#top">第一章</a>
+                        <ol>
+                            <li><a href="text/ch3.xhtml">1.1 小节</a></li>
+                        </ol>
+                    </li>
+                </ol>
+            </li>
         </ol></nav></body></html>"#;
         let nav_items = parse_nav_toc(nav, "OEBPS", &spine);
-        assert_eq!(nav_items.len(), 2);
-        assert_eq!(nav_items[0].title, "第一节");
-        assert_eq!(nav_items[1].chapter_idx, 1);
+        assert_eq!(nav_items.len(), 3);
+        assert_eq!((nav_items[0].title.as_str(), nav_items[0].level), ("第一部", 0));
+        assert_eq!((nav_items[1].title.as_str(), nav_items[1].level), ("第一章", 1));
+        assert_eq!((nav_items[2].title.as_str(), nav_items[2].level), ("1.1 小节", 2));
     }
 }

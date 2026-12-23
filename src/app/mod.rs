@@ -60,7 +60,7 @@ const OVERLAY_VAL_W: i32 = 180;
 const BRIGHTNESS_BAR_H: i32 = 34;
 
 const TOC_BOTTOM_RESERVE: i32 = 120;
-const TOC_ROW_H: i32 = 96;
+const TOC_ROW_H: i32 = 108;
 const TOC_FOOTER_H: i32 = 100;
 const TOC_BTN_W: i32 = 190;
 const TOC_BTN_H: i32 = 66;
@@ -3143,7 +3143,7 @@ impl App {
         let active_idx = Self::active_toc_index(s);
 
         let list_start = panel_y + 12;
-        let text_max_w = (self.width - MENU_SIDE_MARGIN * 2 - 48).max(120) as f32;
+        let has_hierarchy = s.book.toc.iter().any(|t| t.level > 0);
 
         for (offset, toc_idx) in (start..end).enumerate() {
             let item = &s.book.toc[toc_idx];
@@ -3159,32 +3159,49 @@ impl App {
                 );
                 canvas.fill_rect(MENU_SIDE_MARGIN - 12, ry + 4, 8, TOC_ROW_H - 8, COLOR_BLACK);
             }
-            let title = fonts.truncate_text(&item.title, 30.0, text_max_w);
-            if is_active {
-                canvas.draw_text_line_bold(
-                    fonts,
-                    MENU_SIDE_MARGIN + 18,
-                    ry + 30,
-                    &title,
-                    30.0,
-                    COLOR_BLACK,
-                );
+
+            let (font_sz, indent, use_bold, color, prefix) = if !has_hierarchy {
+                (35.0, 0, is_active, COLOR_BLACK, "")
             } else {
-                canvas.draw_text_line(
-                    fonts,
-                    MENU_SIDE_MARGIN + 18,
-                    ry + 30,
-                    &title,
-                    30.0,
-                    COLOR_DARK,
-                );
+                match item.level {
+                    0 => (38.0, 0, true, COLOR_BLACK, ""),
+                    1 => (35.0, 36, is_active, COLOR_BLACK, ""),
+                    _ => (
+                        32.0,
+                        76,
+                        is_active,
+                        if is_active { COLOR_BLACK } else { COLOR_DARK },
+                        "· ",
+                    ),
+                }
+            };
+
+            let tx = MENU_SIDE_MARGIN + 18 + indent;
+            let avail_w = (self.width - MENU_SIDE_MARGIN - tx - 16).max(120) as f32;
+            let raw_title = if prefix.is_empty() {
+                item.title.clone()
+            } else {
+                format!("{prefix}{}", item.title)
+            };
+            let title = fonts.truncate_text(&raw_title, font_sz, avail_w);
+            let ty = ry + ((TOC_ROW_H as f32 - font_sz * 1.15) / 2.0).round() as i32;
+            if use_bold {
+                canvas.draw_text_line_bold(fonts, tx, ty, &title, font_sz, color);
+            } else {
+                canvas.draw_text_line(fonts, tx, ty, &title, font_sz, color);
             }
+
+            let (div_thick, div_color) = if has_hierarchy && item.level == 0 {
+                (2, COLOR_GRAY)
+            } else {
+                (1, COLOR_LIGHT_GRAY)
+            };
             canvas.draw_hline(
-                MENU_SIDE_MARGIN,
-                ry + TOC_ROW_H - 1,
-                self.width - MENU_SIDE_MARGIN * 2,
-                1,
-                COLOR_LIGHT_GRAY,
+                MENU_SIDE_MARGIN + if has_hierarchy && item.level > 0 { indent } else { 0 },
+                ry + TOC_ROW_H - div_thick,
+                self.width - MENU_SIDE_MARGIN * 2 - if has_hierarchy && item.level > 0 { indent } else { 0 },
+                div_thick,
+                div_color,
             );
         }
 
@@ -3244,6 +3261,7 @@ mod tests {
             toc: vec![crate::epub::TocItem {
                 title: "Chapter 1".to_string(),
                 chapter_idx: 0,
+                level: 0,
             }],
         };
         let paragraphs: Vec<Paragraph> = (0..18)
