@@ -1,6 +1,7 @@
 use crate::ai::cache::AiCache;
 use crate::ai::client::{parse_ai_markdown, AiBlock};
 use crate::ai::config::AiConfig;
+use crate::covers::{CoverCache, COVER_H, COVER_W};
 use crate::device;
 use crate::dict::cleaner::is_pos_header;
 use crate::dict::{DictEngine, LookupResult};
@@ -33,10 +34,16 @@ const READER_TOP_PAD: i32 = 56;
 const READER_BOTTOM_PAD: i32 = 24;
 const LIB_SIDE_MARGIN: i32 = 76;
 
-const LIB_CARD_START_Y: i32 = 196;
-const LIB_CARD_H: i32 = 186;
-const LIB_CARD_GAP: i32 = 24;
-const BOOKS_PER_PAGE: usize = 6;
+const GRID_COLS: usize = 3;
+const GRID_ROWS: usize = 2;
+const BOOKS_PER_PAGE: usize = GRID_COLS * GRID_ROWS;
+const GRID_MARGIN_X: i32 = 64;
+const GRID_COL_GAP: i32 = 52;
+const GRID_ROW_START_Y: i32 = 160;
+const GRID_ROW_STEP_Y: i32 = 700;
+const GRID_CELL_W: i32 = COVER_W as i32;
+const GRID_CELL_H: i32 = 650;
+const GRID_COVER_H: i32 = COVER_H as i32;
 
 const EXIT_BTN_W: i32 = 210;
 const BACK_BTN_W: i32 = 210;
@@ -231,6 +238,7 @@ pub struct App {
     ai_cache_path: Option<PathBuf>,
     pub error_banner: Option<String>,
     pub frontlight: u8,
+    cover_cache: CoverCache,
     page_cache: HashMap<String, Vec<usize>>,
     page_cache_path: Option<PathBuf>,
     turns_since_full_refresh: u32,
@@ -249,6 +257,9 @@ impl App {
         ai_cache_path: Option<PathBuf>,
     ) -> Self {
         let frontlight = device::get_frontlight().unwrap_or(10);
+        let cover_dir = state_path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.join("covers")));
         let page_cache_path = state_path
             .as_ref()
             .and_then(|p| p.parent().map(|d| d.join("pagecache.json")));
@@ -256,7 +267,7 @@ impl App {
             .as_deref()
             .map(Self::load_page_cache)
             .unwrap_or_default();
-        Self {
+        let mut app = Self {
             screen: Screen::Library { page_idx: 0 },
             width,
             height,
@@ -269,10 +280,37 @@ impl App {
             ai_cache_path,
             error_banner: None,
             frontlight,
+            cover_cache: CoverCache::new(cover_dir),
             page_cache,
             page_cache_path,
             turns_since_full_refresh: 0,
-        }
+        };
+        app.sort_books();
+        app
+    }
+
+    pub fn sort_books(&mut self) {
+        let books_progress = &self.state.books;
+        self.books.sort_by(|a, b| {
+            let ta = books_progress
+                .get(&a.key)
+                .map(|p| p.last_read_ts)
+                .unwrap_or(0);
+            let tb = books_progress
+                .get(&b.key)
+                .map(|p| p.last_read_ts)
+                .unwrap_or(0);
+            tb.cmp(&ta)
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        });
+    }
+
+    fn grid_cell_rect(slot: usize) -> (i32, i32) {
+        let col = (slot % GRID_COLS) as i32;
+        let row = (slot / GRID_COLS) as i32;
+        let x = GRID_MARGIN_X + col * (GRID_CELL_W + GRID_COL_GAP);
+        let y = GRID_ROW_START_Y + row * GRID_ROW_STEP_Y;
+        (x, y)
     }
 
     fn load_page_cache(path: &std::path::Path) -> HashMap<String, Vec<usize>> {
@@ -533,13 +571,23 @@ impl App {
                 let start = cur_page * BOOKS_PER_PAGE;
                 let end = (start + BOOKS_PER_PAGE).min(self.books.len());
                 for (slot, idx) in (start..end).enumerate() {
-                    let card_y = LIB_CARD_START_Y + slot as i32 * (LIB_CARD_H + LIB_CARD_GAP);
-                    if y >= card_y
-                        && y <= card_y + LIB_CARD_H
-                        && x >= LIB_SIDE_MARGIN
-                        && x <= self.width - LIB_SIDE_MARGIN
-                    {
+                    let (cx, cy) = Self::grid_cell_rect(slot);
+                    if x >= cx && x <= cx + GRID_CELL_W && y >= cy && y <= cy + GRID_CELL_H {
                         return self.open_book(idx, fonts);
+                    }
+                }
+                let footer_y = self.height - LIB_FOOTER_H;
+                if y >= footer_y {
+                    if x < self.width / 2 && cur_page > 0 {
+                        self.screen = Screen::Library {
+                            page_idx: cur_page - 1,
+                        };
+                        return UpdateResult::Redraw { flashing: false };
+                    } else if x >= self.width / 2 && cur_page + 1 < total_pages {
+                        self.screen = Screen::Library {
+                            page_idx: cur_page + 1,
+                        };
+                        return UpdateResult::Redraw { flashing: false };
                     }
                 }
                 UpdateResult::None
@@ -670,6 +718,10 @@ impl App {
                 s.pages.len(),
             )
         };
+        let now_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let key = s.book.key.clone();
         self.state.set_progress(
             key,
@@ -677,6 +729,7 @@ impl App {
                 chapter_idx: s.chapter_idx,
                 para_idx,
                 percent,
+                last_read_ts: now_ts,
             },
         );
         self.save_state();
@@ -1537,6 +1590,7 @@ impl App {
                 self.top_bar_button_bounds();
             if x >= back_x0 - 16 && x <= back_x1 + 16 {
                 self.record_current_progress();
+                self.sort_books();
                 self.screen = Screen::Library { page_idx: 0 };
                 self.turns_since_full_refresh = 0;
                 return UpdateResult::Redraw { flashing: true };
@@ -1889,33 +1943,27 @@ impl App {
         }
     }
 
-    fn render_library(&self, canvas: &mut Canvas, fonts: &FontSet, page_idx: usize) {
-        canvas.draw_text_line_bold(fonts, LIB_SIDE_MARGIN, 46, "EasyDu", 46.0, COLOR_BLACK);
-        let btn_x = self.width - LIB_SIDE_MARGIN - EXIT_BTN_W;
-        canvas.draw_rect_border(btn_x, 32, EXIT_BTN_W, 72, 3, COLOR_BLACK);
-        canvas.draw_text_centered(fonts, btn_x, 32, EXIT_BTN_W, 72, "退出", 34.0, COLOR_BLACK);
-        canvas.draw_hline(0, TOP_BAR_H, self.width, 3, COLOR_BLACK);
+    fn render_library(&mut self, canvas: &mut Canvas, fonts: &FontSet, page_idx: usize) {
+        canvas.draw_text_line_bold(fonts, GRID_MARGIN_X, 46, "EasyDu · 书架", 42.0, COLOR_BLACK);
+        let btn_x = self.width - GRID_MARGIN_X - EXIT_BTN_W;
+        let btn_y = (TOP_BAR_H - 72) / 2;
+        canvas.draw_rect_border(btn_x, btn_y, EXIT_BTN_W, 72, 3, COLOR_BLACK);
+        canvas.draw_text_centered(fonts, btn_x, btn_y, EXIT_BTN_W, 72, "退出", 32.0, COLOR_BLACK);
+        canvas.draw_hline(0, TOP_BAR_H - 3, self.width, 3, COLOR_BLACK);
 
-        let info_line = self
-            .error_banner
-            .as_deref()
-            .unwrap_or("本地书架（扫描 /mnt/us/documents/books）");
-        let info_color = if self.error_banner.is_some() {
-            COLOR_BLACK
-        } else {
-            COLOR_GRAY
-        };
-        let max_info_w = (self.width - LIB_SIDE_MARGIN * 2) as f32;
-        let info_text = fonts.truncate_text(info_line, 24.0, max_info_w);
-        canvas.draw_text_line(fonts, LIB_SIDE_MARGIN, TOP_BAR_H + 18, &info_text, 24.0, info_color);
+        if let Some(ref err) = self.error_banner {
+            let max_info_w = (self.width - GRID_MARGIN_X * 2) as f32;
+            let err_txt = fonts.truncate_text(err, 22.0, max_info_w);
+            canvas.draw_text_line(fonts, GRID_MARGIN_X, TOP_BAR_H + 6, &err_txt, 22.0, COLOR_BLACK);
+        }
 
-        let card_w = self.width - LIB_SIDE_MARGIN * 2;
+        let inner_w = self.width - GRID_MARGIN_X * 2;
         if self.books.is_empty() {
             canvas.draw_text_centered(
                 fonts,
-                LIB_SIDE_MARGIN,
-                420,
-                card_w,
+                GRID_MARGIN_X,
+                520,
+                inner_w,
                 220,
                 "未找到 EPUB 图书（请放入 /mnt/us/documents/books）",
                 30.0,
@@ -1925,57 +1973,111 @@ impl App {
             let start = page_idx * BOOKS_PER_PAGE;
             let end = (start + BOOKS_PER_PAGE).min(self.books.len());
             for (slot, idx) in (start..end).enumerate() {
-                let book = &self.books[idx];
-                let card_y = LIB_CARD_START_Y + slot as i32 * (LIB_CARD_H + LIB_CARD_GAP);
-                canvas.draw_rect_border(LIB_SIDE_MARGIN, card_y, card_w, LIB_CARD_H, 2, COLOR_BLACK);
+                let (cx, cy) = Self::grid_cell_rect(slot);
+                let book = self.books[idx].clone();
+                let progress = self.state.get_progress(&book.key).cloned();
 
-                let text_max_w = (card_w - 76) as f32;
-                let title = fonts.truncate_text(&book.title, 34.0, text_max_w);
-                canvas.draw_text_line(
-                    fonts,
-                    LIB_SIDE_MARGIN + 34,
-                    card_y + 38,
-                    &title,
-                    34.0,
-                    COLOR_BLACK,
-                );
-
-                let badge = match self.state.get_progress(&book.key) {
-                    Some(p) if p.percent >= 100 => "已读".to_string(),
-                    Some(p) if p.percent > 0 => format!("{}%", p.percent),
-                    Some(_) => "已打开".to_string(),
-                    None => "未读".to_string(),
-                };
-                let badge_w = fonts.measure_text(&badge, 26.0).round() as i32;
-                canvas.draw_text_line(
-                    fonts,
-                    LIB_SIDE_MARGIN + card_w - badge_w - 34,
-                    card_y + 112,
-                    &badge,
-                    26.0,
-                    COLOR_DARK,
-                );
-
-                let author_raw = if book.author.is_empty() {
-                    "未知作者"
+                if let Some(pixels) = self.cover_cache.get_or_load(&book) {
+                    canvas.blit_y8(cx, cy, pixels, GRID_CELL_W, GRID_COVER_H);
+                    canvas.draw_rect_border(cx, cy, GRID_CELL_W, GRID_COVER_H, 2, COLOR_BLACK);
                 } else {
-                    &book.author
-                };
-                let author_max_w = (card_w - 108 - badge_w) as f32;
-                let author = fonts.truncate_text(author_raw, 26.0, author_max_w);
-                canvas.draw_text_line(
-                    fonts,
-                    LIB_SIDE_MARGIN + 34,
-                    card_y + 112,
-                    &author,
-                    26.0,
-                    COLOR_GRAY,
+                    // Clean typographic fallback cover
+                    canvas.fill_rect(cx, cy, GRID_CELL_W, GRID_COVER_H, COLOR_SOFT_BG);
+                    canvas.draw_rect_border(cx, cy, GRID_CELL_W, GRID_COVER_H, 2, COLOR_BLACK);
+                    canvas.draw_rect_border(
+                        cx + 16,
+                        cy + 16,
+                        GRID_CELL_W - 32,
+                        GRID_COVER_H - 32,
+                        1,
+                        COLOR_LIGHT_GRAY,
+                    );
+                    let title_lines = wrap_paragraph_lines(
+                        |s| fonts.measure_text(s, 28.0),
+                        &book.title,
+                        (GRID_CELL_W - 60) as f32,
+                    );
+                    let shown_lines: Vec<String> = title_lines.into_iter().take(4).collect();
+                    let block_h = shown_lines.len() as i32 * 40;
+                    let mut ty = cy + (GRID_COVER_H - block_h) / 2 - 20;
+                    for line in &shown_lines {
+                        let lw = fonts.measure_text(line, 28.0).round() as i32;
+                        canvas.draw_text_line_bold(
+                            fonts,
+                            cx + (GRID_CELL_W - lw) / 2,
+                            ty,
+                            line,
+                            28.0,
+                            COLOR_BLACK,
+                        );
+                        ty += 40;
+                    }
+                    if !book.author.trim().is_empty() {
+                        let author = fonts.truncate_text(&book.author, 22.0, (GRID_CELL_W - 60) as f32);
+                        let aw = fonts.measure_text(&author, 22.0).round() as i32;
+                        canvas.draw_text_line(
+                            fonts,
+                            cx + (GRID_CELL_W - aw) / 2,
+                            cy + GRID_COVER_H - 58,
+                            &author,
+                            22.0,
+                            COLOR_GRAY,
+                        );
+                    }
+                }
+
+                // Bottom-right progress pill inside cover
+                if let Some(p) = progress {
+                    if p.percent > 0 {
+                        let pill_txt = if p.percent >= 100 {
+                            "已读".to_string()
+                        } else {
+                            format!("{}%", p.percent)
+                        };
+                        let pw = (fonts.measure_text(&pill_txt, 22.0).round() as i32 + 24).max(66);
+                        let ph = 36;
+                        let px = cx + GRID_CELL_W - pw - 10;
+                        let py = cy + GRID_COVER_H - ph - 10;
+                        canvas.fill_rect(px, py, pw, ph, COLOR_BLACK);
+                        canvas.draw_text_centered(
+                            fonts,
+                            px,
+                            py,
+                            pw,
+                            ph,
+                            &pill_txt,
+                            22.0,
+                            COLOR_WHITE,
+                        );
+                    }
+                }
+
+                // Book title below cover (up to 2 lines)
+                let title_lines = wrap_paragraph_lines(
+                    |s| fonts.measure_text(s, 24.0),
+                    &book.title,
+                    GRID_CELL_W as f32,
                 );
+                for (li, line) in title_lines.iter().take(2).enumerate() {
+                    let display = if li == 1 && title_lines.len() > 2 {
+                        fonts.truncate_text(&format!("{line}…"), 24.0, GRID_CELL_W as f32)
+                    } else {
+                        line.clone()
+                    };
+                    canvas.draw_text_line(
+                        fonts,
+                        cx,
+                        cy + GRID_COVER_H + 14 + li as i32 * 34,
+                        &display,
+                        24.0,
+                        COLOR_BLACK,
+                    );
+                }
             }
         }
 
         let footer_y = self.height - LIB_FOOTER_H;
-        canvas.draw_hline(LIB_SIDE_MARGIN, footer_y, card_w, 2, COLOR_LIGHT_GRAY);
+        canvas.draw_hline(GRID_MARGIN_X, footer_y, inner_w, 2, COLOR_LIGHT_GRAY);
         let total_pages = self.library_page_count();
         let left_text = format!(
             "第 {} / {} 页 · 共 {} 本书",
@@ -1983,12 +2085,12 @@ impl App {
             total_pages,
             self.books.len()
         );
-        canvas.draw_text_line(fonts, LIB_SIDE_MARGIN, footer_y + 32, &left_text, 24.0, COLOR_DARK);
-        let hint = "点击打开 · 翻页键切页";
+        canvas.draw_text_line(fonts, GRID_MARGIN_X, footer_y + 30, &left_text, 26.0, COLOR_DARK);
+        let hint = "点击封面阅读 · 翻页键切页";
         let hint_w = fonts.measure_text(hint, 24.0).round() as i32;
         canvas.draw_text_line(
             fonts,
-            self.width - LIB_SIDE_MARGIN - hint_w,
+            self.width - GRID_MARGIN_X - hint_w,
             footer_y + 32,
             hint,
             24.0,
@@ -3270,6 +3372,73 @@ mod tests {
             app.handle_event(InputEvent::Tap { x: 1100, y: 60 }, None),
             UpdateResult::Exit
         );
+    }
+
+    #[test]
+    fn library_recent_first_sort_and_grid_cells() {
+        let books = vec![
+            BookEntry {
+                path: PathBuf::from("z.epub"),
+                key: "z".to_string(),
+                title: "Zebra".to_string(),
+                author: "A".to_string(),
+            },
+            BookEntry {
+                path: PathBuf::from("a.epub"),
+                key: "a".to_string(),
+                title: "Alpha".to_string(),
+                author: "B".to_string(),
+            },
+            BookEntry {
+                path: PathBuf::from("m.epub"),
+                key: "m".to_string(),
+                title: "Middle".to_string(),
+                author: "C".to_string(),
+            },
+        ];
+        let mut state = AppState::default();
+        state.set_progress(
+            "m".to_string(),
+            BookProgress {
+                chapter_idx: 0,
+                para_idx: 0,
+                percent: 25,
+                last_read_ts: 200,
+            },
+        );
+        state.set_progress(
+            "z".to_string(),
+            BookProgress {
+                chapter_idx: 0,
+                para_idx: 0,
+                percent: 10,
+                last_read_ts: 100,
+            },
+        );
+        let dict = DictEngine::open_default();
+        let app = App::new(
+            1264,
+            1680,
+            books,
+            state,
+            None,
+            dict,
+            AiConfig::default(),
+            AiCache::default(),
+            None,
+        );
+        let keys: Vec<&str> = app.books.iter().map(|b| b.key.as_str()).collect();
+        assert_eq!(keys, vec!["m", "z", "a"]);
+
+        // Verify exact grid symmetry on 1264px width
+        let (x0, y0) = App::grid_cell_rect(0);
+        let (x2, y0b) = App::grid_cell_rect(2);
+        let (x3, y1) = App::grid_cell_rect(3);
+        assert_eq!(x0, GRID_MARGIN_X);
+        assert_eq!(x2 + GRID_CELL_W, 1264 - GRID_MARGIN_X);
+        assert_eq!(y0, y0b);
+        assert_eq!(x3, x0);
+        assert!(y1 > y0 + GRID_COVER_H);
     }
 
     #[test]

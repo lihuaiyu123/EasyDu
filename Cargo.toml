@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 ab_glyph = "0.2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 libc = "0.2"
 quick-xml = "0.37"
 serde = { version = "1", features = ["derive"] }

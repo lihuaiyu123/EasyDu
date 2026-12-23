@@ -88,6 +88,8 @@ pub struct BookProgress {
     pub chapter_idx: usize,
     pub para_idx: usize,
     pub percent: u8,
+    #[serde(default)]
+    pub last_read_ts: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -220,6 +222,7 @@ mod tests {
                 chapter_idx: 3,
                 para_idx: 12,
                 percent: 42,
+                last_read_ts: 1_700_000_000,
             },
         );
         state.save(&path).expect("save should succeed");
@@ -232,6 +235,7 @@ mod tests {
                 chapter_idx: 3,
                 para_idx: 12,
                 percent: 42,
+                last_read_ts: 1_700_000_000,
             })
         );
         let _ = fs::remove_file(&path);

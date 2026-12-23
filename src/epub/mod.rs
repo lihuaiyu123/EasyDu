@@ -695,6 +695,190 @@ fn read_epub_meta_only(path: &Path) -> Result<(String, String), String> {
     Ok((opf.title, opf.author))
 }
 
+const MAX_COVER_BYTES: usize = 10 * 1024 * 1024;
+
+fn read_zip_bytes(archive: &mut ZipArchive<File>, target: &str) -> Option<Vec<u8>> {
+    let decoded = percent_decode(target);
+    let candidates = [target.to_string(), decoded];
+    for cand in &candidates {
+        if let Ok(mut entry) = archive.by_name(cand) {
+            if entry.size() as usize > MAX_COVER_BYTES {
+                return None;
+            }
+            let mut buf = Vec::new();
+            if entry.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                return Some(buf);
+            }
+        }
+    }
+    let needle = candidates[1].replace('\\', "/").to_lowercase();
+    for i in 0..archive.len() {
+        if let Ok(mut entry) = archive.by_index(i) {
+            let name_norm = entry.name().replace('\\', "/").to_lowercase();
+            if name_norm == needle {
+                if entry.size() as usize > MAX_COVER_BYTES {
+                    return None;
+                }
+                let mut buf = Vec::new();
+                if entry.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                    return Some(buf);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_cover_path_in_opf(xml: &str, opf_path: &str) -> Option<String> {
+    let base_dir = opf_path
+        .rsplit_once('/')
+        .map(|(dir, _)| dir)
+        .unwrap_or("");
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut meta_cover_id: Option<String> = None;
+    let mut id_to_href: HashMap<String, String> = HashMap::new();
+    let mut props_cover_href: Option<String> = None;
+    let mut heuristic_cover_href: Option<String> = None;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                let lname = local_name(e.name().as_ref()).to_ascii_lowercase();
+                if lname == b"meta" {
+                    let mut name_val = None;
+                    let mut content_val = None;
+                    for attr in e.attributes().flatten() {
+                        let k = attr.key.as_ref();
+                        let Ok(v) = attr.unescape_value() else {
+                            continue;
+                        };
+                        if k.eq_ignore_ascii_case(b"name") {
+                            name_val = Some(v.into_owned());
+                        } else if k.eq_ignore_ascii_case(b"content") {
+                            content_val = Some(v.into_owned());
+                        }
+                    }
+                    if name_val
+                        .as_deref()
+                        .map(|n| n.eq_ignore_ascii_case("cover"))
+                        .unwrap_or(false)
+                    {
+                        if let Some(cid) = content_val {
+                            meta_cover_id = Some(cid);
+                        }
+                    }
+                } else if lname == b"item" {
+                    let mut id = None;
+                    let mut href = None;
+                    let mut media_type = None;
+                    let mut properties = None;
+                    for attr in e.attributes().flatten() {
+                        let k = attr.key.as_ref();
+                        let Ok(v) = attr.unescape_value() else {
+                            continue;
+                        };
+                        if k.eq_ignore_ascii_case(b"id") {
+                            id = Some(v.into_owned());
+                        } else if k.eq_ignore_ascii_case(b"href") {
+                            href = Some(v.into_owned());
+                        } else if k.eq_ignore_ascii_case(b"media-type") {
+                            media_type = Some(v.into_owned());
+                        } else if k.eq_ignore_ascii_case(b"properties") {
+                            properties = Some(v.into_owned());
+                        }
+                    }
+                    if let (Some(id), Some(href)) = (id, href) {
+                        let is_img = media_type
+                            .as_deref()
+                            .map(|m| m.to_ascii_lowercase().starts_with("image/"))
+                            .unwrap_or(false)
+                            || {
+                                let low = href.to_ascii_lowercase();
+                                low.ends_with(".jpg")
+                                    || low.ends_with(".jpeg")
+                                    || low.ends_with(".png")
+                            };
+                        if is_img {
+                            let resolved = resolve_relative_path(base_dir, &href);
+                            if properties
+                                .as_deref()
+                                .map(|p| {
+                                    p.split_whitespace()
+                                        .any(|t| t.eq_ignore_ascii_case("cover-image"))
+                                })
+                                .unwrap_or(false)
+                            {
+                                props_cover_href = Some(resolved.clone());
+                            }
+                            if heuristic_cover_href.is_none()
+                                && (id.to_ascii_lowercase().contains("cover")
+                                    || href.to_ascii_lowercase().contains("cover"))
+                            {
+                                heuristic_cover_href = Some(resolved.clone());
+                            }
+                            id_to_href.insert(id, resolved);
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+    }
+
+    if let Some(ref cid) = meta_cover_id {
+        if let Some(href) = id_to_href.get(cid) {
+            return Some(href.clone());
+        }
+    }
+    props_cover_href.or(heuristic_cover_href)
+}
+
+pub fn extract_cover_bytes(path: &Path) -> Option<Vec<u8>> {
+    let file = File::open(path).ok()?;
+    let mut archive = ZipArchive::new(file).ok()?;
+    if let Ok(container) = read_zip_text(&mut archive, "META-INF/container.xml") {
+        if let Ok(opf_path) = parse_container_opf_path(&container) {
+            if let Ok(opf_xml) = read_zip_text(&mut archive, &opf_path) {
+                if let Some(cover_path) = find_cover_path_in_opf(&opf_xml, &opf_path) {
+                    if let Some(bytes) = read_zip_bytes(&mut archive, &cover_path) {
+                        return Some(bytes);
+                    }
+                }
+            }
+        }
+    }
+    // Fallback: scan archive for any image whose filename contains "cover"
+    for i in 0..archive.len() {
+        let candidate = match archive.by_index(i) {
+            Ok(entry) => {
+                let name = entry.name().to_string();
+                let base = name.rsplit('/').next().unwrap_or(&name).to_ascii_lowercase();
+                if base.contains("cover")
+                    && (base.ends_with(".jpg")
+                        || base.ends_with(".jpeg")
+                        || base.ends_with(".png"))
+                    && (entry.size() as usize) <= MAX_COVER_BYTES
+                {
+                    Some(name)
+                } else {
+                    None
+                }
+            }
+            Err(_) => None,
+        };
+        if let Some(name) = candidate {
+            if let Some(bytes) = read_zip_bytes(&mut archive, &name) {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
 impl EpubBook {
     pub fn open(path: &Path) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| format!("open epub: {e}"))?;

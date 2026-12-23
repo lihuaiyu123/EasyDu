@@ -323,6 +323,31 @@ impl Canvas {
         }
     }
 
+    pub fn blit_y8(&mut self, dst_x: i32, dst_y: i32, src: &[u8], src_w: i32, src_h: i32) {
+        if src_w <= 0 || src_h <= 0 {
+            return;
+        }
+        let sw = src_w as usize;
+        let sh = src_h as usize;
+        if src.len() < sw * sh {
+            return;
+        }
+        for sy in 0..sh {
+            let dy = dst_y + sy as i32;
+            if dy < 0 || dy >= self.height as i32 {
+                continue;
+            }
+            let src_row_start = sy * sw;
+            let dst_row_start = dy as usize * self.width;
+            for sx in 0..sw {
+                let dx = dst_x + sx as i32;
+                if dx >= 0 && dx < self.width as i32 {
+                    self.pixels[dst_row_start + dx as usize] = src[src_row_start + sx];
+                }
+            }
+        }
+    }
+
     pub fn draw_hline(&mut self, x: i32, y: i32, w: i32, thickness: i32, color: u8) {
         self.fill_rect(x, y, w, thickness, color);
     }
