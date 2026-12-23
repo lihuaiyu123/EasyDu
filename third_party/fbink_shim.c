@@ -99,6 +99,59 @@ int easydu_fb_draw_y8(const uint8_t *buf, int width, int height, int flashing) {
     return 0;
 }
 
+int easydu_fb_draw_y8_region(const uint8_t *buf, int width, int height,
+                             int top_y, int region_h, int flashing) {
+    if (g_fbfd < 0 || !g_fb_ptr || !buf || width <= 0 || height <= 0) {
+        return -1;
+    }
+    uint32_t stride = g_state.scanline_stride;
+    if ((uint32_t)width > stride || (size_t)height * (size_t)stride > g_fb_size) {
+        return -2;
+    }
+
+    if (top_y < 0) {
+        region_h += top_y;
+        top_y = 0;
+    }
+    if (top_y >= height || region_h <= 0) {
+        return 0;
+    }
+    if (top_y + region_h > height) {
+        region_h = height - top_y;
+    }
+
+    int end_y = top_y + region_h;
+    if (!g_state.inverted_grayscale) {
+        for (int y = top_y; y < end_y; y++) {
+            memcpy(g_fb_ptr + (size_t)y * stride,
+                   buf + (size_t)y * (size_t)width,
+                   (size_t)width);
+        }
+    } else {
+        for (int y = top_y; y < end_y; y++) {
+            unsigned char *dst = g_fb_ptr + (size_t)y * stride;
+            const uint8_t *src = buf + (size_t)y * (size_t)width;
+            for (int x = 0; x < width; x++) {
+                dst[x] = (unsigned char)(255u - src[x]);
+            }
+        }
+    }
+
+    FBInkConfig rcfg;
+    memset(&rcfg, 0, sizeof(rcfg));
+    rcfg.is_quiet = true;
+    rcfg.is_flashing = (flashing != 0);
+    rcfg.wfm_mode = (flashing != 0) ? WFM_GC16 : WFM_AUTO;
+
+    int rc = fbink_refresh(g_fbfd, (uint32_t)top_y, 0,
+                           (uint32_t)width, (uint32_t)region_h, &rcfg);
+    if (rc < 0) {
+        fprintf(stderr, "[easydu-fb] fbink_refresh(region) failed: %d\n", rc);
+        return rc;
+    }
+    return 0;
+}
+
 void easydu_fb_close(void) {
     if (g_fbfd >= 0) {
         fbink_close(g_fbfd);

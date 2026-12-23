@@ -3,6 +3,14 @@ mod platform {
     extern "C" {
         fn easydu_fb_open(width: *mut i32, height: *mut i32) -> i32;
         fn easydu_fb_draw_y8(buf: *const u8, width: i32, height: i32, flashing: i32) -> i32;
+        fn easydu_fb_draw_y8_region(
+            buf: *const u8,
+            width: i32,
+            height: i32,
+            top_y: i32,
+            region_h: i32,
+            flashing: i32,
+        ) -> i32;
         fn easydu_fb_close();
     }
 
@@ -55,6 +63,38 @@ mod platform {
             }
             Ok(())
         }
+
+        pub fn draw_y8_region(
+            &mut self,
+            buf: &[u8],
+            width: usize,
+            height: usize,
+            top_y: i32,
+            region_h: i32,
+            flashing: bool,
+        ) -> Result<(), String> {
+            if buf.len() != width * height {
+                return Err(format!(
+                    "framebuffer buffer length mismatch: got {}, expected {}",
+                    buf.len(),
+                    width * height
+                ));
+            }
+            let rc = unsafe {
+                easydu_fb_draw_y8_region(
+                    buf.as_ptr(),
+                    width as i32,
+                    height as i32,
+                    top_y,
+                    region_h,
+                    i32::from(flashing),
+                )
+            };
+            if rc != 0 {
+                return Err(format!("easydu_fb_draw_y8_region failed (rc={rc})"));
+            }
+            Ok(())
+        }
     }
 
     impl Drop for Framebuffer {
@@ -91,6 +131,18 @@ mod platform {
             _buf: &[u8],
             _width: usize,
             _height: usize,
+            _flashing: bool,
+        ) -> Result<(), String> {
+            Err("FBInk framebuffer is only available on Linux".to_string())
+        }
+
+        pub fn draw_y8_region(
+            &mut self,
+            _buf: &[u8],
+            _width: usize,
+            _height: usize,
+            _top_y: i32,
+            _region_h: i32,
             _flashing: bool,
         ) -> Result<(), String> {
             Err("FBInk framebuffer is only available on Linux".to_string())

@@ -8,9 +8,11 @@ mod reader;
 mod state;
 
 use ai::cache::{AiCache, DEFAULT_CACHE_PATH};
-use ai::client::query_deepseek;
+use ai::client::{
+    query_deepseek, query_deepseek_passage_explain, query_deepseek_passage_translate,
+};
 use ai::config::{AiConfig, DEFAULT_CONFIG_PATH};
-use app::{App, UpdateResult};
+use app::{AiRequestKind, App, UpdateResult};
 use dict::DictEngine;
 use display::canvas::{Canvas, FontSet};
 use display::fbink::Framebuffer;
@@ -91,19 +93,39 @@ fn run() -> Result<(), String> {
                 app.render(&mut canvas, &fonts);
                 fb.draw_y8(&canvas.pixels, width, height, flashing)?;
             }
+            UpdateResult::RedrawRegion { top_y, height: reg_h } => {
+                app.render_reader_band(&mut canvas, &fonts, top_y, reg_h);
+                fb.draw_y8_region(&canvas.pixels, width, height, top_y, reg_h, false)?;
+            }
             UpdateResult::FetchAi => {
                 // Draw loading state immediately so e-ink responds before network call
                 app.render(&mut canvas, &fonts);
                 fb.draw_y8(&canvas.pixels, width, height, false)?;
 
                 if let Some(req) = app.pending_ai_request() {
-                    let resp = query_deepseek(
-                        &app.ai_config,
-                        &req.word,
-                        &req.title,
-                        &req.author,
-                        &req.context,
-                    );
+                    let resp = match req.kind {
+                        AiRequestKind::WordExplain => query_deepseek(
+                            &app.ai_config,
+                            &req.word,
+                            &req.title,
+                            &req.author,
+                            &req.context,
+                        ),
+                        AiRequestKind::PassageTranslate => query_deepseek_passage_translate(
+                            &app.ai_config,
+                            &req.word,
+                            &req.title,
+                            &req.author,
+                            &req.context,
+                        ),
+                        AiRequestKind::PassageExplain => query_deepseek_passage_explain(
+                            &app.ai_config,
+                            &req.word,
+                            &req.title,
+                            &req.author,
+                            &req.context,
+                        ),
+                    };
                     app.finish_ai_request(req.cache_key, resp);
                     app.render(&mut canvas, &fonts);
                     fb.draw_y8(&canvas.pixels, width, height, true)?;

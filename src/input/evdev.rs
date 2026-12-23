@@ -1,8 +1,12 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputEvent {
     Tap { x: i32, y: i32 },
-    /// 按住 >= 450 ms 且位移 < 40 px 时立即触发，松手忽略
+    /// 按住 >= 450 ms 且位移 < 40 px 时立即触发进入选词态
     LongPress { x: i32, y: i32 },
+    /// 长按触发后手指移动或停留在底边触发跨页续选
+    HoldMove { x: i32, y: i32 },
+    /// 长按触发后松手
+    HoldEnd { x: i32, y: i32 },
     /// 向左滑: 下一页
     SwipeLeft,
     /// 向右滑: 上一页
@@ -46,6 +50,8 @@ mod platform {
     const VSWIPE_MIN_PX: i32 = 50;
     const LONG_PRESS_MAX_MOVE_PX: i32 = 40;
     const LONG_PRESS_MIN_DURATION: Duration = Duration::from_millis(450);
+    const HOLD_MOVE_MIN_PX: i32 = 12;
+    const HOLD_MOVE_THROTTLE: Duration = Duration::from_millis(40);
 
     const IOC_WRITE: libc::c_ulong = 1;
     const IOC_READ: libc::c_ulong = 2;
@@ -127,6 +133,9 @@ mod platform {
         down_at: Option<Instant>,
         pending_release: bool,
         long_press_fired: bool,
+        last_hold_x: i32,
+        last_hold_y: i32,
+        last_hold_emit: Option<Instant>,
     }
 
     struct TouchState {
@@ -307,6 +316,9 @@ mod platform {
                 let elapsed = down_at.elapsed();
                 if elapsed >= LONG_PRESS_MIN_DURATION {
                     s.long_press_fired = true;
+                    s.last_hold_x = s.start_x;
+                    s.last_hold_y = s.start_y;
+                    s.last_hold_emit = Some(Instant::now());
                     eprintln!(
                         "[easydu] long-press fired slot={idx} ({},{}) held={}ms",
                         s.start_x,
@@ -374,6 +386,19 @@ mod platform {
                 }
                 if (fds[0].revents & libc::POLLIN) != 0 {
                     self.read_touch_event()?;
+                    // Drain immediately buffered touch events to coalesce stale HoldMove positions
+                    for _ in 0..64 {
+                        if let Some(ev) = self.pending_events.back() {
+                            if !matches!(ev, InputEvent::HoldMove { .. }) {
+                                break;
+                            }
+                        }
+                        let ready = unsafe { libc::poll(&mut fds[0], 1, 0) };
+                        if ready <= 0 || (fds[0].revents & libc::POLLIN) == 0 {
+                            break;
+                        }
+                        self.read_touch_event()?;
+                    }
                     if let Some(ev) = self.pending_events.pop_front() {
                         return Ok(ev);
                     }
@@ -422,6 +447,9 @@ mod platform {
                             s.down_at = Some(Instant::now());
                             s.pending_release = false;
                             s.long_press_fired = false;
+                            s.last_hold_x = 0;
+                            s.last_hold_y = 0;
+                            s.last_hold_emit = None;
                         } else if s.active {
                             s.pending_release = true;
                         }
@@ -461,6 +489,30 @@ mod platform {
                 EV_SYN => {
                     for (idx, s) in ts.slots.iter_mut().enumerate() {
                         if !s.pending_release {
+                            if s.active && s.long_press_fired && s.has_start_x && s.has_start_y {
+                                let moved = (s.x - s.last_hold_x)
+                                    .abs()
+                                    .max((s.y - s.last_hold_y).abs());
+                                let ready = s
+                                    .last_hold_emit
+                                    .map(|t| t.elapsed() >= HOLD_MOVE_THROTTLE)
+                                    .unwrap_or(true);
+                                if moved >= HOLD_MOVE_MIN_PX && ready {
+                                    let hx = s.x;
+                                    let hy = s.y;
+                                    s.last_hold_x = hx;
+                                    s.last_hold_y = hy;
+                                    s.last_hold_emit = Some(Instant::now());
+                                    if let Some(last @ InputEvent::HoldMove { .. }) =
+                                        self.pending_events.back_mut()
+                                    {
+                                        *last = InputEvent::HoldMove { x: hx, y: hy };
+                                    } else {
+                                        self.pending_events
+                                            .push_back(InputEvent::HoldMove { x: hx, y: hy });
+                                    }
+                                }
+                            }
                             continue;
                         }
                         let start_x = if s.has_start_x { s.start_x } else { s.x };
@@ -481,9 +533,14 @@ mod platform {
                         s.has_start_y = false;
                         s.down_at = None;
                         s.long_press_fired = false;
+                        s.last_hold_x = 0;
+                        s.last_hold_y = 0;
+                        s.last_hold_emit = None;
 
                         if already_fired {
-                            eprintln!("[easydu] touch slot={idx} release ignored (long-press already fired)");
+                            eprintln!("[easydu] touch slot={idx} hold-end ({x},{y})");
+                            self.pending_events
+                                .push_back(InputEvent::HoldEnd { x, y });
                             continue;
                         }
 

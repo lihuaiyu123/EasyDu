@@ -11,6 +11,7 @@ pub struct RenderedLine {
     pub para_idx: usize,
     #[allow(dead_code)]
     pub is_heading: bool,
+    pub is_last_in_para: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -29,6 +30,29 @@ pub struct WordHit {
     pub sentence: String,
     pub excerpt_before: String,
     pub excerpt_after: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TextPos {
+    pub page_idx: usize,
+    pub line_idx: usize,
+    pub word_idx: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct WordBox {
+    pub word_idx: usize,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub x0: i32,
+    pub x1: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct VisibleLine {
+    pub page_idx: usize,
+    pub line_idx: usize,
+    pub line: RenderedLine,
 }
 
 pub fn paginate_chapter(
@@ -94,7 +118,8 @@ where
         }
 
         let lines = wrap_paragraph_lines(|s| measure(s, size), &para.text, max_w);
-        for line in lines {
+        let line_count = lines.len();
+        for (idx, line) in lines.into_iter().enumerate() {
             if !cur_lines.is_empty() && cursor_y + size.round() as i32 > max_y {
                 pages.push(Page {
                     lines: std::mem::take(&mut cur_lines),
@@ -112,6 +137,7 @@ where
                 line_height: step,
                 para_idx,
                 is_heading: para.is_heading,
+                is_last_in_para: idx + 1 == line_count,
             });
             cursor_y += step;
         }
@@ -161,9 +187,10 @@ pub fn hit_test_word(
     tap_x: i32,
     tap_y: i32,
     margin: i32,
+    body_width: i32,
     fonts: &FontSet,
 ) -> Option<WordHit> {
-    hit_test_word_with_measure(page, paragraphs, tap_x, tap_y, margin, |s, sz| {
+    hit_test_word_with_measure(page, paragraphs, tap_x, tap_y, margin, body_width, |s, sz| {
         fonts.measure_text(s, sz)
     })
 }
@@ -174,6 +201,7 @@ pub fn hit_test_word_with_measure<F>(
     tap_x: i32,
     tap_y: i32,
     margin: i32,
+    body_width: i32,
     measure: F,
 ) -> Option<WordHit>
 where
@@ -184,52 +212,61 @@ where
         .iter()
         .find(|l| tap_y >= l.y - 10 && tap_y <= l.y + l.line_height + 6)?;
 
-    let mut cursor_x = margin as f32;
-    let chars: Vec<(usize, char)> = line.text.char_indices().collect();
-    let mut i = 0;
+    let boxes = line_word_boxes_with_measure(line, margin, body_width, &measure);
     let mut found: Option<(String, i32, i32)> = None;
     let mut closest: Option<(f32, String, i32, i32)> = None;
 
-    while i < chars.len() {
-        let (byte_start, ch) = chars[i];
-        if !is_word_char(ch) {
-            let s = &line.text[byte_start..byte_start + ch.len_utf8()];
-            cursor_x += measure(s, line.font_size);
-            i += 1;
-            continue;
-        }
-        let mut j = i;
-        while j < chars.len() && is_word_char(chars[j].1) {
-            j += 1;
-        }
-        let byte_end = if j < chars.len() {
-            chars[j].0
-        } else {
-            line.text.len()
-        };
-        let raw = &line.text[byte_start..byte_end];
-        let seg_w = measure(raw, line.font_size);
-        let x0 = cursor_x.round() as i32;
-        let x1 = (cursor_x + seg_w).round() as i32;
+    'outer: for b in boxes {
+        let token = &line.text[b.byte_start..b.byte_end];
+        let mut cursor_x = b.x0 as f32;
+        let chars: Vec<(usize, char)> = token.char_indices().collect();
+        let mut i = 0;
 
-        let clean = strip_word_edges(raw);
-        if !clean.is_empty() && clean.chars().all(|c| c.is_ascii_alphabetic() || c == '-' || c == '\'') {
-            if tap_x >= x0 - 12 && tap_x <= x1 + 12 {
-                found = Some((clean.to_string(), x0, x1));
-                break;
+        while i < chars.len() {
+            let (byte_start, ch) = chars[i];
+            if !is_word_char(ch) {
+                let s = &token[byte_start..byte_start + ch.len_utf8()];
+                cursor_x += measure(s, line.font_size);
+                i += 1;
+                continue;
             }
-            let center = (x0 + x1) as f32 * 0.5;
-            let dist = (tap_x as f32 - center).abs();
-            if dist <= 60.0 {
-                match closest {
-                    Some((best_d, _, _, _)) if dist >= best_d => {}
-                    _ => closest = Some((dist, clean.to_string(), x0, x1)),
+            let mut j = i;
+            while j < chars.len() && is_word_char(chars[j].1) {
+                j += 1;
+            }
+            let byte_end = if j < chars.len() {
+                chars[j].0
+            } else {
+                token.len()
+            };
+            let raw = &token[byte_start..byte_end];
+            let seg_w = measure(raw, line.font_size);
+            let x0 = cursor_x.round() as i32;
+            let x1 = (cursor_x + seg_w).round() as i32;
+
+            let clean = strip_word_edges(raw);
+            if !clean.is_empty()
+                && clean
+                    .chars()
+                    .all(|c| c.is_ascii_alphabetic() || c == '-' || c == '\'')
+            {
+                if tap_x >= x0 - 12 && tap_x <= x1 + 12 {
+                    found = Some((clean.to_string(), x0, x1));
+                    break 'outer;
+                }
+                let center = (x0 + x1) as f32 * 0.5;
+                let dist = (tap_x as f32 - center).abs();
+                if dist <= 60.0 {
+                    match closest {
+                        Some((best_d, _, _, _)) if dist >= best_d => {}
+                        _ => closest = Some((dist, clean.to_string(), x0, x1)),
+                    }
                 }
             }
-        }
 
-        cursor_x += seg_w;
-        i = j;
+            cursor_x += seg_w;
+            i = j;
+        }
     }
 
     let (word, x0, x1) = found.or_else(|| closest.map(|(_, w, a, b)| (w, a, b)))?;
@@ -350,6 +387,329 @@ fn clip_head_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
+pub fn line_word_boxes(
+    line: &RenderedLine,
+    margin: i32,
+    body_width: i32,
+    fonts: &FontSet,
+) -> Vec<WordBox> {
+    line_word_boxes_with_measure(line, margin, body_width, |s, sz| fonts.measure_text(s, sz))
+}
+
+pub fn line_word_boxes_with_measure<F>(
+    line: &RenderedLine,
+    margin: i32,
+    body_width: i32,
+    measure: F,
+) -> Vec<WordBox>
+where
+    F: Fn(&str, f32) -> f32,
+{
+    let chars: Vec<(usize, char)> = line.text.char_indices().collect();
+    let mut i = 0;
+    let mut tokens: Vec<(usize, usize, f32)> = Vec::new();
+
+    while i < chars.len() {
+        while i < chars.len() && chars[i].1.is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let start = chars[i].0;
+        while i < chars.len() && !chars[i].1.is_whitespace() {
+            i += 1;
+        }
+        let end = if i < chars.len() {
+            chars[i].0
+        } else {
+            line.text.len()
+        };
+        let w = measure(&line.text[start..end], line.font_size);
+        tokens.push((start, end, w));
+    }
+
+    let count = tokens.len();
+    if count == 0 {
+        return Vec::new();
+    }
+
+    let base_space = measure(" ", line.font_size);
+    let sum_w: f32 = tokens.iter().map(|t| t.2).sum();
+    let justify_eligible = !line.is_heading && !line.is_last_in_para && count >= 2;
+    let (space_w, justified) = if justify_eligible {
+        let natural_w = sum_w + base_space * (count - 1) as f32;
+        let extra = body_width as f32 - natural_w;
+        if extra > 0.0 && extra / (count - 1) as f32 <= line.font_size * 0.9 {
+            (base_space + extra / (count - 1) as f32, true)
+        } else {
+            (base_space, false)
+        }
+    } else {
+        (base_space, false)
+    };
+
+    let mut boxes = Vec::with_capacity(count);
+    let mut cursor_x = margin as f32;
+    for (word_idx, (byte_start, byte_end, w)) in tokens.into_iter().enumerate() {
+        let x0 = if justified && word_idx + 1 == count {
+            ((margin + body_width) as f32 - w).round() as i32
+        } else {
+            cursor_x.round() as i32
+        };
+        let x1 = if justified && word_idx + 1 == count {
+            margin + body_width
+        } else {
+            (cursor_x + w).round() as i32
+        };
+        boxes.push(WordBox {
+            word_idx,
+            byte_start,
+            byte_end,
+            x0,
+            x1,
+        });
+        cursor_x += w + space_w;
+    }
+
+    boxes
+}
+
+pub fn page_visible_lines(pages: &[Page], page_idx: usize) -> Vec<VisibleLine> {
+    let Some(page) = pages.get(page_idx) else {
+        return Vec::new();
+    };
+    page.lines
+        .iter()
+        .enumerate()
+        .map(|(line_idx, line)| VisibleLine {
+            page_idx,
+            line_idx,
+            line: line.clone(),
+        })
+        .collect()
+}
+
+pub fn build_scrolled_lines(
+    pages: &[Page],
+    start_page_idx: usize,
+    scroll_y_px: i32,
+    body_top: i32,
+    body_bottom: i32,
+    para_gap: i32,
+) -> (Vec<VisibleLine>, i32) {
+    if pages.is_empty() || start_page_idx >= pages.len() {
+        return (Vec::new(), 0);
+    }
+
+    let end_page = (start_page_idx + 8).min(pages.len());
+    let mut laid_out: Vec<VisibleLine> = Vec::new();
+    let mut cursor_y: i32 = 0;
+    let mut prev_para: Option<usize> = None;
+    let mut prev_page: Option<usize> = None;
+
+    for (p_idx, page) in pages.iter().enumerate().take(end_page).skip(start_page_idx) {
+        if let Some(pp) = prev_page {
+            if pp != p_idx {
+                cursor_y += 14;
+            }
+        }
+        prev_page = Some(p_idx);
+        for (line_idx, orig) in page.lines.iter().enumerate() {
+            if let Some(pp) = prev_para {
+                if pp != orig.para_idx {
+                    cursor_y += para_gap;
+                }
+            }
+            let mut line = orig.clone();
+            line.y = cursor_y;
+            cursor_y += line.line_height;
+            prev_para = Some(line.para_idx);
+            laid_out.push(VisibleLine {
+                page_idx: p_idx,
+                line_idx,
+                line,
+            });
+        }
+    }
+
+    let view_h = (body_bottom - body_top).max(1);
+    let max_scroll = (cursor_y - view_h).max(0);
+    let scroll = scroll_y_px.clamp(0, max_scroll);
+
+    let visible = laid_out
+        .into_iter()
+        .filter_map(|mut vl| {
+            let y = body_top + vl.line.y - scroll;
+            if y >= body_top - 4 && y + vl.line.line_height <= body_bottom + 4 {
+                vl.line.y = y;
+                Some(vl)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    (visible, max_scroll)
+}
+
+pub fn hit_test_visible_pos(
+    lines: &[VisibleLine],
+    x: i32,
+    y: i32,
+    margin: i32,
+    body_width: i32,
+    fonts: &FontSet,
+) -> Option<TextPos> {
+    hit_test_visible_pos_with_measure(lines, x, y, margin, body_width, |s, sz| {
+        fonts.measure_text(s, sz)
+    })
+}
+
+pub fn hit_test_visible_pos_with_measure<F>(
+    lines: &[VisibleLine],
+    x: i32,
+    y: i32,
+    margin: i32,
+    body_width: i32,
+    measure: F,
+) -> Option<TextPos>
+where
+    F: Fn(&str, f32) -> f32,
+{
+    if lines.is_empty() {
+        return None;
+    }
+
+    let picked = lines
+        .iter()
+        .find(|vl| y >= vl.line.y - 10 && y <= vl.line.y + vl.line.line_height + 6)
+        .unwrap_or_else(|| {
+            if y < lines[0].line.y {
+                &lines[0]
+            } else {
+                lines.last().unwrap()
+            }
+        });
+
+    let boxes = line_word_boxes_with_measure(&picked.line, margin, body_width, measure);
+    if boxes.is_empty() {
+        return None;
+    }
+
+    let chosen = boxes
+        .iter()
+        .find(|b| x >= b.x0 - 8 && x <= b.x1 + 8)
+        .unwrap_or_else(|| {
+            if x < boxes[0].x0 {
+                &boxes[0]
+            } else {
+                boxes.last().unwrap()
+            }
+        });
+
+    Some(TextPos {
+        page_idx: picked.page_idx,
+        line_idx: picked.line_idx,
+        word_idx: chosen.word_idx,
+    })
+}
+
+pub fn extract_text_range(pages: &[Page], start: TextPos, end: TextPos) -> String {
+    let (a, b) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    if pages.is_empty() {
+        return String::new();
+    }
+
+    let mut out = String::new();
+    let mut prev_para: Option<usize> = None;
+
+    for p_idx in a.page_idx..=b.page_idx.min(pages.len() - 1) {
+        let page = &pages[p_idx];
+        let l_start = if p_idx == a.page_idx { a.line_idx } else { 0 };
+        let l_end = if p_idx == b.page_idx {
+            b.line_idx.min(page.lines.len().saturating_sub(1))
+        } else {
+            page.lines.len().saturating_sub(1)
+        };
+        if l_start >= page.lines.len() {
+            continue;
+        }
+        for l_idx in l_start..=l_end {
+            let line = &page.lines[l_idx];
+            let tokens: Vec<&str> = line.text.split_whitespace().collect();
+            if tokens.is_empty() {
+                continue;
+            }
+            let w_start = if p_idx == a.page_idx && l_idx == a.line_idx {
+                a.word_idx.min(tokens.len() - 1)
+            } else {
+                0
+            };
+            let w_end = if p_idx == b.page_idx && l_idx == b.line_idx {
+                b.word_idx.min(tokens.len() - 1)
+            } else {
+                tokens.len() - 1
+            };
+            if w_start > w_end {
+                continue;
+            }
+            let seg = tokens[w_start..=w_end].join(" ");
+            if !out.is_empty() {
+                if let Some(pp) = prev_para {
+                    if pp != line.para_idx {
+                        out.push('\n');
+                    } else {
+                        out.push(' ');
+                    }
+                } else {
+                    out.push(' ');
+                }
+            }
+            out.push_str(&seg);
+            prev_para = Some(line.para_idx);
+        }
+    }
+
+    out.trim().to_string()
+}
+
+pub fn extract_passage_context(
+    paragraphs: &[Paragraph],
+    pages: &[Page],
+    start: TextPos,
+    end: TextPos,
+) -> String {
+    let (a, b) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    let first_para = pages
+        .get(a.page_idx)
+        .and_then(|p| p.lines.get(a.line_idx))
+        .map(|l| l.para_idx)
+        .unwrap_or(0);
+    let last_para = pages
+        .get(b.page_idx)
+        .and_then(|p| p.lines.get(b.line_idx))
+        .map(|l| l.para_idx)
+        .unwrap_or(first_para);
+    let lo = first_para.saturating_sub(1);
+    let hi = (last_para + 1).min(paragraphs.len().saturating_sub(1));
+    paragraphs
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| *idx >= lo && *idx <= hi)
+        .map(|(_, p)| p.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,11 +773,96 @@ mod tests {
             |s, sz| s.chars().count() as f32 * sz * 0.55,
         );
         // "It is not scalable, " is 20 chars * 38 * 0.55 = 418 px from margin=84 => x ≈ 502..600
-        let hit = hit_test_word_with_measure(&pages[0], &paras, 540, 75, 84, |s, sz| {
+        let hit = hit_test_word_with_measure(&pages[0], &paras, 540, 75, 84, 1100, |s, sz| {
             s.chars().count() as f32 * sz * 0.55
         })
         .expect("should hit word");
         assert_eq!(hit.word, "since");
         assert!(hit.sentence.contains("scalable"));
+    }
+
+    #[test]
+    fn full_justification_aligns_right_edge_except_last_line() {
+        let paras = vec![Paragraph {
+            text: "Reading books on an e-ink screen should feel calm, balanced, and effortless across every paragraph and every single line.".to_string(),
+            is_heading: false,
+        }];
+        let settings = LayoutSettings {
+            font_size: 38.0,
+            line_height: 1.5,
+            side_margin: 80,
+        };
+        let body_w = 800;
+        let measure = |s: &str, sz: f32| s.chars().count() as f32 * sz * 0.52;
+        let pages = paginate_chapter_with_measure(&paras, 50, 1200, body_w, &settings, measure);
+        assert!(pages[0].lines.len() >= 2);
+        let first = &pages[0].lines[0];
+        let last = pages[0].lines.last().unwrap();
+        assert!(!first.is_last_in_para);
+        assert!(last.is_last_in_para);
+
+        let first_boxes = line_word_boxes_with_measure(first, 80, body_w, measure);
+        assert_eq!(first_boxes.last().unwrap().x1, 80 + body_w);
+    }
+
+    #[test]
+    fn selection_extracts_single_and_cross_page_text() {
+        let paras: Vec<Paragraph> = (0..10)
+            .map(|i| Paragraph {
+                text: format!("Alpha beta gamma delta epsilon zeta {i}."),
+                is_heading: false,
+            })
+            .collect();
+        let settings = LayoutSettings {
+            font_size: 40.0,
+            line_height: 1.5,
+            side_margin: 80,
+        };
+        let pages = paginate_chapter_with_measure(
+            &paras,
+            50,
+            260,
+            900,
+            &settings,
+            |s, sz| s.chars().count() as f32 * sz * 0.55,
+        );
+        assert!(pages.len() >= 2);
+
+        let last_line_p0 = pages[0].lines.len() - 1;
+        let single = extract_text_range(
+            &pages,
+            TextPos {
+                page_idx: 0,
+                line_idx: 0,
+                word_idx: 1,
+            },
+            TextPos {
+                page_idx: 0,
+                line_idx: 0,
+                word_idx: 3,
+            },
+        );
+        assert_eq!(single, "beta gamma delta");
+
+        let (scrolled, max_scroll) = build_scrolled_lines(&pages, 0, 120, 50, 310, 18);
+        assert!(max_scroll > 0);
+        assert!(scrolled.iter().any(|vl| vl.page_idx == 0));
+        assert!(scrolled.iter().any(|vl| vl.page_idx == 1));
+
+        let cross = extract_text_range(
+            &pages,
+            TextPos {
+                page_idx: 0,
+                line_idx: last_line_p0,
+                word_idx: 0,
+            },
+            TextPos {
+                page_idx: 1,
+                line_idx: 0,
+                word_idx: 2,
+            },
+        );
+        assert!(cross.contains("Alpha"));
+        assert!(cross.contains('\n'));
     }
 }
