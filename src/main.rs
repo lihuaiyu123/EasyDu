@@ -22,11 +22,9 @@ use display::canvas::{Canvas, FontSet};
 use display::fbink::Framebuffer;
 use epub::scan_books;
 use input::evdev::EvdevInput;
-use screensaver::{
-    pick_daily_thought, render_screensaver, DEFAULT_THOUGHT_HISTORY_PATH, DEFAULT_THOUGHT_LIB_PATH,
-};
+use screensaver::ScreensaverManager;
 use state::{AppState, DEFAULT_STATE_PATH};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const LATIN_FONTS: &[&str] = &[
@@ -50,24 +48,13 @@ const CJK_BOLD_FONTS: &[&str] = &[
     "/usr/java/lib/fonts/STSongBold.ttf",
 ];
 
-const BOOK_DIRS: &[&str] = &["/mnt/us/documents/books", "/mnt/us/documents"];
+const LATIN_ITALIC_FONTS: &[&str] = &[
+    "/usr/java/lib/fonts/Bookerly-RegularItalic.ttf",
+    "/usr/java/lib/fonts/Amazon-Ember-RegularItalic.ttf",
+    "/usr/java/lib/fonts/Caecilia_LT_65_Medium_Italic.ttf",
+];
 
-fn draw_quote_screensaver(
-    canvas: &mut Canvas,
-    fonts: &FontSet,
-    fb: &mut Framebuffer,
-    utc_offset_minutes: i32,
-) -> Result<(), String> {
-    let dt = device::current_local_datetime(utc_offset_minutes);
-    let battery = device::read_battery_percent();
-    let thought = pick_daily_thought(
-        &dt.date_key(),
-        Path::new(DEFAULT_THOUGHT_LIB_PATH),
-        Path::new(DEFAULT_THOUGHT_HISTORY_PATH),
-    );
-    render_screensaver(canvas, fonts, &dt, battery, &thought);
-    fb.draw_y8(&canvas.pixels, canvas.width, canvas.height, true)
-}
+const BOOK_DIRS: &[&str] = &["/mnt/us/documents/books", "/mnt/us/documents"];
 
 fn run() -> Result<(), String> {
     let mut fb = Framebuffer::open()?;
@@ -75,11 +62,12 @@ fn run() -> Result<(), String> {
     let height = fb.height();
     eprintln!("[easydu] framebuffer ready: {width}x{height}");
 
-    let fonts = FontSet::from_system_paths_with_bold(
+    let fonts = FontSet::from_system_paths_full(
         LATIN_FONTS,
         CJK_FONTS,
         LATIN_BOLD_FONTS,
         CJK_BOLD_FONTS,
+        LATIN_ITALIC_FONTS,
     )?;
     let mut input = EvdevInput::open(width as i32, height as i32)?;
 
@@ -106,6 +94,10 @@ fn run() -> Result<(), String> {
         Some(ai_cache_path),
     );
 
+    let mut screensaver = ScreensaverManager::load_default();
+    app.set_screensaver_city_label(screensaver.current_city());
+    screensaver.maybe_start_awake_update();
+
     let power_rx = device::spawn_power_monitor();
     device::set_prevent_screensaver(true);
     let mut last_activity = Instant::now();
@@ -119,6 +111,7 @@ fn run() -> Result<(), String> {
 
     loop {
         let ev_opt = input.next_event_timeout(Duration::from_millis(500))?;
+        screensaver.poll_background_weather();
 
         while let Ok(pev) = power_rx.try_recv() {
             match pev {
@@ -127,24 +120,19 @@ fn run() -> Result<(), String> {
                     app.save_current_state();
                     in_screensaver = true;
                     saved_frontlight = device::get_frontlight();
-                    if let Err(err) = draw_quote_screensaver(
-                        &mut canvas,
-                        &fonts,
-                        &mut fb,
-                        app.utc_offset_minutes(),
-                    ) {
+                    if let Err(err) = screensaver.on_enter_sleep(&mut canvas, &fonts, &mut fb) {
                         eprintln!("[easydu] screensaver draw failed: {err}");
                     }
                 }
                 PowerEvent::ReadyToSuspend => {
                     if in_screensaver {
-                        eprintln!("[easydu] powerd: readyToSuspend (redraw quote)");
-                        let _ = draw_quote_screensaver(
-                            &mut canvas,
-                            &fonts,
-                            &mut fb,
-                            app.utc_offset_minutes(),
-                        );
+                        eprintln!("[easydu] powerd: readyToSuspend (redraw screensaver)");
+                        let _ = screensaver.on_ready_to_suspend(&mut canvas, &fonts, &mut fb);
+                    }
+                }
+                PowerEvent::WakeupFromSuspend => {
+                    if in_screensaver && screensaver.is_alarm_due() {
+                        screensaver.on_rtc_alarm_wake(&mut canvas, &fonts, &mut fb);
                     }
                 }
                 PowerEvent::OutOfScreenSaver | PowerEvent::Resuming => {
@@ -159,6 +147,7 @@ fn run() -> Result<(), String> {
                             device::set_frontlight(level);
                             app.frontlight = level;
                         }
+                        screensaver.maybe_start_awake_update();
                         app.render(&mut canvas, &fonts);
                         fb.draw_y8(&canvas.pixels, width, height, true)?;
                     }
@@ -242,6 +231,13 @@ fn run() -> Result<(), String> {
                     app.render(&mut canvas, &fonts);
                     fb.draw_y8(&canvas.pixels, width, height, true)?;
                 }
+            }
+            UpdateResult::SetScreensaverCity => {
+                if let Some((city, lat, lon)) = app.take_pending_screensaver_city() {
+                    screensaver.set_city(city, lat, lon);
+                }
+                app.render(&mut canvas, &fonts);
+                fb.draw_y8(&canvas.pixels, width, height, false)?;
             }
             UpdateResult::Exit => {
                 eprintln!("[easydu] exit requested by user");

@@ -174,6 +174,7 @@ pub enum PowerEvent {
     ReadyToSuspend,
     OutOfScreenSaver,
     Resuming,
+    WakeupFromSuspend,
 }
 
 #[cfg(target_os = "linux")]
@@ -187,7 +188,7 @@ pub fn spawn_power_monitor() -> std::sync::mpsc::Receiver<PowerEvent> {
             .args([
                 "-m",
                 "com.lab126.powerd",
-                "goingToScreenSaver,readyToSuspend,outOfScreenSaver,resuming",
+                "goingToScreenSaver,readyToSuspend,outOfScreenSaver,resuming,wakeupFromSuspend",
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -212,6 +213,8 @@ pub fn spawn_power_monitor() -> std::sync::mpsc::Receiver<PowerEvent> {
                 Some(PowerEvent::OutOfScreenSaver)
             } else if line.contains("resuming") {
                 Some(PowerEvent::Resuming)
+            } else if line.contains("wakeupFromSuspend") {
+                Some(PowerEvent::WakeupFromSuspend)
             } else {
                 None
             };
@@ -234,6 +237,99 @@ pub fn spawn_power_monitor() -> std::sync::mpsc::Receiver<PowerEvent> {
 }
 
 #[cfg(target_os = "linux")]
+pub fn get_powerd_state() -> Option<String> {
+    let output = std::process::Command::new("lipc-get-prop")
+        .args(["com.lab126.powerd", "state"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn get_powerd_state() -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_rtc_wakeup(seconds_from_now: u64) {
+    let val = seconds_from_now.to_string();
+    let _ = std::process::Command::new("lipc-set-prop")
+        .args(["com.lab126.powerd", "rtcWakeup", &val])
+        .output();
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn set_rtc_wakeup(_seconds_from_now: u64) {}
+
+#[cfg(target_os = "linux")]
+pub fn get_wifi_enabled() -> Option<bool> {
+    let output = std::process::Command::new("lipc-get-prop")
+        .args(["com.lab126.wifid", "enable"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    match String::from_utf8_lossy(&output.stdout).trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn get_wifi_enabled() -> Option<bool> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_wifi_enabled(enable: bool) {
+    let val = if enable { "1" } else { "0" };
+    let _ = std::process::Command::new("lipc-set-prop")
+        .args(["com.lab126.wifid", "enable", val])
+        .output();
+    let _ = std::process::Command::new("lipc-set-prop")
+        .args(["com.lab126.cmd", "wirelessEnable", val])
+        .output();
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn set_wifi_enabled(_enable: bool) {}
+
+#[cfg(target_os = "linux")]
+pub fn has_network_route() -> bool {
+    let cm_ok = std::process::Command::new("lipc-get-prop")
+        .args(["com.lab126.wifid", "cmState"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "CONNECTED")
+        .unwrap_or(false);
+    if !cm_ok {
+        return false;
+    }
+    let Ok(route) = std::fs::read_to_string("/proc/net/route") else {
+        return false;
+    };
+    route.lines().skip(1).any(|line| {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        cols.len() >= 4 && cols[1] == "00000000"
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn has_network_route() -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
 pub fn set_prevent_screensaver(prevent: bool) {
     let val = if prevent { "1" } else { "0" };
     let _ = std::process::Command::new("lipc-set-prop")
@@ -247,15 +343,9 @@ pub fn set_prevent_screensaver(_prevent: bool) {}
 
 #[cfg(target_os = "linux")]
 pub fn trigger_sleep() {
-    let state_out = std::process::Command::new("lipc-get-prop")
-        .args(["com.lab126.powerd", "state"])
-        .output();
-    let is_active = state_out
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "active")
-        .unwrap_or(false);
+    let is_active = get_powerd_state().as_deref() == Some("active");
     if is_active {
-        eprintln!("[easydu] idle timeout: requesting native powerd sleep");
+        eprintln!("[easydu] requesting native powerd sleep");
         set_prevent_screensaver(false);
         let _ = std::process::Command::new("lipc-set-prop")
             .args(["com.lab126.powerd", "powerButton", "1"])

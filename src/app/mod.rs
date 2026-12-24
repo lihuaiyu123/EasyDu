@@ -52,7 +52,15 @@ const MENU_TAB_W: i32 = 156;
 const MENU_TAB_GAP: i32 = 20;
 const MENU_BTN_H: i32 = 72;
 
-const SETTINGS_DROPDOWN_H: i32 = 548;
+const SETTINGS_DROPDOWN_H: i32 = 648;
+const CITY_PICKER_H: i32 = 820;
+const CITY_PICKER_HEADER_H: i32 = 88;
+const CITY_PICKER_FOOTER_H: i32 = 92;
+const CITY_PICKER_COLS: usize = 3;
+const CITY_PICKER_ROWS: usize = 6;
+const CITY_PICKER_PER_PAGE: usize = CITY_PICKER_COLS * CITY_PICKER_ROWS;
+const CITY_PICKER_GAP: i32 = 20;
+const CITY_PICKER_BTN_H: i32 = 88;
 const OVERLAY_ROW_H: i32 = 100;
 const OVERLAY_BTN_W: i32 = 104;
 const OVERLAY_BTN_H: i32 = 72;
@@ -202,6 +210,7 @@ pub enum ReaderMenuState {
     TopBar,
     Settings,
     Toc { scroll_px: i32 },
+    CityPicker { province_idx: Option<usize>, page: usize },
 }
 
 pub struct ReaderSession {
@@ -230,6 +239,7 @@ pub enum UpdateResult {
     RedrawRegion { top_y: i32, height: i32 },
     RedrawRegionFast { top_y: i32, height: i32 },
     FetchAi,
+    SetScreensaverCity,
     Exit,
 }
 
@@ -259,6 +269,8 @@ pub struct App {
     page_cache: HashMap<String, Vec<usize>>,
     page_cache_path: Option<PathBuf>,
     turns_since_full_refresh: u32,
+    pub screensaver_city: String,
+    pending_screensaver_city: Option<(String, f64, f64)>,
 }
 
 impl App {
@@ -301,6 +313,8 @@ impl App {
             page_cache,
             page_cache_path,
             turns_since_full_refresh: 0,
+            screensaver_city: "蔚县".to_string(),
+            pending_screensaver_city: None,
         };
         app.sort_books();
         app
@@ -714,6 +728,14 @@ impl App {
 
     pub fn utc_offset_minutes(&self) -> i32 {
         self.state.utc_offset_minutes
+    }
+
+    pub fn set_screensaver_city_label(&mut self, city: impl Into<String>) {
+        self.screensaver_city = city.into();
+    }
+
+    pub fn take_pending_screensaver_city(&mut self) -> Option<(String, f64, f64)> {
+        self.pending_screensaver_city.take()
     }
 
     pub fn save_current_state(&mut self) {
@@ -1930,7 +1952,10 @@ impl App {
             }
             if x >= set_x0 - 10 && x <= set_x1 + 10 {
                 if let Screen::Reader(ref mut s) = self.screen {
-                    s.menu_state = if s.menu_state == ReaderMenuState::Settings {
+                    s.menu_state = if matches!(
+                        s.menu_state,
+                        ReaderMenuState::Settings | ReaderMenuState::CityPicker { .. }
+                    ) {
                         ReaderMenuState::TopBar
                     } else {
                         ReaderMenuState::Settings
@@ -1952,6 +1977,9 @@ impl App {
             ReaderMenuState::Settings => self.handle_settings_dropdown_tap(x, y, fonts),
             ReaderMenuState::Toc { scroll_px } => {
                 self.handle_toc_panel_tap(x, y, scroll_px, fonts)
+            }
+            ReaderMenuState::CityPicker { province_idx, page } => {
+                self.handle_city_picker_tap(x, y, province_idx, page)
             }
         }
     }
@@ -2004,6 +2032,18 @@ impl App {
 
         let (minus_x0, minus_x1, _val_x0, _val_x1, plus_x0, plus_x1) =
             self.settings_row_control_bounds();
+        if row_idx == 5 {
+            if x >= minus_x0 && x <= plus_x1 {
+                if let Screen::Reader(ref mut s) = self.screen {
+                    s.menu_state = ReaderMenuState::CityPicker {
+                        province_idx: None,
+                        page: 0,
+                    };
+                }
+                return UpdateResult::Redraw { flashing: false };
+            }
+            return UpdateResult::None;
+        }
         let delta_sign = if x >= minus_x0 && x <= minus_x1 {
             Some(-1)
         } else if x >= plus_x0 && x <= plus_x1 {
@@ -3428,7 +3468,10 @@ impl App {
             canvas.draw_text_centered(fonts, toc_x0, btn_y, MENU_TAB_W, MENU_BTN_H, "目录", 30.0, COLOR_BLACK);
         }
 
-        let set_active = s.menu_state == ReaderMenuState::Settings;
+        let set_active = matches!(
+            s.menu_state,
+            ReaderMenuState::Settings | ReaderMenuState::CityPicker { .. }
+        );
         if set_active {
             canvas.fill_rect(set_x0, btn_y, MENU_TAB_W, MENU_BTN_H, COLOR_BLACK);
             canvas.draw_text_centered(fonts, set_x0, btn_y, MENU_TAB_W, MENU_BTN_H, "设置", 30.0, COLOR_WHITE);
@@ -3458,6 +3501,338 @@ impl App {
             ReaderMenuState::Toc { scroll_px } => {
                 self.render_toc_panel(canvas, fonts, s, scroll_px)
             }
+            ReaderMenuState::CityPicker { province_idx, page } => {
+                self.render_city_picker(canvas, fonts, province_idx, page)
+            }
+        }
+    }
+
+    fn city_picker_cell_rect(&self, idx_on_page: usize) -> CardRect {
+        let grid_top = TOP_BAR_H + CITY_PICKER_HEADER_H + 14;
+        let inner_w = self.width - MENU_SIDE_MARGIN * 2;
+        let cell_w = (inner_w - CITY_PICKER_GAP * (CITY_PICKER_COLS as i32 - 1))
+            / CITY_PICKER_COLS as i32;
+        let col = (idx_on_page % CITY_PICKER_COLS) as i32;
+        let row = (idx_on_page / CITY_PICKER_COLS) as i32;
+        CardRect {
+            x: MENU_SIDE_MARGIN + col * (cell_w + CITY_PICKER_GAP),
+            y: grid_top + row * (CITY_PICKER_BTN_H + CITY_PICKER_GAP),
+            w: cell_w,
+            h: CITY_PICKER_BTN_H,
+        }
+    }
+
+    fn handle_city_picker_tap(
+        &mut self,
+        x: i32,
+        y: i32,
+        province_idx: Option<usize>,
+        page: usize,
+    ) -> UpdateResult {
+        use crate::screensaver::cities::PROVINCES;
+
+        let panel_bottom = TOP_BAR_H + CITY_PICKER_H;
+        if y >= panel_bottom {
+            if let Screen::Reader(ref mut s) = self.screen {
+                s.menu_state = ReaderMenuState::Closed;
+            }
+            return UpdateResult::Redraw { flashing: false };
+        }
+
+        let header_bottom = TOP_BAR_H + CITY_PICKER_HEADER_H;
+        if y < header_bottom {
+            let back_set_x0 = self.width - MENU_SIDE_MARGIN - 180;
+            if x >= back_set_x0 {
+                if let Screen::Reader(ref mut s) = self.screen {
+                    s.menu_state = ReaderMenuState::Settings;
+                }
+                return UpdateResult::Redraw { flashing: false };
+            }
+            if province_idx.is_some() && x <= MENU_SIDE_MARGIN + 220 {
+                if let Screen::Reader(ref mut s) = self.screen {
+                    s.menu_state = ReaderMenuState::CityPicker {
+                        province_idx: None,
+                        page: 0,
+                    };
+                }
+                return UpdateResult::Redraw { flashing: false };
+            }
+            return UpdateResult::None;
+        }
+
+        let total = match province_idx {
+            None => PROVINCES.len(),
+            Some(p) => PROVINCES.get(p).map(|pr| pr.cities.len()).unwrap_or(0),
+        };
+        let total_pages = (total + CITY_PICKER_PER_PAGE - 1) / CITY_PICKER_PER_PAGE;
+        let cur_page = page.min(total_pages.saturating_sub(1));
+
+        let footer_top = panel_bottom - CITY_PICKER_FOOTER_H;
+        if y >= footer_top {
+            if total_pages <= 1 {
+                return UpdateResult::None;
+            }
+            let prev_x1 = MENU_SIDE_MARGIN + 200;
+            let next_x0 = self.width - MENU_SIDE_MARGIN - 200;
+            if x <= prev_x1 && cur_page > 0 {
+                if let Screen::Reader(ref mut s) = self.screen {
+                    s.menu_state = ReaderMenuState::CityPicker {
+                        province_idx,
+                        page: cur_page - 1,
+                    };
+                }
+                return UpdateResult::Redraw { flashing: false };
+            }
+            if x >= next_x0 && cur_page + 1 < total_pages {
+                if let Screen::Reader(ref mut s) = self.screen {
+                    s.menu_state = ReaderMenuState::CityPicker {
+                        province_idx,
+                        page: cur_page + 1,
+                    };
+                }
+                return UpdateResult::Redraw { flashing: false };
+            }
+            return UpdateResult::None;
+        }
+
+        let start = cur_page * CITY_PICKER_PER_PAGE;
+        let end = (start + CITY_PICKER_PER_PAGE).min(total);
+        for local_idx in 0..(end - start) {
+            let rect = self.city_picker_cell_rect(local_idx);
+            if rect.contains(x, y) {
+                let abs_idx = start + local_idx;
+                match province_idx {
+                    None => {
+                        if abs_idx < PROVINCES.len() {
+                            if let Screen::Reader(ref mut s) = self.screen {
+                                s.menu_state = ReaderMenuState::CityPicker {
+                                    province_idx: Some(abs_idx),
+                                    page: 0,
+                                };
+                            }
+                            return UpdateResult::Redraw { flashing: false };
+                        }
+                    }
+                    Some(p) => {
+                        if let Some(city) = PROVINCES.get(p).and_then(|pr| pr.cities.get(abs_idx)) {
+                            self.screensaver_city = city.name.to_string();
+                            self.pending_screensaver_city =
+                                Some((city.name.to_string(), city.lat, city.lon));
+                            if let Screen::Reader(ref mut s) = self.screen {
+                                s.menu_state = ReaderMenuState::Settings;
+                            }
+                            return UpdateResult::SetScreensaverCity;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        UpdateResult::None
+    }
+
+    fn render_city_picker(
+        &self,
+        canvas: &mut Canvas,
+        fonts: &FontSet,
+        province_idx: Option<usize>,
+        page: usize,
+    ) {
+        use crate::screensaver::cities::{find_province_of_city, PROVINCES};
+
+        let panel_y = TOP_BAR_H;
+        canvas.fill_rect(0, panel_y, self.width, CITY_PICKER_H, COLOR_WHITE);
+        canvas.draw_hline(0, panel_y + CITY_PICKER_H - 4, self.width, 4, COLOR_BLACK);
+
+        // Header bar
+        let header_btn_y = panel_y + (CITY_PICKER_HEADER_H - 58) / 2;
+        match province_idx {
+            None => {
+                canvas.draw_text_line_bold(
+                    fonts,
+                    MENU_SIDE_MARGIN,
+                    panel_y + 26,
+                    "选择省份",
+                    34.0,
+                    COLOR_BLACK,
+                );
+            }
+            Some(p) => {
+                let back_w = 190;
+                canvas.fill_rect(MENU_SIDE_MARGIN, header_btn_y, back_w, 58, COLOR_SOFT_BG);
+                canvas.draw_rect_border(MENU_SIDE_MARGIN, header_btn_y, back_w, 58, 2, COLOR_BLACK);
+                canvas.draw_text_centered(
+                    fonts,
+                    MENU_SIDE_MARGIN,
+                    header_btn_y,
+                    back_w,
+                    58,
+                    "‹ 返回省份",
+                    28.0,
+                    COLOR_BLACK,
+                );
+                let pname = PROVINCES.get(p).map(|pr| pr.name).unwrap_or("");
+                canvas.draw_text_line_bold(
+                    fonts,
+                    MENU_SIDE_MARGIN + back_w + 28,
+                    panel_y + 26,
+                    pname,
+                    34.0,
+                    COLOR_BLACK,
+                );
+            }
+        }
+        let back_set_w = 160;
+        let back_set_x = self.width - MENU_SIDE_MARGIN - back_set_w;
+        canvas.fill_rect(back_set_x, header_btn_y, back_set_w, 58, COLOR_SOFT_BG);
+        canvas.draw_rect_border(back_set_x, header_btn_y, back_set_w, 58, 2, COLOR_BLACK);
+        canvas.draw_text_centered(
+            fonts,
+            back_set_x,
+            header_btn_y,
+            back_set_w,
+            58,
+            "返回设置",
+            28.0,
+            COLOR_BLACK,
+        );
+        canvas.draw_hline(
+            MENU_SIDE_MARGIN,
+            panel_y + CITY_PICKER_HEADER_H,
+            self.width - MENU_SIDE_MARGIN * 2,
+            1,
+            COLOR_LIGHT_GRAY,
+        );
+
+        let cur_prov = find_province_of_city(&self.screensaver_city);
+        let total = match province_idx {
+            None => PROVINCES.len(),
+            Some(p) => PROVINCES.get(p).map(|pr| pr.cities.len()).unwrap_or(0),
+        };
+        let total_pages = (total + CITY_PICKER_PER_PAGE - 1) / CITY_PICKER_PER_PAGE;
+        let cur_page = page.min(total_pages.saturating_sub(1));
+        let start = cur_page * CITY_PICKER_PER_PAGE;
+        let end = (start + CITY_PICKER_PER_PAGE).min(total);
+
+        for local_idx in 0..(end - start) {
+            let abs_idx = start + local_idx;
+            let rect = self.city_picker_cell_rect(local_idx);
+            let (label, selected) = match province_idx {
+                None => (
+                    PROVINCES[abs_idx].name,
+                    cur_prov == Some(abs_idx),
+                ),
+                Some(p) => {
+                    let c = &PROVINCES[p].cities[abs_idx];
+                    (c.name, c.name == self.screensaver_city)
+                }
+            };
+            if selected {
+                canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, COLOR_BLACK);
+                canvas.draw_text_centered_bold(
+                    fonts,
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    label,
+                    32.0,
+                    COLOR_WHITE,
+                );
+            } else {
+                canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, COLOR_SOFT_BG);
+                canvas.draw_rect_border(rect.x, rect.y, rect.w, rect.h, 2, COLOR_BLACK);
+                canvas.draw_text_centered(
+                    fonts,
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    label,
+                    32.0,
+                    COLOR_BLACK,
+                );
+            }
+        }
+
+        // Footer pagination bar
+        let footer_top = panel_y + CITY_PICKER_H - CITY_PICKER_FOOTER_H;
+        canvas.draw_hline(
+            MENU_SIDE_MARGIN,
+            footer_top,
+            self.width - MENU_SIDE_MARGIN * 2,
+            1,
+            COLOR_LIGHT_GRAY,
+        );
+        let p_btn_w = 170;
+        let p_btn_h = 58;
+        let p_btn_y = footer_top + (CITY_PICKER_FOOTER_H - p_btn_h) / 2;
+
+        if cur_page > 0 {
+            canvas.fill_rect(MENU_SIDE_MARGIN, p_btn_y, p_btn_w, p_btn_h, COLOR_SOFT_BG);
+            canvas.draw_rect_border(MENU_SIDE_MARGIN, p_btn_y, p_btn_w, p_btn_h, 2, COLOR_BLACK);
+            canvas.draw_text_centered(
+                fonts,
+                MENU_SIDE_MARGIN,
+                p_btn_y,
+                p_btn_w,
+                p_btn_h,
+                "上一页",
+                28.0,
+                COLOR_BLACK,
+            );
+        } else {
+            canvas.draw_rect_border(MENU_SIDE_MARGIN, p_btn_y, p_btn_w, p_btn_h, 1, COLOR_LIGHT_GRAY);
+            canvas.draw_text_centered(
+                fonts,
+                MENU_SIDE_MARGIN,
+                p_btn_y,
+                p_btn_w,
+                p_btn_h,
+                "上一页",
+                28.0,
+                COLOR_LIGHT_GRAY,
+            );
+        }
+
+        let page_txt = format!("第 {} / {} 页", cur_page + 1, total_pages.max(1));
+        canvas.draw_text_centered(
+            fonts,
+            MENU_SIDE_MARGIN + p_btn_w,
+            p_btn_y,
+            self.width - (MENU_SIDE_MARGIN + p_btn_w) * 2,
+            p_btn_h,
+            &page_txt,
+            28.0,
+            COLOR_GRAY,
+        );
+
+        let next_x = self.width - MENU_SIDE_MARGIN - p_btn_w;
+        if cur_page + 1 < total_pages {
+            canvas.fill_rect(next_x, p_btn_y, p_btn_w, p_btn_h, COLOR_SOFT_BG);
+            canvas.draw_rect_border(next_x, p_btn_y, p_btn_w, p_btn_h, 2, COLOR_BLACK);
+            canvas.draw_text_centered(
+                fonts,
+                next_x,
+                p_btn_y,
+                p_btn_w,
+                p_btn_h,
+                "下一页",
+                28.0,
+                COLOR_BLACK,
+            );
+        } else {
+            canvas.draw_rect_border(next_x, p_btn_y, p_btn_w, p_btn_h, 1, COLOR_LIGHT_GRAY);
+            canvas.draw_text_centered(
+                fonts,
+                next_x,
+                p_btn_y,
+                p_btn_w,
+                p_btn_h,
+                "下一页",
+                28.0,
+                COLOR_LIGHT_GRAY,
+            );
         }
     }
 
@@ -3532,6 +3907,50 @@ impl App {
             canvas.draw_rect_border(plus_x0, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, 2, COLOR_BLACK);
             canvas.draw_text_centered(fonts, plus_x0, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, "+", 40.0, COLOR_BLACK);
         }
+
+        // Row 5: 屏保地点
+        let city_row_y = start_y + 5 * OVERLAY_ROW_H;
+        let city_btn_y = city_row_y + (OVERLAY_ROW_H - OVERLAY_BTN_H) / 2;
+        canvas.draw_hline(
+            MENU_SIDE_MARGIN,
+            city_row_y,
+            self.width - MENU_SIDE_MARGIN * 2,
+            1,
+            COLOR_LIGHT_GRAY,
+        );
+        canvas.draw_text_line(
+            fonts,
+            MENU_SIDE_MARGIN,
+            city_row_y + 32,
+            "屏保地点",
+            32.0,
+            COLOR_BLACK,
+        );
+        let switch_w = OVERLAY_BTN_W + 44;
+        let switch_x = plus_x0 + OVERLAY_BTN_W - switch_w;
+        let city_val_w = (switch_x - minus_x0 - 16).max(80);
+        canvas.draw_text_centered(
+            fonts,
+            minus_x0,
+            city_btn_y,
+            city_val_w,
+            OVERLAY_BTN_H,
+            &self.screensaver_city,
+            32.0,
+            COLOR_DARK,
+        );
+        canvas.fill_rect(switch_x, city_btn_y, switch_w, OVERLAY_BTN_H, COLOR_SOFT_BG);
+        canvas.draw_rect_border(switch_x, city_btn_y, switch_w, OVERLAY_BTN_H, 2, COLOR_BLACK);
+        canvas.draw_text_centered(
+            fonts,
+            switch_x,
+            city_btn_y,
+            switch_w,
+            OVERLAY_BTN_H,
+            "切换",
+            30.0,
+            COLOR_BLACK,
+        );
     }
 
     fn render_toc_panel(
@@ -5029,5 +5448,84 @@ mod tests {
         assert_eq!(bar.y, (1680 * 62) / 100 - ACTION_BAR_H / 2);
         assert_eq!(bar.w, ACTION_BAR_W);
         assert_eq!(bar.h, ACTION_BAR_H);
+    }
+
+    #[test]
+    fn city_picker_selects_province_and_city() {
+        let mut app = mock_app(Vec::new());
+        let mut sess = mock_session();
+        sess.menu_state = ReaderMenuState::Settings;
+        app.screen = Screen::Reader(sess);
+
+        // Tap row 5 ("屏保地点") right side -> opens province picker
+        let (_, _, _, _, plus_x0, plus_x1) = app.settings_row_control_bounds();
+        assert_eq!(
+            app.handle_event(
+                InputEvent::Tap {
+                    x: (plus_x0 + plus_x1) / 2,
+                    y: TOP_BAR_H + 24 + 5 * OVERLAY_ROW_H + 50,
+                },
+                None
+            ),
+            UpdateResult::Redraw { flashing: false }
+        );
+        assert!(matches!(
+            app.screen,
+            Screen::Reader(ReaderSession {
+                menu_state: ReaderMenuState::CityPicker {
+                    province_idx: None,
+                    page: 0
+                },
+                ..
+            })
+        ));
+
+        // Tap cell 0 (河北)
+        let hebei_rect = app.city_picker_cell_rect(0);
+        assert_eq!(
+            app.handle_event(
+                InputEvent::Tap {
+                    x: hebei_rect.x + hebei_rect.w / 2,
+                    y: hebei_rect.y + hebei_rect.h / 2,
+                },
+                None
+            ),
+            UpdateResult::Redraw { flashing: false }
+        );
+        assert!(matches!(
+            app.screen,
+            Screen::Reader(ReaderSession {
+                menu_state: ReaderMenuState::CityPicker {
+                    province_idx: Some(0),
+                    page: 0
+                },
+                ..
+            })
+        ));
+
+        // Tap cell 2 (石家庄)
+        let sjz_rect = app.city_picker_cell_rect(2);
+        assert_eq!(
+            app.handle_event(
+                InputEvent::Tap {
+                    x: sjz_rect.x + sjz_rect.w / 2,
+                    y: sjz_rect.y + sjz_rect.h / 2,
+                },
+                None
+            ),
+            UpdateResult::SetScreensaverCity
+        );
+        let picked = app.take_pending_screensaver_city().expect("pending city");
+        assert_eq!(picked.0, "石家庄");
+        assert!((picked.1 - 38.04).abs() < 1e-6);
+        assert!((picked.2 - 114.51).abs() < 1e-6);
+        assert_eq!(app.screensaver_city, "石家庄");
+        assert!(matches!(
+            app.screen,
+            Screen::Reader(ReaderSession {
+                menu_state: ReaderMenuState::Settings,
+                ..
+            })
+        ));
     }
 }

@@ -128,6 +128,7 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "cc",
+ "flate2",
  "image",
  "libc",
  "quick-xml",

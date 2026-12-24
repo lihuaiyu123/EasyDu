@@ -103,7 +103,8 @@ pub struct FontSet {
     cjk: Option<MmapFont>,
     latin_bold: Option<MmapFont>,
     cjk_bold: Option<MmapFont>,
-    advance_cache: RefCell<HashMap<(char, u16, bool), f32>>,
+    latin_italic: Option<MmapFont>,
+    advance_cache: RefCell<HashMap<(char, u16, u8), f32>>,
 }
 
 impl FontSet {
@@ -112,6 +113,16 @@ impl FontSet {
         cjk_paths: &[&str],
         latin_bold_paths: &[&str],
         cjk_bold_paths: &[&str],
+    ) -> Result<Self, String> {
+        Self::from_system_paths_full(latin_paths, cjk_paths, latin_bold_paths, cjk_bold_paths, &[])
+    }
+
+    pub fn from_system_paths_full(
+        latin_paths: &[&str],
+        cjk_paths: &[&str],
+        latin_bold_paths: &[&str],
+        cjk_bold_paths: &[&str],
+        latin_italic_paths: &[&str],
     ) -> Result<Self, String> {
         let latin = Self::try_open_first(latin_paths, "latin")
             .ok_or_else(|| format!("no usable latin font found in {:?}", latin_paths))?;
@@ -129,12 +140,18 @@ impl FontSet {
         } else {
             Self::try_open_first(cjk_bold_paths, "cjk-bold")
         };
+        let latin_italic = if latin_italic_paths.is_empty() {
+            None
+        } else {
+            Self::try_open_first(latin_italic_paths, "latin-italic")
+        };
 
         Ok(Self {
             latin,
             cjk,
             latin_bold,
             cjk_bold,
+            latin_italic,
             advance_cache: RefCell::new(HashMap::new()),
         })
     }
@@ -152,7 +169,19 @@ impl FontSet {
         None
     }
 
-    fn pick_font_ref(&self, ch: char, bold: bool) -> (FontRef<'_>, GlyphId) {
+    /// style: 0 = regular, 1 = bold, 2 = italic
+    fn pick_font_ref_mode(&self, ch: char, style: u8) -> (FontRef<'_>, GlyphId) {
+        let bold = style == 1;
+        let italic = style == 2;
+        if italic {
+            if let Some(it_m) = self.latin_italic.as_ref() {
+                let it_f = it_m.font_ref();
+                let it_gid = it_f.glyph_id(ch);
+                if it_gid != GlyphId(0) && (ch.is_ascii() || matches!(ch, '—' | '–' | '‘' | '’' | '“' | '”' | '…' | '·' | '−' | '°' | 'é' | 'è' | 'ê' | 'á' | 'à' | 'ü' | 'ö' | 'ä' | 'ç' | 'ñ' | 'ß')) {
+                    return (it_f, it_gid);
+                }
+            }
+        }
         let primary_latin = if bold {
             self.latin_bold.as_ref().unwrap_or(&self.latin)
         } else {
@@ -164,9 +193,14 @@ impl FontSet {
             self.cjk.as_ref()
         };
 
+        let latin_preferred = ch.is_ascii()
+            || matches!(
+                ch,
+                '°' | '−' | '–' | '—' | '‘' | '’' | '“' | '”' | '…' | 'é' | 'è' | 'ê' | 'á' | 'à' | 'ü' | 'ö' | 'ä' | 'ç' | 'ñ' | 'ß'
+            );
         let latin_f = primary_latin.font_ref();
         let latin_gid = latin_f.glyph_id(ch);
-        if ch.is_ascii() && latin_gid != GlyphId(0) {
+        if latin_preferred && latin_gid != GlyphId(0) {
             return (latin_f, latin_gid);
         }
         if let Some(cjk_m) = primary_cjk {
@@ -205,17 +239,22 @@ impl FontSet {
     #[allow(dead_code)]
     #[inline]
     pub fn char_advance(&self, ch: char, size: f32) -> f32 {
-        self.char_advance_styled(ch, size, false)
+        self.char_advance_mode(ch, size, 0)
     }
 
     #[inline]
     pub fn char_advance_styled(&self, ch: char, size: f32, bold: bool) -> f32 {
-        let key = (ch, (size * 10.0).round() as u16, bold);
+        self.char_advance_mode(ch, size, if bold { 1 } else { 0 })
+    }
+
+    #[inline]
+    pub fn char_advance_mode(&self, ch: char, size: f32, style: u8) -> f32 {
+        let key = (ch, (size * 10.0).round() as u16, style);
         if let Some(&w) = self.advance_cache.borrow().get(&key) {
             return w;
         }
         let scale = PxScale::from(size);
-        let (font, gid) = self.pick_font_ref(ch, bold);
+        let (font, gid) = self.pick_font_ref_mode(ch, style);
         let w = font.as_scaled(scale).h_advance(gid);
         let mut cache = self.advance_cache.borrow_mut();
         if cache.len() > 10240 {
@@ -226,13 +265,21 @@ impl FontSet {
     }
 
     pub fn measure_text(&self, text: &str, size: f32) -> f32 {
-        self.measure_text_styled(text, size, false)
+        self.measure_text_mode(text, size, 0)
     }
 
     pub fn measure_text_styled(&self, text: &str, size: f32, bold: bool) -> f32 {
+        self.measure_text_mode(text, size, if bold { 1 } else { 0 })
+    }
+
+    pub fn measure_text_italic(&self, text: &str, size: f32) -> f32 {
+        self.measure_text_mode(text, size, 2)
+    }
+
+    pub fn measure_text_mode(&self, text: &str, size: f32, style: u8) -> f32 {
         let mut width = 0.0f32;
         for ch in text.chars() {
-            width += self.char_advance_styled(ch, size, bold);
+            width += self.char_advance_mode(ch, size, style);
         }
         width
     }
@@ -343,6 +390,81 @@ impl Canvas {
         }
     }
 
+    pub fn fill_rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u8) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        if radius <= 0 {
+            self.fill_rect(x, y, w, h, color);
+            return;
+        }
+        let r = radius.min(w / 2).min(h / 2) as f32;
+        let ri = r.ceil() as i32;
+        // Center horizontal band
+        self.fill_rect(x, y + ri, w, (h - ri * 2).max(0), color);
+        // Top & bottom straight bands
+        self.fill_rect(x + ri, y, (w - ri * 2).max(0), ri.min(h), color);
+        let bot_y = (y + h - ri).max(y + ri);
+        let bot_h = (y + h - bot_y).max(0);
+        self.fill_rect(x + ri, bot_y, (w - ri * 2).max(0), bot_h, color);
+
+        // Four anti-aliased corners
+        let corners = [
+            (x, y, x as f32 + r, y as f32 + r),
+            (x + w - ri, y, (x + w) as f32 - r, y as f32 + r),
+            (x, y + h - ri, x as f32 + r, (y + h) as f32 - r),
+            (x + w - ri, y + h - ri, (x + w) as f32 - r, (y + h) as f32 - r),
+        ];
+        for (bx, by, cx, cy) in corners {
+            for dy in 0..ri {
+                let py = by + dy;
+                if py < y || py >= y + h {
+                    continue;
+                }
+                for dx in 0..ri {
+                    let px = bx + dx;
+                    if px < x || px >= x + w {
+                        continue;
+                    }
+                    let dist = ((px as f32 + 0.5 - cx).powi(2) + (py as f32 + 0.5 - cy).powi(2)).sqrt();
+                    let cov = (r + 0.5 - dist).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let alpha = (cov * 255.0).round() as u8;
+                        self.blend_pixel(px, py, color, alpha);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn draw_circle_stroke(&mut self, cx: i32, cy: i32, radius: f32, stroke_w: f32, color: u8) {
+        if radius <= 0.0 || stroke_w <= 0.0 {
+            return;
+        }
+        let half = stroke_w * 0.5;
+        let outer = radius + half + 1.0;
+        let inner = (radius - half - 1.0).max(0.0);
+        let pad = outer.ceil() as i32;
+        let fcx = cx as f32 + 0.5;
+        let fcy = cy as f32 + 0.5;
+        for py in (cy - pad)..=(cy + pad) {
+            for px in (cx - pad)..=(cx + pad) {
+                let dx = px as f32 + 0.5 - fcx;
+                let dy = py as f32 + 0.5 - fcy;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist > outer || dist < inner {
+                    continue;
+                }
+                let ring_dist = (dist - radius).abs();
+                let cov = (half + 0.5 - ring_dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let alpha = (cov * 255.0).round() as u8;
+                    self.blend_pixel(px, py, color, alpha);
+                }
+            }
+        }
+    }
+
     pub fn blit_y8(&mut self, dst_x: i32, dst_y: i32, src: &[u8], src_w: i32, src_h: i32) {
         if src_w <= 0 || src_h <= 0 {
             return;
@@ -420,7 +542,7 @@ impl Canvas {
         size: f32,
         color: u8,
     ) -> i32 {
-        self.draw_text_line_styled(fonts, x, y, text, size, color, false)
+        self.draw_text_line_mode(fonts, x, y, text, size, color, 0)
     }
 
     pub fn draw_text_line_bold(
@@ -432,15 +554,15 @@ impl Canvas {
         size: f32,
         color: u8,
     ) -> i32 {
-        let end = self.draw_text_line_styled(fonts, x, y, text, size, color, true);
+        let end = self.draw_text_line_mode(fonts, x, y, text, size, color, 1);
         // Subtle faux-bold pass only if system bold TTF is absent
         if !fonts.has_bold() {
-            self.draw_text_line_styled(fonts, x + 1, y, text, size, color, false);
+            self.draw_text_line_mode(fonts, x + 1, y, text, size, color, 0);
         }
         end
     }
 
-    fn draw_text_line_styled(
+    pub fn draw_text_line_italic(
         &mut self,
         fonts: &FontSet,
         x: i32,
@@ -448,7 +570,19 @@ impl Canvas {
         text: &str,
         size: f32,
         color: u8,
-        bold: bool,
+    ) -> i32 {
+        self.draw_text_line_mode(fonts, x, y, text, size, color, 2)
+    }
+
+    fn draw_text_line_mode(
+        &mut self,
+        fonts: &FontSet,
+        x: i32,
+        y: i32,
+        text: &str,
+        size: f32,
+        color: u8,
+        style: u8,
     ) -> i32 {
         let scale = PxScale::from(size);
         let (ascent, _) = fonts.line_metrics(size);
@@ -456,7 +590,7 @@ impl Canvas {
         let mut cursor_x = x as f32;
 
         for ch in text.chars() {
-            let (font, gid) = fonts.pick_font_ref(ch, bold);
+            let (font, gid) = fonts.pick_font_ref_mode(ch, style);
             let scaled = font.as_scaled(scale);
             let glyph = gid.with_scale_and_position(scale, point(cursor_x, baseline));
             if let Some(outlined) = font.outline_glyph(glyph) {
