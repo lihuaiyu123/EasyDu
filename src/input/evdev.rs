@@ -151,6 +151,7 @@ mod platform {
         vdrag_active: bool,
         last_drag_y: i32,
         last_drag_emit: Option<Instant>,
+        ignored: bool,
     }
 
     struct TouchState {
@@ -313,6 +314,7 @@ mod platform {
             let mut min_rem_ms: Option<i32> = None;
             for (idx, s) in self.touch_state.slots.iter_mut().enumerate() {
                 if !s.active
+                    || s.ignored
                     || s.pending_release
                     || s.long_press_fired
                     || s.vdrag_active
@@ -532,6 +534,7 @@ mod platform {
                             s.vdrag_active = false;
                             s.last_drag_y = 0;
                             s.last_drag_emit = None;
+                            s.ignored = false;
                         } else if s.active {
                             s.pending_release = true;
                         }
@@ -569,8 +572,12 @@ mod platform {
                     }
                 }
                 EV_SYN => {
+                    let mut suppress_other_slots = false;
                     for (idx, s) in ts.slots.iter_mut().enumerate() {
                         if !s.pending_release {
+                            if s.ignored {
+                                continue;
+                            }
                             if s.active && s.long_press_fired && s.has_start_x && s.has_start_y {
                                 let moved = (s.x - s.last_hold_x)
                                     .abs()
@@ -663,6 +670,7 @@ mod platform {
                         let already_fired = s.long_press_fired;
                         let was_vdrag = s.vdrag_active;
                         let prev_drag_y = s.last_drag_y;
+                        let was_ignored = s.ignored;
                         s.pending_release = false;
                         s.active = false;
                         s.has_start_x = false;
@@ -675,6 +683,13 @@ mod platform {
                         s.vdrag_active = false;
                         s.last_drag_y = 0;
                         s.last_drag_emit = None;
+                        s.ignored = false;
+
+                        if was_ignored || suppress_other_slots {
+                            continue;
+                        }
+
+                        suppress_other_slots = true;
 
                         if already_fired {
                             eprintln!("[easydu] touch slot={idx} hold-end ({x},{y})");
@@ -724,6 +739,15 @@ mod platform {
                                 .push_back(InputEvent::LongPress { x: start_x, y: start_y });
                         } else {
                             self.pending_events.push_back(InputEvent::Tap { x, y });
+                        }
+                    }
+                    if suppress_other_slots {
+                        for s in ts.slots.iter_mut() {
+                            if s.active {
+                                s.ignored = true;
+                                s.vdrag_active = false;
+                                s.long_press_fired = false;
+                            }
                         }
                     }
                 }

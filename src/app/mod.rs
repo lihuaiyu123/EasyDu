@@ -945,10 +945,8 @@ impl App {
                         s.menu_state = ReaderMenuState::TopBar;
                     }
                     UpdateResult::Redraw { flashing: false }
-                } else if x < self.width / 3 {
-                    self.reader_prev_page(fonts)
                 } else {
-                    self.reader_next_page(fonts)
+                    UpdateResult::None
                 }
             }
         }
@@ -3945,9 +3943,24 @@ mod tests {
         let mut app = mock_app(Vec::new());
         app.screen = Screen::Reader(mock_session());
 
-        // Turn page forward, then tap center to open TopBar
+        // Tapping left/right thirds does not turn pages; SwipeLeft turns page forward
+        let initial_page = match app.screen {
+            Screen::Reader(ref s) => s.page_idx,
+            _ => panic!("expected Reader screen"),
+        };
         assert_eq!(
             app.handle_event(InputEvent::Tap { x: 1050, y: 900 }, None),
+            UpdateResult::None
+        );
+        assert_eq!(
+            app.handle_event(InputEvent::Tap { x: 150, y: 900 }, None),
+            UpdateResult::None
+        );
+        if let Screen::Reader(ref s) = app.screen {
+            assert_eq!(s.page_idx, initial_page);
+        }
+        assert_eq!(
+            app.handle_event(InputEvent::SwipeLeft, None),
             UpdateResult::Redraw { flashing: false }
         );
         assert_eq!(
