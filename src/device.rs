@@ -234,6 +234,18 @@ pub fn spawn_power_monitor() -> std::sync::mpsc::Receiver<PowerEvent> {
 }
 
 #[cfg(target_os = "linux")]
+pub fn set_prevent_screensaver(prevent: bool) {
+    let val = if prevent { "1" } else { "0" };
+    let _ = std::process::Command::new("lipc-set-prop")
+        .args(["com.lab126.powerd", "preventScreenSaver", val])
+        .output();
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn set_prevent_screensaver(_prevent: bool) {}
+
+#[cfg(target_os = "linux")]
 pub fn trigger_sleep() {
     let state_out = std::process::Command::new("lipc-get-prop")
         .args(["com.lab126.powerd", "state"])
@@ -244,6 +256,7 @@ pub fn trigger_sleep() {
         .unwrap_or(false);
     if is_active {
         eprintln!("[easydu] idle timeout: requesting native powerd sleep");
+        set_prevent_screensaver(false);
         let _ = std::process::Command::new("lipc-set-prop")
             .args(["com.lab126.powerd", "powerButton", "1"])
             .output();

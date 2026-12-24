@@ -107,6 +107,7 @@ fn run() -> Result<(), String> {
     );
 
     let power_rx = device::spawn_power_monitor();
+    device::set_prevent_screensaver(true);
     let mut last_activity = Instant::now();
     let mut in_screensaver = false;
     let mut saved_frontlight: Option<u8> = None;
@@ -152,6 +153,7 @@ fn run() -> Result<(), String> {
                         in_screensaver = false;
                         sleep_triggered_at = None;
                         last_activity = Instant::now();
+                        device::set_prevent_screensaver(true);
                         input.drain_stale();
                         if let Some(level) = saved_frontlight.take() {
                             device::set_frontlight(level);
@@ -243,6 +245,7 @@ fn run() -> Result<(), String> {
             }
             UpdateResult::Exit => {
                 eprintln!("[easydu] exit requested by user");
+                device::set_prevent_screensaver(false);
                 break;
             }
         }

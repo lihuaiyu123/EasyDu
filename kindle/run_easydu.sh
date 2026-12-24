@@ -26,6 +26,9 @@ cleanup() {
     if [ "${AWESOME_STOPPED}" = "yes" ]; then
         killall -CONT awesome >/dev/null 2>&1 || true
     fi
+    if command -v lipc-set-prop >/dev/null 2>&1; then
+        lipc-set-prop com.lab126.powerd preventScreenSaver 0 >/dev/null 2>&1 || true
+    fi
     if [ "${PILLOW_DISABLED}" = "yes" ] && command -v lipc-set-prop >/dev/null 2>&1; then
         lipc-set-prop com.lab126.pillow disableEnablePillow enable >/dev/null 2>&1 || true
     fi
