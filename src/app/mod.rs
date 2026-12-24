@@ -110,6 +110,12 @@ pub enum SelectionPhase {
     ResultCard(PassageAiKind),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardDragState {
+    Swipe { total_dy: i32 },
+    Scrollbar { target_scroll: i32 },
+}
+
 #[derive(Debug, Clone)]
 pub struct TextSelection {
     pub anchor: TextPos,
@@ -131,6 +137,7 @@ pub struct TextSelection {
     pub max_scroll: i32,
     pub body_top: i32,
     pub body_h: i32,
+    pub drag_state: Option<CardDragState>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,6 +193,7 @@ pub struct WordCard {
     pub ai_max_scroll: i32,
     pub ai_body_top: i32,
     pub ai_body_h: i32,
+    pub drag_state: Option<CardDragState>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -465,6 +473,7 @@ impl App {
                     card.mode = CardMode::AiExplain;
                     card.ai_scroll = 0;
                     card.ai_max_scroll = 0;
+                    card.drag_state = None;
                     card.ai_cached = false;
                     match result {
                         Ok(text) => {
@@ -484,6 +493,7 @@ impl App {
                     sel.phase = SelectionPhase::ResultCard(kind);
                     sel.scroll = 0;
                     sel.max_scroll = 0;
+                    sel.drag_state = None;
                     match kind {
                         PassageAiKind::Translate => {
                             sel.translate_cached = false;
@@ -982,6 +992,7 @@ impl App {
                 max_scroll: 0,
                 body_top: 0,
                 body_h: 0,
+                drag_state: None,
             });
         }
         UpdateResult::RedrawRegion {
@@ -1016,6 +1027,7 @@ impl App {
                     sel.phase = SelectionPhase::ResultCard(kind);
                     sel.scroll = 0;
                     sel.max_scroll = 0;
+                    sel.drag_state = None;
                     return UpdateResult::Redraw { flashing: false };
                 }
                 if let Some(text) = cache_lookup {
@@ -1034,11 +1046,13 @@ impl App {
                     sel.phase = SelectionPhase::ResultCard(kind);
                     sel.scroll = 0;
                     sel.max_scroll = 0;
+                    sel.drag_state = None;
                     return UpdateResult::Redraw { flashing: false };
                 }
                 sel.phase = SelectionPhase::Loading(kind);
                 sel.scroll = 0;
                 sel.max_scroll = 0;
+                sel.drag_state = None;
                 return UpdateResult::FetchAi;
             }
         }
@@ -1266,6 +1280,62 @@ impl App {
                         }
                         UpdateResult::None
                     }
+                    InputEvent::VerticalDrag {
+                        start_x, y, dy, ..
+                    } => {
+                        if max_scroll <= 0 {
+                            return UpdateResult::None;
+                        }
+                        if let Screen::Reader(ref mut s) = self.screen {
+                            if let Some(ref mut sel) = s.selection {
+                                if start_x >= rect.x + rect.w - 72 && start_x <= rect.x + rect.w {
+                                    let frac =
+                                        ((y - body_top) as f32 / body_h as f32).clamp(0.0, 1.0);
+                                    let target_scroll = (frac * max_scroll as f32).round() as i32;
+                                    sel.drag_state =
+                                        Some(CardDragState::Scrollbar { target_scroll });
+                                } else if start_x >= rect.x && start_x <= rect.x + rect.w {
+                                    let next_dy = match sel.drag_state {
+                                        Some(CardDragState::Swipe { total_dy }) => total_dy + dy,
+                                        _ => dy,
+                                    };
+                                    sel.drag_state =
+                                        Some(CardDragState::Swipe { total_dy: next_dy });
+                                }
+                            }
+                        }
+                        UpdateResult::None
+                    }
+                    InputEvent::VerticalDragEnd => {
+                        if let Screen::Reader(ref mut s) = self.screen {
+                            if let Some(ref mut sel) = s.selection {
+                                match sel.drag_state.take() {
+                                    Some(CardDragState::Scrollbar { target_scroll }) => {
+                                        let target = target_scroll.clamp(0, sel.max_scroll);
+                                        if target != sel.scroll {
+                                            sel.scroll = target;
+                                            return UpdateResult::Redraw { flashing: false };
+                                        }
+                                    }
+                                    Some(CardDragState::Swipe { total_dy })
+                                        if total_dy.abs() >= 20 =>
+                                    {
+                                        let target = if total_dy < 0 {
+                                            (sel.scroll + scroll_step).min(sel.max_scroll)
+                                        } else {
+                                            (sel.scroll - scroll_step).max(0)
+                                        };
+                                        if target != sel.scroll {
+                                            sel.scroll = target;
+                                            return UpdateResult::Redraw { flashing: false };
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        UpdateResult::None
+                    }
                     InputEvent::Tap { x, y } | InputEvent::LongPress { x, y } => {
                         if !rect.contains(x, y)
                             || (y < rect.y + 112 && x >= rect.x + rect.w - 130)
@@ -1358,6 +1428,7 @@ impl App {
                 ai_max_scroll: 0,
                 ai_body_top: 0,
                 ai_body_h: 0,
+                drag_state: None,
             });
         }
         UpdateResult::Redraw { flashing: false }
@@ -1443,12 +1514,74 @@ impl App {
                 }
                 UpdateResult::None
             }
+            InputEvent::VerticalDrag {
+                start_x, y, dy, ..
+            } => {
+                let max_scroll = match mode {
+                    CardMode::LocalDict => local_max,
+                    CardMode::AiExplain => ai_max,
+                    CardMode::AiLoading => 0,
+                };
+                if max_scroll <= 0 {
+                    return UpdateResult::None;
+                }
+                if let Screen::Reader(ref mut s) = self.screen {
+                    if let Some(ref mut c) = s.word_card {
+                        if start_x >= rect.x + rect.w - 72 && start_x <= rect.x + rect.w {
+                            let frac = ((y - body_top) as f32 / body_h as f32).clamp(0.0, 1.0);
+                            let target_scroll = (frac * max_scroll as f32).round() as i32;
+                            c.drag_state = Some(CardDragState::Scrollbar { target_scroll });
+                        } else if start_x >= rect.x && start_x <= rect.x + rect.w {
+                            let next_dy = match c.drag_state {
+                                Some(CardDragState::Swipe { total_dy }) => total_dy + dy,
+                                _ => dy,
+                            };
+                            c.drag_state = Some(CardDragState::Swipe { total_dy: next_dy });
+                        }
+                    }
+                }
+                UpdateResult::None
+            }
+            InputEvent::VerticalDragEnd => {
+                if let Screen::Reader(ref mut s) = self.screen {
+                    if let Some(ref mut c) = s.word_card {
+                        let drag = c.drag_state.take();
+                        let (cur, max) = match c.mode {
+                            CardMode::LocalDict => (c.local_scroll, c.local_max_scroll),
+                            CardMode::AiExplain => (c.ai_scroll, c.ai_max_scroll),
+                            CardMode::AiLoading => return UpdateResult::None,
+                        };
+                        let target = match drag {
+                            Some(CardDragState::Scrollbar { target_scroll }) => {
+                                Some(target_scroll.clamp(0, max))
+                            }
+                            Some(CardDragState::Swipe { total_dy }) if total_dy.abs() >= 20 => {
+                                Some(if total_dy < 0 {
+                                    (cur + scroll_step).min(max)
+                                } else {
+                                    (cur - scroll_step).max(0)
+                                })
+                            }
+                            _ => None,
+                        };
+                        if let Some(target) = target {
+                            if target != cur {
+                                match c.mode {
+                                    CardMode::LocalDict => c.local_scroll = target,
+                                    CardMode::AiExplain => c.ai_scroll = target,
+                                    CardMode::AiLoading => {}
+                                }
+                                return UpdateResult::Redraw { flashing: false };
+                            }
+                        }
+                    }
+                }
+                UpdateResult::None
+            }
             InputEvent::SwipeLeft
             | InputEvent::SwipeRight
             | InputEvent::HoldMove { .. }
-            | InputEvent::HoldEnd { .. }
-            | InputEvent::VerticalDrag { .. }
-            | InputEvent::VerticalDragEnd => UpdateResult::None,
+            | InputEvent::HoldEnd { .. } => UpdateResult::None,
             InputEvent::Tap { x, y } | InputEvent::LongPress { x, y } => {
                 // Tap outside card closes it
                 if !rect.contains(x, y) {
@@ -1488,6 +1621,7 @@ impl App {
                                         c.ai_cached = true;
                                         c.ai_scroll = 0;
                                         c.ai_max_scroll = 0;
+                                        c.drag_state = None;
                                     }
                                 }
                                 return UpdateResult::Redraw { flashing: false };
@@ -1496,6 +1630,7 @@ impl App {
                                 if let Some(ref mut c) = s.word_card {
                                     c.mode = CardMode::AiLoading;
                                     c.ai_error = None;
+                                    c.drag_state = None;
                                 }
                             }
                             return UpdateResult::FetchAi;
@@ -1503,6 +1638,7 @@ impl App {
                             if let Screen::Reader(ref mut s) = self.screen {
                                 if let Some(ref mut c) = s.word_card {
                                     c.mode = CardMode::LocalDict;
+                                    c.drag_state = None;
                                 }
                             }
                             return UpdateResult::Redraw { flashing: true };
@@ -3979,6 +4115,7 @@ mod tests {
             ai_max_scroll: 0,
             ai_body_top: 0,
             ai_body_h: 0,
+            drag_state: None,
         });
         app.screen = Screen::Reader(sess);
 
@@ -4090,6 +4227,7 @@ mod tests {
                 ai_max_scroll: 0,
                 ai_body_top: 0,
                 ai_body_h: 0,
+                drag_state: None,
             });
             app.screen = Screen::Reader(sess);
             let mut canvas = Canvas::new(1264, 1680);
@@ -4280,6 +4418,7 @@ mod tests {
                 max_scroll: 0,
                 body_top: 0,
                 body_h: 0,
+                drag_state: None,
             });
             app.screen = Screen::Reader(s);
             let mut canvas = Canvas::new(1264, 1680);
@@ -4587,6 +4726,325 @@ mod tests {
         if let Screen::Reader(ref s) = app.screen {
             assert!(!s.toc_expanded.contains(&0));
             assert!(matches!(s.menu_state, ReaderMenuState::Toc { scroll_px: 0 }));
+        }
+    }
+
+    #[test]
+    fn passage_card_vertical_drag_pages_and_scrollbar_jumps() {
+        let mut app = App::new(
+            1264,
+            1680,
+            Vec::new(),
+            AppState::default(),
+            None,
+            DictEngine::open_default(),
+            AiConfig::default(),
+            AiCache::default(),
+            None,
+        );
+        let mut sess = mock_session();
+        sess.selection = Some(TextSelection {
+            anchor: TextPos {
+                page_idx: 0,
+                line_idx: 0,
+                word_idx: 0,
+            },
+            end: TextPos {
+                page_idx: 0,
+                line_idx: 1,
+                word_idx: 0,
+            },
+            anchor_xy: (100, 200),
+            scroll_y_px: 0,
+            allow_corner_scroll: false,
+            was_in_corner: false,
+            phase: SelectionPhase::ResultCard(PassageAiKind::Translate),
+            selected_text: "Sample passage".to_string(),
+            context: String::new(),
+            translate_text: Some("译文".to_string()),
+            translate_error: None,
+            translate_cached: false,
+            explain_text: None,
+            explain_error: None,
+            explain_cached: false,
+            scroll: 0,
+            max_scroll: 2000,
+            body_top: 300,
+            body_h: 1000,
+            drag_state: None,
+        });
+        app.screen = Screen::Reader(sess);
+        let rect = app.full_card_rect();
+        let expected_step = (1000 - 52).max(52);
+
+        // Mid-drag emits no refresh; swipe up across two VerticalDrag events pages forward once on release
+        assert_eq!(
+            app.handle_event(
+                InputEvent::VerticalDrag {
+                    start_x: rect.x + 200,
+                    x: rect.x + 200,
+                    y: 700,
+                    dy: -30,
+                },
+                None
+            ),
+            UpdateResult::None
+        );
+        assert_eq!(
+            app.handle_event(
+                InputEvent::VerticalDrag {
+                    start_x: rect.x + 200,
+                    x: rect.x + 200,
+                    y: 660,
+                    dy: -40,
+                },
+                None
+            ),
+            UpdateResult::None
+        );
+        assert_eq!(
+            app.handle_event(InputEvent::VerticalDragEnd, None),
+            UpdateResult::Redraw { flashing: false }
+        );
+        if let Screen::Reader(ref s) = app.screen {
+            let sel = s.selection.as_ref().unwrap();
+            assert_eq!(sel.scroll, expected_step);
+            assert_eq!(sel.drag_state, None);
+        }
+
+        // Swipe down pages back to 0
+        assert_eq!(
+            app.handle_event(
+                InputEvent::VerticalDrag {
+                    start_x: rect.x + 200,
+                    x: rect.x + 200,
+                    y: 740,
+                    dy: 40,
+                },
+                None
+            ),
+            UpdateResult::None
+        );
+        assert_eq!(
+            app.handle_event(InputEvent::VerticalDragEnd, None),
+            UpdateResult::Redraw { flashing: false }
+        );
+        if let Screen::Reader(ref s) = app.screen {
+            assert_eq!(s.selection.as_ref().unwrap().scroll, 0);
+        }
+
+        // Tiny drag (< 20px) does not page
+        assert_eq!(
+            app.handle_event(
+                InputEvent::VerticalDrag {
+                    start_x: rect.x + 200,
+                    x: rect.x + 200,
+                    y: 690,
+                    dy: -15,
+                },
+                None
+            ),
+            UpdateResult::None
+        );
+        assert_eq!(
+            app.handle_event(InputEvent::VerticalDragEnd, None),
+            UpdateResult::None
+        );
+        if let Screen::Reader(ref s) = app.screen {
+            assert_eq!(s.selection.as_ref().unwrap().scroll, 0);
+        }
+
+        // Dragging on right scrollbar jumps proportionally on release
+        assert_eq!(
+            app.handle_event(
+                InputEvent::VerticalDrag {
+                    start_x: rect.x + rect.w - 20,
+                    x: rect.x + rect.w - 20,
+                    y: 800,
+                    dy: 50,
+                },
+                None
+            ),
+            UpdateResult::None
+        );
+        assert_eq!(
+            app.handle_event(InputEvent::VerticalDragEnd, None),
+            UpdateResult::Redraw { flashing: false }
+        );
+        if let Screen::Reader(ref s) = app.screen {
+            assert_eq!(s.selection.as_ref().unwrap().scroll, 1000);
+        }
+    }
+
+    #[test]
+    fn word_card_vertical_drag_pages_and_scrollbar_jumps() {
+        let mut app = App::new(
+            1264,
+            1680,
+            Vec::new(),
+            AppState::default(),
+            None,
+            DictEngine::open_default(),
+            AiConfig::default(),
+            AiCache::default(),
+            None,
+        );
+        let mut sess = mock_session();
+        sess.word_card = Some(WordCard {
+            hit: WordHit {
+                word: "since".to_string(),
+                line_y: 260,
+                line_height: 58,
+                x0: 140,
+                x1: 360,
+                sentence: "Since it rained.".to_string(),
+                excerpt_before: "".to_string(),
+                excerpt_after: "it rained.".to_string(),
+            },
+            dict: LookupResult {
+                query: "since".to_string(),
+                headword: "since".to_string(),
+                source_name: "牛津9".to_string(),
+                relation_label: None,
+                root_word: None,
+                root_pos: None,
+                root_lines: Vec::new(),
+                phonetic: Some("/sɪns/".to_string()),
+                lines: vec!["conj.".to_string()],
+                found: true,
+            },
+            mode: CardMode::LocalDict,
+            local_scroll: 0,
+            local_max_scroll: 2000,
+            ai_text: Some("# 释义\n因为".to_string()),
+            ai_error: None,
+            ai_cached: true,
+            ai_scroll: 0,
+            ai_max_scroll: 2000,
+            ai_body_top: 300,
+            ai_body_h: 900,
+            drag_state: None,
+        });
+        let rect = app.card_rect(sess.word_card.as_ref().unwrap());
+        let local_body_top = rect.y + 152;
+        let local_body_bottom = rect.y + rect.h - CARD_FOOTER_H - 16;
+        let local_body_h = (local_body_bottom - local_body_top).max(120);
+        let local_step = (local_body_h - 46).max(46);
+        app.screen = Screen::Reader(sess);
+
+        // LocalDict: vertical drag up pages down by local_step
+        assert_eq!(
+            app.handle_event(
+                InputEvent::VerticalDrag {
+                    start_x: rect.x + 200,
+                    x: rect.x + 200,
+                    y: local_body_top + 200,
+                    dy: -60,
+                },
+                None
+            ),
+            UpdateResult::None
+        );
+        assert_eq!(
+            app.handle_event(InputEvent::VerticalDragEnd, None),
+            UpdateResult::Redraw { flashing: false }
+        );
+        if let Screen::Reader(ref s) = app.screen {
+            let c = s.word_card.as_ref().unwrap();
+            assert_eq!(c.local_scroll, local_step);
+            assert_eq!(c.drag_state, None);
+        }
+
+        // LocalDict: scrollbar drag jumps to midpoint
+        assert_eq!(
+            app.handle_event(
+                InputEvent::VerticalDrag {
+                    start_x: rect.x + rect.w - 20,
+                    x: rect.x + rect.w - 20,
+                    y: local_body_top + local_body_h / 2,
+                    dy: 40,
+                },
+                None
+            ),
+            UpdateResult::None
+        );
+        assert_eq!(
+            app.handle_event(InputEvent::VerticalDragEnd, None),
+            UpdateResult::Redraw { flashing: false }
+        );
+        if let Screen::Reader(ref s) = app.screen {
+            let c = s.word_card.as_ref().unwrap();
+            let expected = (((local_body_h / 2) as f32 / local_body_h as f32) * 2000.0).round() as i32;
+            assert_eq!(c.local_scroll, expected);
+        }
+
+        // Switch to AiExplain and verify vertical drag + scrollbar jump
+        if let Screen::Reader(ref mut s) = app.screen {
+            let c = s.word_card.as_mut().unwrap();
+            c.mode = CardMode::AiExplain;
+            c.ai_scroll = 0;
+        }
+        let ai_step = (900 - 46).max(46);
+        assert_eq!(
+            app.handle_event(
+                InputEvent::VerticalDrag {
+                    start_x: rect.x + 200,
+                    x: rect.x + 200,
+                    y: 500,
+                    dy: -50,
+                },
+                None
+            ),
+            UpdateResult::None
+        );
+        assert_eq!(
+            app.handle_event(InputEvent::VerticalDragEnd, None),
+            UpdateResult::Redraw { flashing: false }
+        );
+        if let Screen::Reader(ref s) = app.screen {
+            assert_eq!(s.word_card.as_ref().unwrap().ai_scroll, ai_step);
+        }
+
+        // AiExplain: swipe down pages back to 0
+        assert_eq!(
+            app.handle_event(
+                InputEvent::VerticalDrag {
+                    start_x: rect.x + 200,
+                    x: rect.x + 200,
+                    y: 550,
+                    dy: 50,
+                },
+                None
+            ),
+            UpdateResult::None
+        );
+        assert_eq!(
+            app.handle_event(InputEvent::VerticalDragEnd, None),
+            UpdateResult::Redraw { flashing: false }
+        );
+        if let Screen::Reader(ref s) = app.screen {
+            assert_eq!(s.word_card.as_ref().unwrap().ai_scroll, 0);
+        }
+
+        // AiExplain: scrollbar drag to 50% jumps to 1000
+        assert_eq!(
+            app.handle_event(
+                InputEvent::VerticalDrag {
+                    start_x: rect.x + rect.w - 20,
+                    x: rect.x + rect.w - 20,
+                    y: 750,
+                    dy: 50,
+                },
+                None
+            ),
+            UpdateResult::None
+        );
+        assert_eq!(
+            app.handle_event(InputEvent::VerticalDragEnd, None),
+            UpdateResult::Redraw { flashing: false }
+        );
+        if let Screen::Reader(ref s) = app.screen {
+            assert_eq!(s.word_card.as_ref().unwrap().ai_scroll, 1000);
         }
     }
 }
