@@ -862,44 +862,14 @@ impl App {
         }
     }
 
-    fn action_bar_rect(&self, lines: &[VisibleLine], anchor: TextPos, end: TextPos) -> CardRect {
-        let (a, b) = if anchor <= end {
-            (anchor, end)
-        } else {
-            (end, anchor)
-        };
-        let mut min_y: Option<i32> = None;
-        let mut max_y: Option<i32> = None;
-        for vl in lines {
-            let pos_start = TextPos {
-                page_idx: vl.page_idx,
-                line_idx: vl.line_idx,
-                word_idx: 0,
-            };
-            let pos_end = TextPos {
-                page_idx: vl.page_idx,
-                line_idx: vl.line_idx,
-                word_idx: usize::MAX,
-            };
-            if pos_end >= a && pos_start <= b {
-                min_y = Some(min_y.map_or(vl.line.y, |m| m.min(vl.line.y)));
-                let bottom = vl.line.y + vl.line.line_height;
-                max_y = Some(max_y.map_or(bottom, |m| m.max(bottom)));
-            }
-        }
-        let bar_y = match (min_y, max_y) {
-            (Some(top), Some(bot)) => {
-                if top - ACTION_BAR_H - 24 >= 24 {
-                    top - ACTION_BAR_H - 24
-                } else {
-                    (bot + 24).min(self.height - ACTION_BAR_H - 24)
-                }
-            }
-            _ => (self.height - ACTION_BAR_H) / 2,
-        };
+    fn action_bar_rect(&self) -> CardRect {
+        let x = (self.width - ACTION_BAR_W - 24).max(24);
+        let center_y = (self.height * 62) / 100;
+        let max_y = (self.height - READER_FOOTER_H - ACTION_BAR_H - 16).max(24);
+        let y = (center_y - ACTION_BAR_H / 2).clamp(24, max_y);
         CardRect {
-            x: (self.width - ACTION_BAR_W - CARD_MARGIN_X).max(CARD_MARGIN_X),
-            y: bar_y.max(24),
+            x,
+            y,
             w: ACTION_BAR_W,
             h: ACTION_BAR_H,
         }
@@ -1208,13 +1178,7 @@ impl App {
             },
             SelectionPhase::ActionBar => match event {
                 InputEvent::Tap { x, y } | InputEvent::LongPress { x, y } => {
-                    let bar = match self.screen {
-                        Screen::Reader(ref s) => {
-                            let (lines, _) = self.visible_lines_for_session(s, scroll_y_px);
-                            self.action_bar_rect(&lines, anchor, end)
-                        }
-                        _ => return UpdateResult::None,
-                    };
+                    let bar = self.action_bar_rect();
                     if y >= bar.y && y <= bar.y + bar.h && x >= bar.x && x <= bar.x + bar.w {
                         let btns = action_bar_buttons(&bar);
                         if x >= btns[0].0 && x <= btns[0].1 {
@@ -2757,17 +2721,14 @@ impl App {
         }
 
         let sel_snapshot = match self.screen {
-            Screen::Reader(ref s) => s.selection.as_ref().map(|sel| {
-                let (lines, _) = self.visible_lines_for_session(s, sel.scroll_y_px);
-                (sel.clone(), lines)
-            }),
+            Screen::Reader(ref s) => s.selection.clone(),
             _ => None,
         };
-        if let Some((mut sel, lines)) = sel_snapshot {
+        if let Some(mut sel) = sel_snapshot {
             match sel.phase {
                 SelectionPhase::Dragging => {}
                 SelectionPhase::ActionBar => {
-                    let bar = self.action_bar_rect(&lines, sel.anchor, sel.end);
+                    let bar = self.action_bar_rect();
                     self.render_selection_action_bar(canvas, fonts, &bar);
                 }
                 SelectionPhase::Loading(kind) => {
@@ -4307,8 +4268,7 @@ mod tests {
                 let sel = s.selection.as_ref().expect("selection active");
                 assert_eq!(sel.phase, SelectionPhase::ActionBar);
                 assert!(sel.selected_text.contains("Reading"));
-                let (lines, _) = app.visible_lines_for_session(s, sel.scroll_y_px);
-                (sel.selected_text.clone(), app.action_bar_rect(&lines, sel.anchor, sel.end))
+                (sel.selected_text.clone(), app.action_bar_rect())
             }
             _ => unreachable!(),
         };
@@ -5059,5 +5019,15 @@ mod tests {
         if let Screen::Reader(ref s) = app.screen {
             assert_eq!(s.word_card.as_ref().unwrap().ai_scroll, 1000);
         }
+    }
+
+    #[test]
+    fn action_bar_pinned_near_lower_physical_button() {
+        let app = mock_app(Vec::new());
+        let bar = app.action_bar_rect();
+        assert_eq!(bar.x, 1264 - ACTION_BAR_W - 24);
+        assert_eq!(bar.y, (1680 * 62) / 100 - ACTION_BAR_H / 2);
+        assert_eq!(bar.w, ACTION_BAR_W);
+        assert_eq!(bar.h, ACTION_BAR_H);
     }
 }
