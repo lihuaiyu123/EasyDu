@@ -129,6 +129,8 @@ pub struct TextSelection {
     pub explain_cached: bool,
     pub scroll: i32,
     pub max_scroll: i32,
+    pub body_top: i32,
+    pub body_h: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +184,8 @@ pub struct WordCard {
     pub ai_cached: bool,
     pub ai_scroll: i32,
     pub ai_max_scroll: i32,
+    pub ai_body_top: i32,
+    pub ai_body_h: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -976,6 +980,8 @@ impl App {
                 explain_cached: false,
                 scroll: 0,
                 max_scroll: 0,
+                body_top: 0,
+                body_h: 0,
             });
         }
         UpdateResult::RedrawRegion {
@@ -1050,6 +1056,8 @@ impl App {
             was_in_corner,
             cur_scroll,
             max_scroll,
+            sel_body_top,
+            sel_body_h,
         ) = match self.screen {
             Screen::Reader(ref s) => {
                 let Some(ref sel) = s.selection else {
@@ -1065,6 +1073,8 @@ impl App {
                     sel.was_in_corner,
                     sel.scroll,
                     sel.max_scroll,
+                    sel.body_top,
+                    sel.body_h,
                 )
             }
             _ => return UpdateResult::None,
@@ -1219,10 +1229,19 @@ impl App {
             SelectionPhase::Loading(_) => UpdateResult::None,
             SelectionPhase::ResultCard(kind) => {
                 let rect = self.full_card_rect();
-                let body_top = rect.y + 136;
                 let body_bottom = rect.y + rect.h - CARD_FOOTER_H - 16;
-                let body_h = (body_bottom - body_top).max(160);
-                let scroll_step = (body_h * 3) / 4;
+                let fallback_top = rect.y + 136;
+                let body_top = if sel_body_top > 0 {
+                    sel_body_top
+                } else {
+                    fallback_top
+                };
+                let body_h = if sel_body_h > 0 {
+                    sel_body_h
+                } else {
+                    (body_bottom - body_top).max(160)
+                };
+                let scroll_step = (body_h - 52).max(52);
 
                 match event {
                     InputEvent::SwipeUp | InputEvent::KeyNextPage => {
@@ -1337,14 +1356,25 @@ impl App {
                 ai_cached: false,
                 ai_scroll: 0,
                 ai_max_scroll: 0,
+                ai_body_top: 0,
+                ai_body_h: 0,
             });
         }
         UpdateResult::Redraw { flashing: false }
     }
 
     fn handle_word_card(&mut self, event: InputEvent) -> UpdateResult {
-        let (rect, mode, local_scroll, local_max, ai_scroll, ai_max, cached_text) =
-            match self.screen {
+        let (
+            rect,
+            mode,
+            local_scroll,
+            local_max,
+            ai_scroll,
+            ai_max,
+            ai_body_top,
+            ai_body_h,
+            cached_text,
+        ) = match self.screen {
                 Screen::Reader(ref s) => {
                     let Some(ref card) = s.word_card else {
                         return UpdateResult::None;
@@ -1359,16 +1389,22 @@ impl App {
                         card.local_max_scroll,
                         card.ai_scroll,
                         card.ai_max_scroll,
+                        card.ai_body_top,
+                        card.ai_body_h,
                         cached,
                     )
                 }
                 _ => return UpdateResult::None,
             };
 
-        let body_top = rect.y + 136;
         let body_bottom = rect.y + rect.h - CARD_FOOTER_H - 16;
-        let body_h = (body_bottom - body_top).max(160);
-        let scroll_step = (body_h * 3) / 4;
+        let (body_top, body_h) = if mode == CardMode::AiExplain && ai_body_h > 0 {
+            (ai_body_top, ai_body_h)
+        } else {
+            let top = rect.y + 152;
+            (top, (body_bottom - top).max(120))
+        };
+        let scroll_step = (body_h - 46).max(46);
 
         match event {
             InputEvent::SwipeUp | InputEvent::KeyNextPage => {
@@ -2580,6 +2616,8 @@ impl App {
                     live.local_max_scroll = card.local_max_scroll;
                     live.ai_scroll = card.ai_scroll;
                     live.ai_max_scroll = card.ai_max_scroll;
+                    live.ai_body_top = card.ai_body_top;
+                    live.ai_body_h = card.ai_body_h;
                 }
             }
         }
@@ -2626,6 +2664,8 @@ impl App {
                         if let Some(ref mut live) = s.selection {
                             live.scroll = sel.scroll;
                             live.max_scroll = sel.max_scroll;
+                            live.body_top = sel.body_top;
+                            live.body_h = sel.body_h;
                         }
                     }
                 }
@@ -2694,18 +2734,20 @@ impl App {
         let box_y = rect.y + 136;
 
         let flat_orig = sel.selected_text.replace('\n', " ");
-        let excerpt_size = 30.0;
+        let excerpt_size = 50.0;
+        let excerpt_line_h = 52;
+        let max_excerpt_lines = 10;
         let excerpt_lines = wrap_paragraph_lines(
             |s| fonts.measure_text(s, excerpt_size),
             &flat_orig,
             (box_w - 40) as f32,
         );
-        let show_lines = excerpt_lines.len().min(3);
-        let box_h = 34 + show_lines as i32 * 44;
+        let show_lines = excerpt_lines.len().min(max_excerpt_lines);
+        let box_h = 34 + show_lines as i32 * excerpt_line_h;
         canvas.fill_rect(box_x, box_y, box_w, box_h, COLOR_SOFT_BG);
         canvas.draw_rect_border(box_x, box_y, box_w, box_h, 1, COLOR_LIGHT_GRAY);
-        for (i, line) in excerpt_lines.iter().take(3).enumerate() {
-            let text = if i == 2 && excerpt_lines.len() > 3 {
+        for (i, line) in excerpt_lines.iter().take(max_excerpt_lines).enumerate() {
+            let text = if i == max_excerpt_lines - 1 && excerpt_lines.len() > max_excerpt_lines {
                 fonts.truncate_text(&format!("{line}…"), excerpt_size, (box_w - 40) as f32)
             } else {
                 line.clone()
@@ -2713,31 +2755,33 @@ impl App {
             canvas.draw_text_line(
                 fonts,
                 box_x + 20,
-                box_y + 18 + i as i32 * 44,
+                box_y + 18 + i as i32 * excerpt_line_h,
                 &text,
                 excerpt_size,
-                COLOR_DARK,
+                COLOR_BLACK,
             );
         }
 
         let body_top = box_y + box_h + 26;
         let body_bottom = rect.y + rect.h - CARD_FOOTER_H - 16;
-        let body_h = (body_bottom - body_top).max(200);
+        let body_h = (body_bottom - body_top).max(160);
+        sel.body_top = body_top;
+        sel.body_h = body_h;
         let body_w = box_w as f32;
 
         if let Some(err_msg) = err_opt {
-            let lines = wrap_paragraph_lines(|s| fonts.measure_text(s, 34.0), err_msg, body_w);
+            let lines = wrap_paragraph_lines(|s| fonts.measure_text(s, 36.0), err_msg, body_w);
             let mut cy = body_top + 40;
-            canvas.draw_text_line_bold(fonts, box_x, cy, "暂不可用", 38.0, COLOR_BLACK);
-            cy += 60;
+            canvas.draw_text_line_bold(fonts, box_x, cy, "暂不可用", 40.0, COLOR_BLACK);
+            cy += 58;
             for line in lines {
-                canvas.draw_text_line(fonts, box_x, cy, &line, 34.0, COLOR_DARK);
+                canvas.draw_text_line(fonts, box_x, cy, &line, 36.0, COLOR_BLACK);
                 cy += 52;
             }
             sel.max_scroll = 0;
             sel.scroll = 0;
         } else if let Some(md) = text_opt {
-            let blocks = parse_ai_markdown(md, COLOR_DARK, COLOR_BLACK);
+            let blocks = parse_ai_markdown(md, COLOR_BLACK, COLOR_BLACK);
             enum VisualRow {
                 Heading(String),
                 BulletLine { first: bool, spans: Vec<TextSpan> },
@@ -2745,8 +2789,8 @@ impl App {
                 Spacer,
             }
             let mut rows: Vec<(VisualRow, i32)> = Vec::new();
-            let text_size = 34.0;
-            let head_size = 38.0;
+            let text_size = 40.0;
+            let head_size = 44.0;
 
             for block in blocks {
                 match block {
@@ -2754,10 +2798,10 @@ impl App {
                         if !rows.is_empty() {
                             rows.push((VisualRow::Spacer, 18));
                         }
-                        rows.push((VisualRow::Heading(h), 60));
+                        rows.push((VisualRow::Heading(h), 58));
                     }
                     AiBlock::Bullet(spans) => {
-                        let wrapped = wrap_rich_spans(fonts, &spans, text_size, body_w - 34.0);
+                        let wrapped = wrap_rich_spans(fonts, &spans, text_size, body_w - 36.0);
                         for (idx, line_spans) in wrapped.into_iter().enumerate() {
                             rows.push((
                                 VisualRow::BulletLine {
@@ -2767,7 +2811,7 @@ impl App {
                                 52,
                             ));
                         }
-                        rows.push((VisualRow::Spacer, 8));
+                        rows.push((VisualRow::Spacer, 10));
                     }
                     AiBlock::Paragraph(spans) => {
                         let wrapped = wrap_rich_spans(fonts, &spans, text_size, body_w);
@@ -2801,7 +2845,7 @@ impl App {
                                     COLOR_BLACK,
                                 );
                             }
-                            canvas.draw_rich_line(fonts, box_x + 34, cy, spans, text_size);
+                            canvas.draw_rich_line(fonts, box_x + 36, cy, spans, text_size);
                         }
                         VisualRow::TextLine(spans) => {
                             canvas.draw_rich_line(fonts, box_x, cy, spans, text_size);
@@ -2993,7 +3037,7 @@ impl App {
 
         // 1. Current word's full Chinese definitions FIRST
         let size = 35.0;
-        let step = 54;
+        let step = 46;
         for raw in &card.dict.lines {
             let is_pos = is_pos_header(raw);
             let wrapped = wrap_paragraph_lines(
@@ -3007,7 +3051,7 @@ impl App {
                         text: line,
                         size,
                         bold: is_pos,
-                        color: if is_pos { COLOR_DARK } else { COLOR_BLACK },
+                        color: COLOR_BLACK,
                     },
                     step,
                 ));
@@ -3028,12 +3072,12 @@ impl App {
                     DictRow::RootBanner {
                         text: format!("原型：{rw}{pos}"),
                     },
-                    72,
+                    68,
                 ));
                 rows.push((DictRow::Spacer, 12));
 
-                let rsize = 34.0;
-                let rstep = 52;
+                let rsize = 35.0;
+                let rstep = 46;
                 for raw in &card.dict.root_lines {
                     let is_pos = is_pos_header(raw);
                     let wrapped = wrap_paragraph_lines(
@@ -3047,7 +3091,7 @@ impl App {
                                 text: line,
                                 size: rsize,
                                 bold: is_pos,
-                                color: if is_pos { COLOR_BLACK } else { COLOR_DARK },
+                                color: COLOR_BLACK,
                             },
                             rstep,
                         ));
@@ -3075,8 +3119,8 @@ impl App {
                         }
                         DictRow::RootBanner { text } => {
                             let bw = body_w.round() as i32;
-                            canvas.fill_rect(body_x, cy, bw, 62, COLOR_SOFT_BG);
-                            canvas.fill_rect(body_x, cy, 8, 62, COLOR_BLACK);
+                            canvas.fill_rect(body_x, cy, bw, 60, COLOR_SOFT_BG);
+                            canvas.fill_rect(body_x, cy, 8, 60, COLOR_BLACK);
                             canvas.draw_text_line_bold(
                                 fonts,
                                 body_x + 22,
@@ -3142,28 +3186,30 @@ impl App {
         if !card.hit.excerpt_before.is_empty() {
             excerpt_spans.push(TextSpan::plain(
                 format!("… {} ", card.hit.excerpt_before),
-                COLOR_DARK,
+                COLOR_BLACK,
             ));
         }
         excerpt_spans.push(TextSpan::bold(card.hit.word.clone(), COLOR_BLACK));
         if !card.hit.excerpt_after.is_empty() {
             excerpt_spans.push(TextSpan::plain(
                 format!(" {} …", card.hit.excerpt_after),
-                COLOR_DARK,
+                COLOR_BLACK,
             ));
         }
 
-        let excerpt_size = 30.0;
+        let excerpt_size = 50.0;
+        let excerpt_line_h = 52;
+        let max_excerpt_lines = 10;
         let excerpt_lines = wrap_rich_spans(fonts, &excerpt_spans, excerpt_size, (box_w - 40) as f32);
-        let show_excerpt_lines = excerpt_lines.len().min(3);
-        let box_h = 34 + show_excerpt_lines as i32 * 44;
+        let show_excerpt_lines = excerpt_lines.len().min(max_excerpt_lines);
+        let box_h = 34 + show_excerpt_lines as i32 * excerpt_line_h;
         canvas.fill_rect(box_x, box_y, box_w, box_h, COLOR_SOFT_BG);
         canvas.draw_rect_border(box_x, box_y, box_w, box_h, 1, COLOR_LIGHT_GRAY);
-        for (i, line_spans) in excerpt_lines.iter().take(3).enumerate() {
+        for (i, line_spans) in excerpt_lines.iter().take(max_excerpt_lines).enumerate() {
             canvas.draw_rich_line(
                 fonts,
                 box_x + 20,
-                box_y + 18 + i as i32 * 44,
+                box_y + 18 + i as i32 * excerpt_line_h,
                 line_spans,
                 excerpt_size,
             );
@@ -3171,22 +3217,24 @@ impl App {
 
         let body_top = box_y + box_h + 26;
         let body_bottom = rect.y + rect.h - CARD_FOOTER_H - 16;
-        let body_h = (body_bottom - body_top).max(200);
+        let body_h = (body_bottom - body_top).max(160);
+        card.ai_body_top = body_top;
+        card.ai_body_h = body_h;
         let body_w = box_w as f32;
 
         if let Some(ref err_msg) = card.ai_error {
-            let lines = wrap_paragraph_lines(|s| fonts.measure_text(s, 34.0), err_msg, body_w);
+            let lines = wrap_paragraph_lines(|s| fonts.measure_text(s, 36.0), err_msg, body_w);
             let mut cy = body_top + 40;
-            canvas.draw_text_line_bold(fonts, box_x, cy, "AI 解释暂不可用", 38.0, COLOR_BLACK);
-            cy += 60;
+            canvas.draw_text_line_bold(fonts, box_x, cy, "AI 解释暂不可用", 40.0, COLOR_BLACK);
+            cy += 58;
             for line in lines {
-                canvas.draw_text_line(fonts, box_x, cy, &line, 34.0, COLOR_DARK);
+                canvas.draw_text_line(fonts, box_x, cy, &line, 36.0, COLOR_BLACK);
                 cy += 52;
             }
             card.ai_max_scroll = 0;
             card.ai_scroll = 0;
         } else if let Some(ref md) = card.ai_text {
-            let blocks = parse_ai_markdown(md, COLOR_DARK, COLOR_BLACK);
+            let blocks = parse_ai_markdown(md, COLOR_BLACK, COLOR_BLACK);
             enum VisualRow {
                 Heading(String),
                 BulletLine { first: bool, spans: Vec<TextSpan> },
@@ -3194,8 +3242,8 @@ impl App {
                 Spacer,
             }
             let mut rows: Vec<(VisualRow, i32)> = Vec::new();
-            let text_size = 34.0;
-            let head_size = 38.0;
+            let text_size = 35.0;
+            let head_size = 39.0;
 
             for block in blocks {
                 match block {
@@ -3203,7 +3251,7 @@ impl App {
                         if !rows.is_empty() {
                             rows.push((VisualRow::Spacer, 18));
                         }
-                        rows.push((VisualRow::Heading(h), 60));
+                        rows.push((VisualRow::Heading(h), 52));
                     }
                     AiBlock::Bullet(spans) => {
                         let wrapped = wrap_rich_spans(fonts, &spans, text_size, body_w - 34.0);
@@ -3213,17 +3261,17 @@ impl App {
                                     first: idx == 0,
                                     spans: line_spans,
                                 },
-                                52,
+                                46,
                             ));
                         }
-                        rows.push((VisualRow::Spacer, 8));
+                        rows.push((VisualRow::Spacer, 10));
                     }
                     AiBlock::Paragraph(spans) => {
                         let wrapped = wrap_rich_spans(fonts, &spans, text_size, body_w);
                         for line_spans in wrapped {
-                            rows.push((VisualRow::TextLine(line_spans), 52));
+                            rows.push((VisualRow::TextLine(line_spans), 46));
                         }
-                        rows.push((VisualRow::Spacer, 8));
+                        rows.push((VisualRow::Spacer, 10));
                     }
                 }
             }
@@ -3929,6 +3977,8 @@ mod tests {
             ai_cached: false,
             ai_scroll: 0,
             ai_max_scroll: 0,
+            ai_body_top: 0,
+            ai_body_h: 0,
         });
         app.screen = Screen::Reader(sess);
 
@@ -4038,6 +4088,8 @@ mod tests {
                 ai_cached: false,
                 ai_scroll: 0,
                 ai_max_scroll: 0,
+                ai_body_top: 0,
+                ai_body_h: 0,
             });
             app.screen = Screen::Reader(sess);
             let mut canvas = Canvas::new(1264, 1680);
@@ -4226,6 +4278,8 @@ mod tests {
                 explain_cached: true,
                 scroll: 0,
                 max_scroll: 0,
+                body_top: 0,
+                body_h: 0,
             });
             app.screen = Screen::Reader(s);
             let mut canvas = Canvas::new(1264, 1680);
