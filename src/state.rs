@@ -37,7 +37,9 @@ impl LayoutSettings {
 
     pub fn clamped(&self) -> Self {
         Self {
-            font_size: self.font_size.clamp(Self::MIN_FONT_SIZE, Self::MAX_FONT_SIZE),
+            font_size: self
+                .font_size
+                .clamp(Self::MIN_FONT_SIZE, Self::MAX_FONT_SIZE),
             line_height: ((self
                 .line_height
                 .clamp(Self::MIN_LINE_HEIGHT, Self::MAX_LINE_HEIGHT)
@@ -100,6 +102,13 @@ pub enum ProgressMode {
     BookPercent,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum LibrarySortMode {
+    #[default]
+    Recent,
+    Title,
+}
+
 impl ProgressMode {
     pub fn next(self) -> Self {
         match self {
@@ -118,6 +127,13 @@ fn default_sleep_timeout() -> u32 {
     5
 }
 
+fn default_day_brightness() -> u8 {
+    10
+}
+fn default_night_brightness() -> u8 {
+    5
+}
+
 pub const SLEEP_TIMEOUT_OPTIONS: [u32; 4] = [3, 5, 10, 0];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,8 +144,16 @@ pub struct AppState {
     pub utc_offset_minutes: i32,
     #[serde(default)]
     pub progress_mode: ProgressMode,
+    #[serde(default)]
+    pub library_sort: LibrarySortMode,
     #[serde(default = "default_sleep_timeout")]
     pub sleep_timeout_mins: u32,
+    #[serde(default = "default_day_brightness")]
+    pub day_brightness: u8,
+    #[serde(default = "default_night_brightness")]
+    pub night_brightness: u8,
+    #[serde(default)]
+    pub night_mode: bool,
     #[serde(default)]
     pub books: HashMap<String, BookProgress>,
 }
@@ -140,7 +164,11 @@ impl Default for AppState {
             settings: LayoutSettings::default(),
             utc_offset_minutes: default_utc_offset(),
             progress_mode: ProgressMode::default(),
+            library_sort: LibrarySortMode::default(),
             sleep_timeout_mins: default_sleep_timeout(),
+            day_brightness: default_day_brightness(),
+            night_brightness: default_night_brightness(),
+            night_mode: false,
             books: HashMap::new(),
         }
     }
@@ -175,7 +203,10 @@ impl AppState {
                 state
             }
             Err(err) => {
-                eprintln!("[easydu] warning: failed to parse state {}: {err}", path.display());
+                eprintln!(
+                    "[easydu] warning: failed to parse state {}: {err}",
+                    path.display()
+                );
                 Self::default()
             }
         }
@@ -183,8 +214,7 @@ impl AppState {
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create state dir failed: {e}"))?;
+            fs::create_dir_all(parent).map_err(|e| format!("create state dir failed: {e}"))?;
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("serialize state failed: {e}"))?;

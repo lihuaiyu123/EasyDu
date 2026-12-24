@@ -78,9 +78,8 @@ pub fn datetime_from_unix(unix_secs: i64, utc_offset_minutes: i32) -> LocalDateT
     let (year, month, day) = civil_from_days(days);
     let leap = is_leap_year(year);
     const MONTH_OFFSETS: [u32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
-    let day_of_year = MONTH_OFFSETS[(month - 1) as usize]
-        + if month > 2 && leap { 1 } else { 0 }
-        + day;
+    let day_of_year =
+        MONTH_OFFSETS[(month - 1) as usize] + if month > 2 && leap { 1 } else { 0 } + day;
     let days_in_year = if leap { 366 } else { 365 };
 
     LocalDateTime {
@@ -158,7 +157,11 @@ pub fn read_battery_percent() -> Option<u8> {
         return None;
     }
     let s = String::from_utf8_lossy(&output.stdout);
-    s.trim().trim_end_matches('%').parse::<u8>().ok().map(|v| v.min(100))
+    s.trim()
+        .trim_end_matches('%')
+        .parse::<u8>()
+        .ok()
+        .map(|v| v.min(100))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -191,7 +194,7 @@ pub fn spawn_power_monitor() -> std::sync::mpsc::Receiver<PowerEvent> {
                 "goingToScreenSaver,readyToSuspend,outOfScreenSaver,resuming,wakeupFromSuspend",
             ])
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()
         {
             Ok(c) => c,
@@ -323,6 +326,38 @@ pub fn has_network_route() -> bool {
     })
 }
 
+#[cfg(unix)]
+pub fn local_ipv4() -> Option<std::net::Ipv4Addr> {
+    use std::ptr;
+    let mut head: *mut libc::ifaddrs = ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return None;
+    }
+    let mut current = head;
+    let mut found = None;
+    while !current.is_null() {
+        let entry = unsafe { &*current };
+        if !entry.ifa_addr.is_null()
+            && unsafe { (*entry.ifa_addr).sa_family as i32 } == libc::AF_INET
+        {
+            let addr = unsafe { &*(entry.ifa_addr as *const libc::sockaddr_in) };
+            let ip = std::net::Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
+            if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                found = Some(ip);
+                break;
+            }
+        }
+        current = entry.ifa_next;
+    }
+    unsafe { libc::freeifaddrs(head) };
+    found
+}
+
+#[cfg(not(unix))]
+pub fn local_ipv4() -> Option<std::net::Ipv4Addr> {
+    None
+}
+
 #[cfg(not(target_os = "linux"))]
 #[allow(dead_code)]
 pub fn has_network_route() -> bool {
@@ -330,23 +365,29 @@ pub fn has_network_route() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub fn set_prevent_screensaver(prevent: bool) {
-    let val = if prevent { "1" } else { "0" };
-    let _ = std::process::Command::new("lipc-set-prop")
-        .args(["com.lab126.powerd", "preventScreenSaver", val])
+pub fn reset_screensaver_timeout() {
+    let output = std::process::Command::new("lipc-set-prop")
+        .args(["-i", "com.lab126.powerd", "touchScreenSaverTimeout", "1"])
         .output();
+    match output {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => eprintln!(
+            "[easydu] failed to reset screensaver timeout: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+        Err(err) => eprintln!("[easydu] cannot run lipc-set-prop for screensaver timeout: {err}"),
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
 #[allow(dead_code)]
-pub fn set_prevent_screensaver(_prevent: bool) {}
+pub fn reset_screensaver_timeout() {}
 
 #[cfg(target_os = "linux")]
 pub fn trigger_sleep() {
     let is_active = get_powerd_state().as_deref() == Some("active");
     if is_active {
         eprintln!("[easydu] requesting native powerd sleep");
-        set_prevent_screensaver(false);
         let _ = std::process::Command::new("lipc-set-prop")
             .args(["com.lab126.powerd", "powerButton", "1"])
             .output();
@@ -365,8 +406,19 @@ mod tests {
     fn datetime_conversion_known_dates() {
         // 1970-01-01 00:00:00 UTC (Thursday)
         let epoch = datetime_from_unix(0, 0);
-        assert_eq!((epoch.year, epoch.month, epoch.day, epoch.weekday), (1970, 1, 1, 4));
-        assert_eq!((epoch.hour, epoch.minute, epoch.day_of_year, epoch.days_in_year), (0, 0, 1, 365));
+        assert_eq!(
+            (epoch.year, epoch.month, epoch.day, epoch.weekday),
+            (1970, 1, 1, 4)
+        );
+        assert_eq!(
+            (
+                epoch.hour,
+                epoch.minute,
+                epoch.day_of_year,
+                epoch.days_in_year
+            ),
+            (0, 0, 1, 365)
+        );
 
         // 2026-12-23 07:35:39 UTC -> 2026-12-23 15:35 UTC+8 (Wednesday)
         let dt = datetime_from_unix(1_798_011_339, 480);

@@ -31,9 +31,24 @@ pub struct ScreensaverConfig {
     pub longitude: f64,
     pub update_minute: u32,
     pub utc_offset: i32,
+    #[serde(deserialize_with = "deserialize_events")]
     pub events: Vec<EventItem>,
     pub qweather_host: Option<String>,
     pub qweather_key: Option<String>,
+}
+
+fn deserialize_events<'de, D>(deserializer: D) -> Result<Vec<EventItem>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Array(items) => serde_json::from_value(serde_json::Value::Array(items))
+            .map_err(serde::de::Error::custom),
+        serde_json::Value::Object(items) if items.is_empty() => Ok(Vec::new()),
+        _ => Err(serde::de::Error::custom(
+            "events must be an array or an empty object",
+        )),
+    }
 }
 
 impl Default for ScreensaverConfig {
@@ -75,8 +90,8 @@ pub fn valid_qweather_host(host: &str) -> bool {
         }
         let bytes = label.as_bytes();
         let first_ok = bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit();
-        let last_ok = bytes[bytes.len() - 1].is_ascii_lowercase()
-            || bytes[bytes.len() - 1].is_ascii_digit();
+        let last_ok =
+            bytes[bytes.len() - 1].is_ascii_lowercase() || bytes[bytes.len() - 1].is_ascii_digit();
         if !first_ok || !last_ok {
             return false;
         }

@@ -114,7 +114,13 @@ impl FontSet {
         latin_bold_paths: &[&str],
         cjk_bold_paths: &[&str],
     ) -> Result<Self, String> {
-        Self::from_system_paths_full(latin_paths, cjk_paths, latin_bold_paths, cjk_bold_paths, &[])
+        Self::from_system_paths_full(
+            latin_paths,
+            cjk_paths,
+            latin_bold_paths,
+            cjk_bold_paths,
+            &[],
+        )
     }
 
     pub fn from_system_paths_full(
@@ -177,7 +183,32 @@ impl FontSet {
             if let Some(it_m) = self.latin_italic.as_ref() {
                 let it_f = it_m.font_ref();
                 let it_gid = it_f.glyph_id(ch);
-                if it_gid != GlyphId(0) && (ch.is_ascii() || matches!(ch, '—' | '–' | '‘' | '’' | '“' | '”' | '…' | '·' | '−' | '°' | 'é' | 'è' | 'ê' | 'á' | 'à' | 'ü' | 'ö' | 'ä' | 'ç' | 'ñ' | 'ß')) {
+                if it_gid != GlyphId(0)
+                    && (ch.is_ascii()
+                        || matches!(
+                            ch,
+                            '—' | '–'
+                                | '‘'
+                                | '’'
+                                | '“'
+                                | '”'
+                                | '…'
+                                | '·'
+                                | '−'
+                                | '°'
+                                | 'é'
+                                | 'è'
+                                | 'ê'
+                                | 'á'
+                                | 'à'
+                                | 'ü'
+                                | 'ö'
+                                | 'ä'
+                                | 'ç'
+                                | 'ñ'
+                                | 'ß'
+                        ))
+                {
                     return (it_f, it_gid);
                 }
             }
@@ -196,7 +227,25 @@ impl FontSet {
         let latin_preferred = ch.is_ascii()
             || matches!(
                 ch,
-                '°' | '−' | '–' | '—' | '‘' | '’' | '“' | '”' | '…' | 'é' | 'è' | 'ê' | 'á' | 'à' | 'ü' | 'ö' | 'ä' | 'ç' | 'ñ' | 'ß'
+                '°' | '−'
+                    | '–'
+                    | '—'
+                    | '‘'
+                    | '’'
+                    | '“'
+                    | '”'
+                    | '…'
+                    | 'é'
+                    | 'è'
+                    | 'ê'
+                    | 'á'
+                    | 'à'
+                    | 'ü'
+                    | 'ö'
+                    | 'ä'
+                    | 'ç'
+                    | 'ñ'
+                    | 'ß'
             );
         let latin_f = primary_latin.font_ref();
         let latin_gid = latin_f.glyph_id(ch);
@@ -354,6 +403,14 @@ impl Canvas {
         self.pixels.fill(color);
     }
 
+    pub fn invert_rows(&mut self, y0: i32, y1: i32) {
+        let start = y0.clamp(0, self.height as i32) as usize * self.width;
+        let end = y1.clamp(y0, self.height as i32) as usize * self.width;
+        for pixel in &mut self.pixels[start..end] {
+            *pixel = 255 - *pixel;
+        }
+    }
+
     #[inline]
     fn blend_pixel(&mut self, x: i32, y: i32, color: u8, coverage: u8) {
         if x < 0 || y < self.clip_y0 || y >= self.clip_y1 || coverage == 0 {
@@ -382,7 +439,10 @@ impl Canvas {
         let x0 = x.max(0) as usize;
         let y0 = y.max(self.clip_y0).max(0) as usize;
         let x1 = (x + w).min(self.width as i32).max(0) as usize;
-        let y1 = (y + h).min(self.clip_y1).min(self.height as i32).max(y0 as i32) as usize;
+        let y1 = (y + h)
+            .min(self.clip_y1)
+            .min(self.height as i32)
+            .max(y0 as i32) as usize;
         for row in y0..y1 {
             let start = row * self.width + x0;
             let end = row * self.width + x1;
@@ -413,7 +473,12 @@ impl Canvas {
             (x, y, x as f32 + r, y as f32 + r),
             (x + w - ri, y, (x + w) as f32 - r, y as f32 + r),
             (x, y + h - ri, x as f32 + r, (y + h) as f32 - r),
-            (x + w - ri, y + h - ri, (x + w) as f32 - r, (y + h) as f32 - r),
+            (
+                x + w - ri,
+                y + h - ri,
+                (x + w) as f32 - r,
+                (y + h) as f32 - r,
+            ),
         ];
         for (bx, by, cx, cy) in corners {
             for dy in 0..ri {
@@ -426,7 +491,8 @@ impl Canvas {
                     if px < x || px >= x + w {
                         continue;
                     }
-                    let dist = ((px as f32 + 0.5 - cx).powi(2) + (py as f32 + 0.5 - cy).powi(2)).sqrt();
+                    let dist =
+                        ((px as f32 + 0.5 - cx).powi(2) + (py as f32 + 0.5 - cy).powi(2)).sqrt();
                     let cov = (r + 0.5 - dist).clamp(0.0, 1.0);
                     if cov > 0.0 {
                         let alpha = (cov * 255.0).round() as u8;
@@ -808,7 +874,12 @@ pub fn wrap_rich_spans(
                         cur_w = 0.0;
                     }
                     let mut buf = [0u8; 4];
-                    push_seg(&mut cur_line, tc.encode_utf8(&mut buf), span.bold, span.color);
+                    push_seg(
+                        &mut cur_line,
+                        tc.encode_utf8(&mut buf),
+                        span.bold,
+                        span.color,
+                    );
                     cur_w += cw;
                 }
             } else {

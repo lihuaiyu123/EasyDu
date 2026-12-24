@@ -14,7 +14,8 @@ use crate::reader::{
     page_visible_lines, paginate_chapter, paginate_chapter_with_measure, Page, TextPos,
     VisibleLine, WordHit,
 };
-use crate::state::{AppState, BookProgress, LayoutSettings, ProgressMode};
+use crate::ssh::SshSettings;
+use crate::state::{AppState, BookProgress, LayoutSettings, LibrarySortMode, ProgressMode};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
@@ -52,7 +53,7 @@ const MENU_TAB_W: i32 = 156;
 const MENU_TAB_GAP: i32 = 20;
 const MENU_BTN_H: i32 = 72;
 
-const SETTINGS_DROPDOWN_H: i32 = 648;
+const SETTINGS_DROPDOWN_H: i32 = 1100;
 const CITY_PICKER_H: i32 = 820;
 const CITY_PICKER_HEADER_H: i32 = 88;
 const CITY_PICKER_FOOTER_H: i32 = 92;
@@ -66,6 +67,7 @@ const OVERLAY_BTN_W: i32 = 104;
 const OVERLAY_BTN_H: i32 = 72;
 const OVERLAY_VAL_W: i32 = 180;
 const BRIGHTNESS_BAR_H: i32 = 34;
+const SSH_KEY_ROWS: [&str; 4] = ["qwertyuiop", "asdfghjkl", "zxcvbnm", "1234567890"];
 
 const TOC_BOTTOM_RESERVE: i32 = 120;
 const TOC_ROW_H: i32 = 128;
@@ -209,8 +211,14 @@ pub enum ReaderMenuState {
     Closed,
     TopBar,
     Settings,
-    Toc { scroll_px: i32 },
-    CityPicker { province_idx: Option<usize>, page: usize },
+    DisplaySettings,
+    Toc {
+        scroll_px: i32,
+    },
+    CityPicker {
+        province_idx: Option<usize>,
+        page: usize,
+    },
 }
 
 pub struct ReaderSession {
@@ -240,7 +248,16 @@ pub enum UpdateResult {
     RedrawRegionFast { top_y: i32, height: i32 },
     FetchAi,
     SetScreensaverCity,
+    SshChanged,
     Exit,
+}
+
+struct SshPasswordEntry {
+    first: String,
+    current: String,
+    confirming: bool,
+    uppercase: bool,
+    error: Option<String>,
 }
 
 pub struct AiRequest {
@@ -265,12 +282,30 @@ pub struct App {
     ai_cache_path: Option<PathBuf>,
     pub error_banner: Option<String>,
     pub frontlight: u8,
+    pub library_menu: LibraryMenuState,
     cover_cache: CoverCache,
     page_cache: HashMap<String, Vec<usize>>,
     page_cache_path: Option<PathBuf>,
     turns_since_full_refresh: u32,
     pub screensaver_city: String,
     pending_screensaver_city: Option<(String, f64, f64)>,
+    pub ssh_settings: SshSettings,
+    pub ssh_enabled_requested: bool,
+    pub ssh_running: bool,
+    pub ssh_message: String,
+    ssh_password_entry: Option<SshPasswordEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryMenuState {
+    Closed,
+    Quick,
+    Settings,
+    DisplaySettings,
+    CityPicker {
+        province_idx: Option<usize>,
+        page: usize,
+    },
 }
 
 impl App {
@@ -285,7 +320,13 @@ impl App {
         ai_cache: AiCache,
         ai_cache_path: Option<PathBuf>,
     ) -> Self {
-        let frontlight = device::get_frontlight().unwrap_or(10);
+        let frontlight = if state.night_mode {
+            state.night_brightness
+        } else {
+            state.day_brightness
+        }
+        .clamp(device::FRONTLIGHT_MIN, device::FRONTLIGHT_MAX);
+        device::set_frontlight(frontlight);
         let cover_dir = state_path
             .as_ref()
             .and_then(|p| p.parent().map(|d| d.join("covers")));
@@ -309,12 +350,18 @@ impl App {
             ai_cache_path,
             error_banner: None,
             frontlight,
+            library_menu: LibraryMenuState::Closed,
             cover_cache: CoverCache::new(cover_dir),
             page_cache,
             page_cache_path,
             turns_since_full_refresh: 0,
             screensaver_city: "蔚县".to_string(),
             pending_screensaver_city: None,
+            ssh_settings: SshSettings::load(),
+            ssh_enabled_requested: false,
+            ssh_running: false,
+            ssh_message: "已关闭".to_string(),
+            ssh_password_entry: None,
         };
         app.sort_books();
         app
@@ -322,17 +369,13 @@ impl App {
 
     pub fn sort_books(&mut self) {
         let books_progress = &self.state.books;
-        self.books.sort_by(|a, b| {
-            let ta = books_progress
-                .get(&a.key)
-                .map(|p| p.last_read_ts)
-                .unwrap_or(0);
-            let tb = books_progress
-                .get(&b.key)
-                .map(|p| p.last_read_ts)
-                .unwrap_or(0);
-            tb.cmp(&ta)
-                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        self.books.sort_by(|a, b| match self.state.library_sort {
+            LibrarySortMode::Recent => {
+                let ta = books_progress.get(&a.key).map(|p| p.last_read_ts).unwrap_or(0);
+                let tb = books_progress.get(&b.key).map(|p| p.last_read_ts).unwrap_or(0);
+                tb.cmp(&ta).then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+            }
+            LibrarySortMode::Title => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
         });
     }
 
@@ -436,8 +479,7 @@ impl App {
         };
         if let Some(ref card) = s.word_card {
             if card.mode == CardMode::AiLoading {
-                let cache_key =
-                    AiCache::make_key(&s.book.key, &card.hit.word, &card.hit.sentence);
+                let cache_key = AiCache::make_key(&s.book.key, &card.hit.word, &card.hit.sentence);
                 return Some(AiRequest {
                     kind: AiRequestKind::WordExplain,
                     cache_key,
@@ -542,6 +584,9 @@ impl App {
     }
 
     pub fn handle_event(&mut self, event: InputEvent, fonts: Option<&FontSet>) -> UpdateResult {
+        if self.ssh_password_entry.is_some() {
+            return self.handle_ssh_password_entry(event);
+        }
         match self.screen {
             Screen::Library { .. } => self.handle_library(event, fonts),
             Screen::Reader(_) => self.handle_reader(event, fonts),
@@ -553,6 +598,185 @@ impl App {
             if let Err(err) = self.state.save(path) {
                 eprintln!("[easydu] warning: failed saving state: {err}");
             }
+        }
+    }
+
+    pub fn set_ssh_runtime(&mut self, running: bool, message: String) {
+        self.ssh_running = running;
+        self.ssh_message = message;
+    }
+
+    fn save_ssh_settings(&mut self) -> UpdateResult {
+        match self.ssh_settings.save() {
+            Ok(()) => UpdateResult::SshChanged,
+            Err(error) => {
+                self.ssh_message = error;
+                UpdateResult::Redraw { flashing: false }
+            }
+        }
+    }
+
+    fn handle_ssh_password_entry(&mut self, event: InputEvent) -> UpdateResult {
+        let InputEvent::Tap { x, y } = event else {
+            return UpdateResult::None;
+        };
+        let Some(entry) = self.ssh_password_entry.as_mut() else {
+            return UpdateResult::None;
+        };
+        let button_y = 1000;
+        if y >= button_y && y <= button_y + 84 {
+            let x0 = MENU_SIDE_MARGIN;
+            let gap = 16;
+            let button_w = (self.width - MENU_SIDE_MARGIN * 2 - gap * 3) / 4;
+            let button = ((x - x0) / (button_w + gap)).clamp(0, 3);
+            match button {
+                0 => {
+                    self.ssh_password_entry = None;
+                    return UpdateResult::Redraw { flashing: false };
+                }
+                1 => {
+                    entry.uppercase = !entry.uppercase;
+                    return UpdateResult::Redraw { flashing: false };
+                }
+                2 => {
+                    entry.current.clear();
+                    entry.error = None;
+                    return UpdateResult::Redraw { flashing: false };
+                }
+                _ => {
+                    if !entry.confirming {
+                        if entry.current.chars().count() < 8 {
+                            entry.error = Some("密码至少需要 8 个字符".into());
+                            return UpdateResult::Redraw { flashing: false };
+                        }
+                        entry.first = std::mem::take(&mut entry.current);
+                        entry.confirming = true;
+                        entry.error = None;
+                        return UpdateResult::Redraw { flashing: false };
+                    }
+                    if entry.current != entry.first {
+                        entry.current.clear();
+                        entry.error = Some("两次输入不一致，请重输".into());
+                        return UpdateResult::Redraw { flashing: false };
+                    }
+                    let password = std::mem::take(&mut entry.current);
+                    self.ssh_password_entry = None;
+                    if let Err(error) = self.ssh_settings.set_password(&password) {
+                        self.ssh_message = error;
+                        return UpdateResult::Redraw { flashing: false };
+                    }
+                    return self.save_ssh_settings();
+                }
+            }
+        }
+
+        let row_y0 = 510;
+        let row_h = 88;
+        let row_gap = 14;
+        for (row_idx, row) in SSH_KEY_ROWS.iter().enumerate() {
+            let top = row_y0 + row_idx as i32 * (row_h + row_gap);
+            if y < top || y > top + row_h {
+                continue;
+            }
+            let count = row.chars().count() as i32 + if row_idx == 2 { 1 } else { 0 };
+            let key_w = (self.width - MENU_SIDE_MARGIN * 2 - 8 * (count - 1)) / count;
+            let row_width = key_w * count + 8 * (count - 1);
+            let left = (self.width - row_width) / 2;
+            let idx = ((x - left) / (key_w + 8)).clamp(0, count - 1) as usize;
+            if x < left || x > left + row_width {
+                return UpdateResult::None;
+            }
+            if row_idx == 2 && idx == 7 {
+                entry.current.pop();
+                entry.error = None;
+            } else if entry.current.chars().count() < 64 {
+                if let Some(ch) = row.chars().nth(idx) {
+                    entry.current.push(if entry.uppercase {
+                        ch.to_ascii_uppercase()
+                    } else {
+                        ch
+                    });
+                    entry.error = None;
+                }
+            }
+            return UpdateResult::Redraw { flashing: false };
+        }
+        UpdateResult::None
+    }
+
+    fn render_ssh_password_entry(&self, canvas: &mut Canvas, fonts: &FontSet) {
+        let Some(entry) = self.ssh_password_entry.as_ref() else {
+            return;
+        };
+        let x = MENU_SIDE_MARGIN;
+        let y = 220;
+        let w = self.width - MENU_SIDE_MARGIN * 2;
+        let h = 900;
+        canvas.fill_rect(x, y, w, h, COLOR_WHITE);
+        canvas.draw_rect_border(x, y, w, h, 4, COLOR_BLACK);
+        let title = if entry.confirming {
+            "再次输入密码"
+        } else {
+            "设置独立 SSH 密码"
+        };
+        canvas.draw_text_centered(fonts, x + 20, y + 24, w - 40, 64, title, 38.0, COLOR_BLACK);
+        let mask = "*".repeat(entry.current.chars().count());
+        canvas.draw_text_centered(fonts, x + 24, y + 112, w - 48, 70, &mask, 42.0, COLOR_DARK);
+        canvas.draw_text_centered(
+            fonts,
+            x + 24,
+            y + 182,
+            w - 48,
+            44,
+            "至少 8 个字符；点按键盘输入",
+            25.0,
+            COLOR_GRAY,
+        );
+        if let Some(error) = entry.error.as_deref() {
+            canvas.draw_text_centered(fonts, x + 24, y + 226, w - 48, 44, error, 25.0, COLOR_BLACK);
+        }
+        for (row_idx, row) in SSH_KEY_ROWS.iter().enumerate() {
+            let chars: Vec<char> = row.chars().collect();
+            let count = chars.len() as i32 + if row_idx == 2 { 1 } else { 0 };
+            let key_w = (w - 16 - 8 * (count - 1)) / count;
+            let row_width = key_w * count + 8 * (count - 1);
+            let left = (self.width - row_width) / 2;
+            let top = 510 + row_idx as i32 * 102;
+            for (idx, ch) in chars.iter().enumerate() {
+                let bx = left + idx as i32 * (key_w + 8);
+                canvas.fill_rect(bx, top, key_w, 88, COLOR_SOFT_BG);
+                canvas.draw_rect_border(bx, top, key_w, 88, 2, COLOR_BLACK);
+                let key = if entry.uppercase {
+                    ch.to_ascii_uppercase().to_string()
+                } else {
+                    ch.to_string()
+                };
+                canvas.draw_text_centered(fonts, bx, top, key_w, 88, &key, 32.0, COLOR_BLACK);
+            }
+            if row_idx == 2 {
+                let bx = left + 7 * (key_w + 8);
+                canvas.fill_rect(bx, top, key_w, 88, COLOR_SOFT_BG);
+                canvas.draw_rect_border(bx, top, key_w, 88, 2, COLOR_BLACK);
+                canvas.draw_text_centered(fonts, bx, top, key_w, 88, "⌫", 30.0, COLOR_BLACK);
+            }
+        }
+        let labels = [
+            "取消",
+            if entry.uppercase { "小写" } else { "大写" },
+            "清空",
+            if entry.confirming {
+                "保存"
+            } else {
+                "下一步"
+            },
+        ];
+        let gap = 16;
+        let button_w = (w - gap * 3) / 4;
+        for (idx, label) in labels.iter().enumerate() {
+            let bx = x + idx as i32 * (button_w + gap);
+            canvas.fill_rect(bx, 1000, button_w, 84, COLOR_SOFT_BG);
+            canvas.draw_rect_border(bx, 1000, button_w, 84, 2, COLOR_BLACK);
+            canvas.draw_text_centered(fonts, bx, 1000, button_w, 84, label, 28.0, COLOR_BLACK);
         }
     }
 
@@ -569,6 +793,59 @@ impl App {
             Screen::Library { page_idx } => page_idx,
             _ => return UpdateResult::None,
         };
+        if self.library_menu != LibraryMenuState::Closed {
+            let InputEvent::Tap { x, y } = event else {
+                return UpdateResult::None;
+            };
+            match self.library_menu {
+                LibraryMenuState::Quick => {
+                    let panel_bottom = TOP_BAR_H + 7 * OVERLAY_ROW_H;
+                    if y < TOP_BAR_H || y >= panel_bottom {
+                        self.library_menu = LibraryMenuState::Closed;
+                        return UpdateResult::Redraw { flashing: false };
+                    }
+                    let row = (y - TOP_BAR_H).div_euclid(OVERLAY_ROW_H);
+                    let (bar_x0, bar_x1) = self.brightness_bar_bounds();
+                    match row {
+                        0 => {
+                            let plus_x0 = self.width - MENU_SIDE_MARGIN - OVERLAY_BTN_W;
+                            let next = if x >= 220 && x < 220 + OVERLAY_BTN_W {
+                                Some(self.frontlight.saturating_sub(1))
+                            } else if x >= plus_x0 {
+                                Some((self.frontlight + 1).min(device::FRONTLIGHT_MAX))
+                            } else if x >= bar_x0 && x <= bar_x1 {
+                                let frac = ((x - bar_x0) as f32 / (bar_x1 - bar_x0).max(1) as f32).clamp(0.0, 1.0);
+                                Some((frac * device::FRONTLIGHT_MAX as f32).round() as u8)
+                            } else { None };
+                            if let Some(level) = next { self.set_active_brightness(level); }
+                        }
+                        1 => {
+                            self.state.night_mode = !self.state.night_mode;
+                            self.frontlight = if self.state.night_mode { self.state.night_brightness } else { self.state.day_brightness };
+                            device::set_frontlight(self.frontlight);
+                            self.save_state();
+                        }
+                        2 => {
+                            self.state.library_sort = match self.state.library_sort { LibrarySortMode::Recent => LibrarySortMode::Title, LibrarySortMode::Title => LibrarySortMode::Recent };
+                            self.sort_books();
+                            self.save_state();
+                        }
+                        3 => self.library_menu = LibraryMenuState::CityPicker { province_idx: None, page: 0 },
+                        4 => { self.ssh_enabled_requested = !self.ssh_enabled_requested; return UpdateResult::SshChanged; }
+                        5 => self.library_menu = LibraryMenuState::Settings,
+                        6 => { self.save_state(); return UpdateResult::Exit; }
+                        _ => {}
+                        }
+                    return UpdateResult::Redraw { flashing: false };
+                }
+                LibraryMenuState::DisplaySettings => return self.handle_display_settings_tap(x, y),
+                LibraryMenuState::CityPicker { province_idx, page } => {
+                    return self.handle_library_city_picker_tap(x, y, province_idx, page)
+                }
+                LibraryMenuState::Settings => return self.handle_library_settings_tap(x, y),
+                LibraryMenuState::Closed => {}
+            }
+        }
         let total_pages = self.library_page_count();
 
         match event {
@@ -599,6 +876,10 @@ impl App {
             | InputEvent::VerticalDrag { .. }
             | InputEvent::VerticalDragEnd => UpdateResult::None,
             InputEvent::Tap { x, y } | InputEvent::LongPress { x, y } => {
+                if y < TOP_BAR_H && x >= self.width - MENU_SIDE_MARGIN - MENU_TAB_W {
+                    self.library_menu = LibraryMenuState::Quick;
+                    return UpdateResult::Redraw { flashing: false };
+                }
                 if y < TOP_BAR_H && x >= self.width - LIB_SIDE_MARGIN - EXIT_BTN_W {
                     self.save_state();
                     return UpdateResult::Exit;
@@ -630,12 +911,141 @@ impl App {
         }
     }
 
+    fn handle_library_settings_tap(&mut self, x: i32, y: i32) -> UpdateResult {
+        let start_y = TOP_BAR_H + 104;
+        if y < start_y || y > start_y + 5 * OVERLAY_ROW_H {
+            self.library_menu = LibraryMenuState::Quick;
+            return UpdateResult::Redraw { flashing: false };
+        }
+        let row = (y - start_y).div_euclid(OVERLAY_ROW_H);
+        let (minus_x0, minus_x1, _, _, plus_x0, plus_x1) = self.settings_row_control_bounds();
+        match row {
+            0 => {
+                let dir = if x >= minus_x0 && x <= minus_x1 {
+                    -1
+                } else if x >= plus_x0 && x <= plus_x1 {
+                    1
+                } else {
+                    0
+                };
+                if dir != 0 && self.state.adjust_sleep_timeout(dir) {
+                    self.save_state();
+                    return UpdateResult::Redraw { flashing: false };
+                }
+            }
+            1 => {
+                self.library_menu = LibraryMenuState::CityPicker {
+                    province_idx: None,
+                    page: 0,
+                };
+                return UpdateResult::Redraw { flashing: false };
+            }
+            2 => {
+                if x >= plus_x0 {
+                    self.ssh_enabled_requested = !self.ssh_enabled_requested;
+                    return UpdateResult::SshChanged;
+                }
+            }
+            3 => {
+                if x >= plus_x0 {
+                    self.ssh_password_entry = Some(SshPasswordEntry {
+                        first: String::new(),
+                        current: String::new(),
+                        confirming: false,
+                        uppercase: false,
+                        error: None,
+                    });
+                    return UpdateResult::Redraw { flashing: false };
+                }
+            }
+            4 => {
+                if x >= plus_x0 {
+                    self.ssh_settings.allow_passwordless = !self.ssh_settings.allow_passwordless;
+                    return self.save_ssh_settings();
+                }
+            }
+            _ => {}
+        }
+        UpdateResult::None
+    }
+
+    fn handle_library_city_picker_tap(
+        &mut self,
+        x: i32,
+        y: i32,
+        province_idx: Option<usize>,
+        page: usize,
+    ) -> UpdateResult {
+        use crate::screensaver::cities::PROVINCES;
+        let panel_bottom = TOP_BAR_H + CITY_PICKER_H;
+        if y >= panel_bottom {
+            self.library_menu = LibraryMenuState::Settings;
+            return UpdateResult::Redraw { flashing: false };
+        }
+        if y < TOP_BAR_H + CITY_PICKER_HEADER_H {
+            if x >= self.width - MENU_SIDE_MARGIN - 180 {
+                self.library_menu = LibraryMenuState::Settings;
+            } else if province_idx.is_some() && x <= MENU_SIDE_MARGIN + 220 {
+                self.library_menu = LibraryMenuState::CityPicker {
+                    province_idx: None,
+                    page: 0,
+                };
+            }
+            return UpdateResult::Redraw { flashing: false };
+        }
+        let total = province_idx
+            .map(|p| PROVINCES.get(p).map(|pr| pr.cities.len()).unwrap_or(0))
+            .unwrap_or(PROVINCES.len());
+        let total_pages = (total + CITY_PICKER_PER_PAGE - 1) / CITY_PICKER_PER_PAGE;
+        let cur_page = page.min(total_pages.saturating_sub(1));
+        if y >= panel_bottom - CITY_PICKER_FOOTER_H {
+            if x <= MENU_SIDE_MARGIN + 200 && cur_page > 0 {
+                self.library_menu = LibraryMenuState::CityPicker {
+                    province_idx,
+                    page: cur_page - 1,
+                };
+            } else if x >= self.width - MENU_SIDE_MARGIN - 200 && cur_page + 1 < total_pages {
+                self.library_menu = LibraryMenuState::CityPicker {
+                    province_idx,
+                    page: cur_page + 1,
+                };
+            }
+            return UpdateResult::Redraw { flashing: false };
+        }
+        let start = cur_page * CITY_PICKER_PER_PAGE;
+        let end = (start + CITY_PICKER_PER_PAGE).min(total);
+        for local_idx in 0..(end - start) {
+            if self.city_picker_cell_rect(local_idx).contains(x, y) {
+                let idx = start + local_idx;
+                if let Some(p) = province_idx {
+                    if let Some(city) = PROVINCES.get(p).and_then(|pr| pr.cities.get(idx)) {
+                        self.screensaver_city = city.name.to_string();
+                        self.pending_screensaver_city =
+                            Some((city.name.to_string(), city.lat, city.lon));
+                        self.library_menu = LibraryMenuState::Settings;
+                        return UpdateResult::SetScreensaverCity;
+                    }
+                } else if idx < PROVINCES.len() {
+                    self.library_menu = LibraryMenuState::CityPicker {
+                        province_idx: Some(idx),
+                        page: 0,
+                    };
+                    return UpdateResult::Redraw { flashing: false };
+                }
+            }
+        }
+        UpdateResult::None
+    }
+
     fn open_book(&mut self, book_idx: usize, fonts: Option<&FontSet>) -> UpdateResult {
         let entry = &self.books[book_idx];
         let book = match EpubBook::open(&entry.path) {
             Ok(b) => b,
             Err(err) => {
-                eprintln!("[easydu] open book failed ({}): {err}", entry.path.display());
+                eprintln!(
+                    "[easydu] open book failed ({}): {err}",
+                    entry.path.display()
+                );
                 self.error_banner = Some(format!("打开失败：{err}"));
                 return UpdateResult::Redraw { flashing: false };
             }
@@ -828,8 +1238,14 @@ impl App {
         let body_top = READER_TOP_PAD;
         let body_bottom = self.height - READER_FOOTER_H - READER_BOTTOM_PAD;
         let para_gap = (self.state.settings.font_size * 0.45).round() as i32;
-        let (scrolled, max_scroll) =
-            build_scrolled_lines(&s.pages, s.page_idx, scroll_y_px, body_top, body_bottom, para_gap);
+        let (scrolled, max_scroll) = build_scrolled_lines(
+            &s.pages,
+            s.page_idx,
+            scroll_y_px,
+            body_top,
+            body_bottom,
+            para_gap,
+        );
         if scroll_y_px <= 0 {
             (page_visible_lines(&s.pages, s.page_idx), max_scroll)
         } else {
@@ -854,12 +1270,7 @@ impl App {
         }
     }
 
-    fn selection_dirty_band(
-        &self,
-        lines: &[VisibleLine],
-        a: TextPos,
-        b: TextPos,
-    ) -> (i32, i32) {
+    fn selection_dirty_band(&self, lines: &[VisibleLine], a: TextPos, b: TextPos) -> (i32, i32) {
         let min_top = READER_TOP_PAD;
         let max_bot = self.height - READER_FOOTER_H;
         let mut top: Option<i32> = None;
@@ -944,12 +1355,7 @@ impl App {
         }
     }
 
-    fn handle_start_selection(
-        &mut self,
-        x: i32,
-        y: i32,
-        fonts: Option<&FontSet>,
-    ) -> UpdateResult {
+    fn handle_start_selection(&mut self, x: i32, y: i32, fonts: Option<&FontSet>) -> UpdateResult {
         let (pos, band) = match self.screen {
             Screen::Reader(ref s) => {
                 let (lines, _) = self.visible_lines_for_session(s, 0);
@@ -1109,7 +1515,9 @@ impl App {
                         }
                         next_was_in = true;
                         let max_scroll_px = match self.screen {
-                            Screen::Reader(ref s) => self.visible_lines_for_session(s, scroll_y_px).1,
+                            Screen::Reader(ref s) => {
+                                self.visible_lines_for_session(s, scroll_y_px).1
+                            }
                             _ => return UpdateResult::None,
                         };
                         let step = self.height / 3;
@@ -1162,8 +1570,10 @@ impl App {
                         }
                     }
                     if end_changed {
-                        let (top_y, height) = dirty_band
-                            .unwrap_or((READER_TOP_PAD, self.height - READER_TOP_PAD - READER_FOOTER_H));
+                        let (top_y, height) = dirty_band.unwrap_or((
+                            READER_TOP_PAD,
+                            self.height - READER_TOP_PAD - READER_FOOTER_H,
+                        ));
                         UpdateResult::RedrawRegion { top_y, height }
                     } else {
                         UpdateResult::None
@@ -1264,9 +1674,7 @@ impl App {
                         }
                         UpdateResult::None
                     }
-                    InputEvent::VerticalDrag {
-                        start_x, y, dy, ..
-                    } => {
+                    InputEvent::VerticalDrag { start_x, y, dy, .. } => {
                         if max_scroll <= 0 {
                             return UpdateResult::None;
                         }
@@ -1321,8 +1729,7 @@ impl App {
                         UpdateResult::None
                     }
                     InputEvent::Tap { x, y } | InputEvent::LongPress { x, y } => {
-                        if !rect.contains(x, y)
-                            || (y < rect.y + 112 && x >= rect.x + rect.w - 130)
+                        if !rect.contains(x, y) || (y < rect.y + 112 && x >= rect.x + rect.w - 130)
                         {
                             if let Screen::Reader(ref mut s) = self.screen {
                                 s.selection = None;
@@ -1372,12 +1779,7 @@ impl App {
         }
     }
 
-    fn handle_long_press_word(
-        &mut self,
-        x: i32,
-        y: i32,
-        fonts: Option<&FontSet>,
-    ) -> UpdateResult {
+    fn handle_long_press_word(&mut self, x: i32, y: i32, fonts: Option<&FontSet>) -> UpdateResult {
         let Some(f) = fonts else {
             return UpdateResult::None;
         };
@@ -1430,27 +1832,27 @@ impl App {
             ai_body_h,
             cached_text,
         ) = match self.screen {
-                Screen::Reader(ref s) => {
-                    let Some(ref card) = s.word_card else {
-                        return UpdateResult::None;
-                    };
-                    let rect = self.card_rect(card);
-                    let key = AiCache::make_key(&s.book.key, &card.hit.word, &card.hit.sentence);
-                    let cached = self.ai_cache.get(&key).map(|t| t.to_string());
-                    (
-                        rect,
-                        card.mode,
-                        card.local_scroll,
-                        card.local_max_scroll,
-                        card.ai_scroll,
-                        card.ai_max_scroll,
-                        card.ai_body_top,
-                        card.ai_body_h,
-                        cached,
-                    )
-                }
-                _ => return UpdateResult::None,
-            };
+            Screen::Reader(ref s) => {
+                let Some(ref card) = s.word_card else {
+                    return UpdateResult::None;
+                };
+                let rect = self.card_rect(card);
+                let key = AiCache::make_key(&s.book.key, &card.hit.word, &card.hit.sentence);
+                let cached = self.ai_cache.get(&key).map(|t| t.to_string());
+                (
+                    rect,
+                    card.mode,
+                    card.local_scroll,
+                    card.local_max_scroll,
+                    card.ai_scroll,
+                    card.ai_max_scroll,
+                    card.ai_body_top,
+                    card.ai_body_h,
+                    cached,
+                )
+            }
+            _ => return UpdateResult::None,
+        };
 
         let body_bottom = rect.y + rect.h - CARD_FOOTER_H - 16;
         let (body_top, body_h) = if mode == CardMode::AiExplain && ai_body_h > 0 {
@@ -1467,7 +1869,8 @@ impl App {
                     if let Some(ref mut c) = s.word_card {
                         match c.mode {
                             CardMode::LocalDict if c.local_scroll < c.local_max_scroll => {
-                                c.local_scroll = (c.local_scroll + scroll_step).min(c.local_max_scroll);
+                                c.local_scroll =
+                                    (c.local_scroll + scroll_step).min(c.local_max_scroll);
                                 return UpdateResult::Redraw { flashing: false };
                             }
                             CardMode::AiExplain if c.ai_scroll < c.ai_max_scroll => {
@@ -1498,9 +1901,7 @@ impl App {
                 }
                 UpdateResult::None
             }
-            InputEvent::VerticalDrag {
-                start_x, y, dy, ..
-            } => {
+            InputEvent::VerticalDrag { start_x, y, dy, .. } => {
                 let max_scroll = match mode {
                     CardMode::LocalDict => local_max,
                     CardMode::AiExplain => ai_max,
@@ -1814,16 +2215,13 @@ impl App {
 
         if let ReaderMenuState::Toc { scroll_px } = menu_state {
             match event {
-                InputEvent::VerticalDrag {
-                    start_x, y, dy, ..
-                } => {
+                InputEvent::VerticalDrag { start_x, y, dy, .. } => {
                     let panel_bottom = TOP_BAR_H + self.toc_panel_height();
                     let vp_h = self.toc_viewport_height();
                     let list_start = TOP_BAR_H + 12;
                     let list_bottom = panel_bottom - 12;
                     if let Screen::Reader(ref mut s) = self.screen {
-                        let vis_len =
-                            Self::toc_visible_indices(&s.book.toc, &s.toc_expanded).len();
+                        let vis_len = Self::toc_visible_indices(&s.book.toc, &s.toc_expanded).len();
                         let max_px = ((vis_len as i32) * TOC_ROW_H - vp_h).max(0);
                         if max_px > 0 {
                             let base_px = s.toc_pending_scroll_px.unwrap_or(scroll_px);
@@ -1876,8 +2274,7 @@ impl App {
                     let step_px = (vp_h / 2).max(TOC_ROW_H);
                     let mut changed = false;
                     if let Screen::Reader(ref mut s) = self.screen {
-                        let vis_len =
-                            Self::toc_visible_indices(&s.book.toc, &s.toc_expanded).len();
+                        let vis_len = Self::toc_visible_indices(&s.book.toc, &s.toc_expanded).len();
                         let max_px = ((vis_len as i32) * TOC_ROW_H - vp_h).max(0);
                         let next = (scroll_px + step_px).min(max_px);
                         if next != scroll_px {
@@ -1940,8 +2337,7 @@ impl App {
                         let visible = Self::toc_visible_indices(&s.book.toc, &s.toc_expanded);
                         let vis_pos = visible.iter().position(|&idx| idx == active).unwrap_or(0);
                         let max_px = ((visible.len() as i32) * TOC_ROW_H - vp_h).max(0);
-                        let initial_px =
-                            ((vis_pos as i32 - 2).max(0) * TOC_ROW_H).clamp(0, max_px);
+                        let initial_px = ((vis_pos as i32 - 2).max(0) * TOC_ROW_H).clamp(0, max_px);
                         s.toc_pending_scroll_px = None;
                         s.menu_state = ReaderMenuState::Toc {
                             scroll_px: initial_px,
@@ -1954,11 +2350,23 @@ impl App {
                 if let Screen::Reader(ref mut s) = self.screen {
                     s.menu_state = if matches!(
                         s.menu_state,
-                        ReaderMenuState::Settings | ReaderMenuState::CityPicker { .. }
+                        ReaderMenuState::Settings
+                            | ReaderMenuState::DisplaySettings
+                            | ReaderMenuState::CityPicker { .. }
                     ) {
                         ReaderMenuState::TopBar
                     } else {
                         ReaderMenuState::Settings
+                    };
+                }
+                return UpdateResult::Redraw { flashing: false };
+            }
+            if x >= self.width / 3 && x < (self.width * 2) / 3 {
+                if let Screen::Reader(ref mut s) = self.screen {
+                    s.menu_state = if s.menu_state == ReaderMenuState::TopBar {
+                        ReaderMenuState::Closed
+                    } else {
+                        ReaderMenuState::TopBar
                     };
                 }
                 return UpdateResult::Redraw { flashing: false };
@@ -1969,15 +2377,19 @@ impl App {
         match menu_state {
             ReaderMenuState::Closed => UpdateResult::None,
             ReaderMenuState::TopBar => {
-                if let Screen::Reader(ref mut s) = self.screen {
+                let panel_x = (self.width - 460) / 2;
+                if x >= panel_x && x <= panel_x + 460 && y >= TOP_BAR_H && y <= TOP_BAR_H + 150 {
+                    if let Screen::Reader(ref mut s) = self.screen {
+                        s.menu_state = ReaderMenuState::DisplaySettings;
+                    }
+                } else if let Screen::Reader(ref mut s) = self.screen {
                     s.menu_state = ReaderMenuState::Closed;
                 }
                 UpdateResult::Redraw { flashing: false }
             }
             ReaderMenuState::Settings => self.handle_settings_dropdown_tap(x, y, fonts),
-            ReaderMenuState::Toc { scroll_px } => {
-                self.handle_toc_panel_tap(x, y, scroll_px, fonts)
-            }
+            ReaderMenuState::DisplaySettings => self.handle_display_settings_tap(x, y),
+            ReaderMenuState::Toc { scroll_px } => self.handle_toc_panel_tap(x, y, scroll_px, fonts),
             ReaderMenuState::CityPicker { province_idx, page } => {
                 self.handle_city_picker_tap(x, y, province_idx, page)
             }
@@ -1990,6 +2402,9 @@ impl App {
         y: i32,
         fonts: Option<&FontSet>,
     ) -> UpdateResult {
+        if matches!(self.screen, Screen::Reader(_)) {
+            return self.handle_reader_settings_tap(x, y, fonts);
+        }
         let panel_bottom = TOP_BAR_H + SETTINGS_DROPDOWN_H;
         if y >= panel_bottom {
             if let Screen::Reader(ref mut s) = self.screen {
@@ -2005,26 +2420,10 @@ impl App {
         let row_idx = (y - start_y).div_euclid(OVERLAY_ROW_H);
 
         if row_idx == 0 {
-            let bl_minus_x0 = 220;
-            let bl_minus_x1 = bl_minus_x0 + OVERLAY_BTN_W;
-            let (bar_x0, bar_x1) = self.brightness_bar_bounds();
-            let plus_x1 = self.width - MENU_SIDE_MARGIN;
-            let plus_x0 = plus_x1 - OVERLAY_BTN_W;
-
-            let new_level = if x >= bl_minus_x0 && x <= bl_minus_x1 {
-                Some(self.frontlight.saturating_sub(1))
-            } else if x >= plus_x0 && x <= plus_x1 {
-                Some((self.frontlight + 1).min(device::FRONTLIGHT_MAX))
-            } else if x >= bar_x0 && x <= bar_x1 && bar_x1 > bar_x0 {
-                let frac = ((x - bar_x0) as f32 / (bar_x1 - bar_x0) as f32).clamp(0.0, 1.0);
-                Some((frac * device::FRONTLIGHT_MAX as f32).round() as u8)
-            } else {
-                None
-            };
-
-            if let Some(level) = new_level {
-                self.frontlight = level.clamp(device::FRONTLIGHT_MIN, device::FRONTLIGHT_MAX);
-                device::set_frontlight(self.frontlight);
+            if x > self.width / 2 {
+                if let Screen::Reader(ref mut s) = self.screen {
+                    s.menu_state = ReaderMenuState::DisplaySettings;
+                }
                 return UpdateResult::Redraw { flashing: false };
             }
             return UpdateResult::None;
@@ -2032,6 +2431,8 @@ impl App {
 
         let (minus_x0, minus_x1, _val_x0, _val_x1, plus_x0, plus_x1) =
             self.settings_row_control_bounds();
+        let switch_w = OVERLAY_BTN_W + 44;
+        let switch_x = plus_x0 + OVERLAY_BTN_W - switch_w;
         if row_idx == 5 {
             if x >= minus_x0 && x <= plus_x1 {
                 if let Screen::Reader(ref mut s) = self.screen {
@@ -2041,6 +2442,33 @@ impl App {
                     };
                 }
                 return UpdateResult::Redraw { flashing: false };
+            }
+            return UpdateResult::None;
+        }
+        if row_idx == 6 {
+            if x >= switch_x && x <= switch_x + switch_w {
+                self.ssh_enabled_requested = !self.ssh_enabled_requested;
+                return UpdateResult::SshChanged;
+            }
+            return UpdateResult::None;
+        }
+        if row_idx == 7 {
+            if x >= switch_x && x <= switch_x + switch_w {
+                self.ssh_password_entry = Some(SshPasswordEntry {
+                    first: String::new(),
+                    current: String::new(),
+                    confirming: false,
+                    uppercase: false,
+                    error: None,
+                });
+                return UpdateResult::Redraw { flashing: false };
+            }
+            return UpdateResult::None;
+        }
+        if row_idx == 8 {
+            if x >= switch_x && x <= switch_x + switch_w {
+                self.ssh_settings.allow_passwordless = !self.ssh_settings.allow_passwordless;
+                return self.save_ssh_settings();
             }
             return UpdateResult::None;
         }
@@ -2089,6 +2517,146 @@ impl App {
         } else {
             UpdateResult::None
         }
+    }
+
+    fn handle_reader_settings_tap(
+        &mut self,
+        x: i32,
+        y: i32,
+        fonts: Option<&FontSet>,
+    ) -> UpdateResult {
+        if y < TOP_BAR_H + 24 || y > TOP_BAR_H + 500 {
+            if let Screen::Reader(ref mut s) = self.screen {
+                s.menu_state = ReaderMenuState::Closed;
+            }
+            return UpdateResult::Redraw { flashing: false };
+        }
+        let row = (y - (TOP_BAR_H + 104)).div_euclid(OVERLAY_ROW_H);
+        if row == 0 {
+            if x > self.width / 2 {
+                if let Screen::Reader(ref mut s) = self.screen {
+                    s.menu_state = ReaderMenuState::DisplaySettings;
+                }
+                return UpdateResult::Redraw { flashing: false };
+            }
+            return UpdateResult::None;
+        }
+        let (minus_x0, minus_x1, _, _, plus_x0, plus_x1) = self.settings_row_control_bounds();
+        let dir = if x >= minus_x0 && x <= minus_x1 {
+            -1
+        } else if x >= plus_x0 && x <= plus_x1 {
+            1
+        } else {
+            0
+        };
+        if dir == 0 {
+            return UpdateResult::None;
+        }
+        let changed = match row {
+            1 => self
+                .state
+                .settings
+                .adjust_font_size(dir as f32 * LayoutSettings::FONT_SIZE_STEP),
+            2 => self
+                .state
+                .settings
+                .adjust_line_height(dir as f32 * LayoutSettings::LINE_HEIGHT_STEP),
+            3 => self
+                .state
+                .settings
+                .adjust_margin(dir * LayoutSettings::MARGIN_STEP),
+            _ => false,
+        };
+        if changed {
+            self.reflow_current_chapter(fonts);
+            self.record_current_progress();
+            UpdateResult::Redraw { flashing: false }
+        } else {
+            UpdateResult::None
+        }
+    }
+
+    fn set_active_brightness(&mut self, level: u8) {
+        let level = level.clamp(device::FRONTLIGHT_MIN, device::FRONTLIGHT_MAX);
+        self.frontlight = level;
+        if self.state.night_mode {
+            self.state.night_brightness = level;
+        } else {
+            self.state.day_brightness = level;
+        }
+        device::set_frontlight(level);
+        self.save_state();
+    }
+
+    fn handle_display_settings_tap(&mut self, x: i32, y: i32) -> UpdateResult {
+        if y < TOP_BAR_H + 24 || y > TOP_BAR_H + 620 {
+            if let Screen::Reader(ref mut s) = self.screen {
+                s.menu_state = ReaderMenuState::TopBar;
+            }
+            if matches!(self.screen, Screen::Library { .. }) {
+                self.library_menu = LibraryMenuState::Quick;
+            }
+            return UpdateResult::Redraw { flashing: false };
+        }
+        let (bar_x0, bar_x1) = self.brightness_bar_bounds();
+        let button_left = 220;
+        let button_right = self.width - MENU_SIDE_MARGIN - OVERLAY_BTN_W;
+        let row = y - TOP_BAR_H;
+        if row >= 100 && row < 190 {
+            let next = if x >= button_left && x <= button_left + OVERLAY_BTN_W {
+                Some(self.frontlight.saturating_sub(1))
+            } else if x >= button_right {
+                Some((self.frontlight + 1).min(device::FRONTLIGHT_MAX))
+            } else if x >= bar_x0 && x <= bar_x1 {
+                let frac = ((x - bar_x0) as f32 / (bar_x1 - bar_x0).max(1) as f32).clamp(0.0, 1.0);
+                Some((frac * device::FRONTLIGHT_MAX as f32).round() as u8)
+            } else {
+                None
+            };
+            if let Some(level) = next {
+                self.set_active_brightness(level);
+                return UpdateResult::Redraw { flashing: false };
+            }
+        } else if row >= 260 && row < 350 && x > self.width - MENU_SIDE_MARGIN - OVERLAY_BTN_W - 60
+        {
+            self.state.night_mode = !self.state.night_mode;
+            self.frontlight = if self.state.night_mode {
+                self.state.night_brightness
+            } else {
+                self.state.day_brightness
+            };
+            device::set_frontlight(self.frontlight);
+            self.save_state();
+            return UpdateResult::Redraw { flashing: true };
+        } else if self.state.night_mode && row >= 390 && row < 510 {
+            let next = if x >= button_left && x <= button_left + OVERLAY_BTN_W {
+                Some(self.state.night_brightness.saturating_sub(1))
+            } else if x >= button_right {
+                Some((self.state.night_brightness + 1).min(device::FRONTLIGHT_MAX))
+            } else if x >= bar_x0 && x <= bar_x1 {
+                let frac = ((x - bar_x0) as f32 / (bar_x1 - bar_x0).max(1) as f32).clamp(0.0, 1.0);
+                Some((frac * device::FRONTLIGHT_MAX as f32).round() as u8)
+            } else {
+                None
+            };
+            if let Some(level) = next {
+                self.state.night_brightness =
+                    level.clamp(device::FRONTLIGHT_MIN, device::FRONTLIGHT_MAX);
+                self.frontlight = self.state.night_brightness;
+                device::set_frontlight(self.frontlight);
+                self.save_state();
+                return UpdateResult::Redraw { flashing: false };
+            }
+        } else if row >= 520 {
+            if let Screen::Reader(ref mut s) = self.screen {
+                s.menu_state = ReaderMenuState::TopBar;
+            }
+            if matches!(self.screen, Screen::Library { .. }) {
+                self.library_menu = LibraryMenuState::Quick;
+            }
+            return UpdateResult::Redraw { flashing: false };
+        }
+        UpdateResult::None
     }
 
     fn handle_toc_panel_tap(
@@ -2372,20 +2940,44 @@ impl App {
             Screen::Library { page_idx } => self.render_library(canvas, fonts, page_idx),
             Screen::Reader(_) => self.render_reader(canvas, fonts),
         }
+        if matches!(self.screen, Screen::Library { .. }) {
+            match self.library_menu {
+                LibraryMenuState::Closed => {}
+                LibraryMenuState::Quick => self.render_library_quick_menu(canvas, fonts),
+                LibraryMenuState::Settings => self.render_library_settings(canvas, fonts),
+                LibraryMenuState::DisplaySettings => self.render_display_settings(canvas, fonts),
+                LibraryMenuState::CityPicker { province_idx, page } => {
+                    self.render_city_picker(canvas, fonts, province_idx, page)
+                }
+            }
+        }
+        if self.ssh_password_entry.is_some() {
+            self.render_ssh_password_entry(canvas, fonts);
+        }
+        if self.state.night_mode {
+            canvas.invert_rows(0, self.height);
+        }
     }
 
     fn render_library(&mut self, canvas: &mut Canvas, fonts: &FontSet, page_idx: usize) {
         canvas.draw_text_line_bold(fonts, GRID_MARGIN_X, 46, "EasyDu · 书架", 42.0, COLOR_BLACK);
-        let btn_x = self.width - GRID_MARGIN_X - EXIT_BTN_W;
-        let btn_y = (TOP_BAR_H - 72) / 2;
-        canvas.draw_rect_border(btn_x, btn_y, EXIT_BTN_W, 72, 3, COLOR_BLACK);
-        canvas.draw_text_centered(fonts, btn_x, btn_y, EXIT_BTN_W, 72, "退出", 32.0, COLOR_BLACK);
+        let btn_x = self.width - MENU_SIDE_MARGIN - MENU_TAB_W;
+        let btn_y = (TOP_BAR_H - MENU_BTN_H) / 2;
+        canvas.draw_rect_border(btn_x, btn_y, MENU_TAB_W, MENU_BTN_H, 3, COLOR_BLACK);
+        canvas.draw_text_centered(fonts, btn_x, btn_y, MENU_TAB_W, MENU_BTN_H, "···", 36.0, COLOR_BLACK);
         canvas.draw_hline(0, TOP_BAR_H - 3, self.width, 3, COLOR_BLACK);
 
         if let Some(ref err) = self.error_banner {
             let max_info_w = (self.width - GRID_MARGIN_X * 2) as f32;
             let err_txt = fonts.truncate_text(err, 22.0, max_info_w);
-            canvas.draw_text_line(fonts, GRID_MARGIN_X, TOP_BAR_H + 6, &err_txt, 22.0, COLOR_BLACK);
+            canvas.draw_text_line(
+                fonts,
+                GRID_MARGIN_X,
+                TOP_BAR_H + 6,
+                &err_txt,
+                22.0,
+                COLOR_BLACK,
+            );
         }
 
         let inner_w = self.width - GRID_MARGIN_X * 2;
@@ -2444,7 +3036,8 @@ impl App {
                         ty += 40;
                     }
                     if !book.author.trim().is_empty() {
-                        let author = fonts.truncate_text(&book.author, 22.0, (GRID_CELL_W - 60) as f32);
+                        let author =
+                            fonts.truncate_text(&book.author, 22.0, (GRID_CELL_W - 60) as f32);
                         let aw = fonts.measure_text(&author, 22.0).round() as i32;
                         canvas.draw_text_line(
                             fonts,
@@ -2516,7 +3109,14 @@ impl App {
             total_pages,
             self.books.len()
         );
-        canvas.draw_text_line(fonts, GRID_MARGIN_X, footer_y + 30, &left_text, 26.0, COLOR_DARK);
+        canvas.draw_text_line(
+            fonts,
+            GRID_MARGIN_X,
+            footer_y + 30,
+            &left_text,
+            26.0,
+            COLOR_DARK,
+        );
         let hint = "点击封面阅读 · 翻页键切页";
         let hint_w = fonts.measure_text(hint, 24.0).round() as i32;
         canvas.draw_text_line(
@@ -2527,6 +3127,211 @@ impl App {
             24.0,
             COLOR_GRAY,
         );
+    }
+
+    fn render_library_quick_menu(&self, canvas: &mut Canvas, fonts: &FontSet) {
+        let y = TOP_BAR_H;
+        let h = 7 * OVERLAY_ROW_H;
+        canvas.fill_rect(0, y, self.width, h, COLOR_WHITE);
+        canvas.draw_rect_border(0, y, self.width, h, 2, COLOR_BLACK);
+        let (bar_x0, bar_x1) = self.brightness_bar_bounds();
+        let minus_x = 220;
+        let plus_x = self.width - MENU_SIDE_MARGIN - OVERLAY_BTN_W;
+        let switch_w = 190;
+        let switch_x = self.width - MENU_SIDE_MARGIN - switch_w;
+        for row in 0..7 {
+            let ry = y + row * OVERLAY_ROW_H;
+            if row > 0 { canvas.draw_hline(MENU_SIDE_MARGIN, ry, self.width - MENU_SIDE_MARGIN * 2, 1, COLOR_LIGHT_GRAY); }
+            let baseline = ry + 62;
+            match row {
+                0 => {
+                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, baseline, "亮度", 30.0, COLOR_BLACK);
+                    for (bx, label) in [(minus_x, "−"), (plus_x, "+")] {
+                        canvas.draw_rect_border(bx, ry + 14, OVERLAY_BTN_W, 72, 2, COLOR_BLACK);
+                        canvas.draw_text_centered(fonts, bx, ry + 14, OVERLAY_BTN_W, 72, label, 36.0, COLOR_BLACK);
+                    }
+                    let bar_w = bar_x1 - bar_x0;
+                    canvas.fill_rect(bar_x0, ry + 48, bar_w, 20, COLOR_SOFT_BG);
+                    canvas.draw_rect_border(bar_x0, ry + 48, bar_w, 20, 1, COLOR_BLACK);
+                    let fill = ((self.frontlight as f32 / device::FRONTLIGHT_MAX as f32) * bar_w as f32).round() as i32;
+                    canvas.fill_rect(bar_x0, ry + 48, fill.clamp(0, bar_w), 20, COLOR_BLACK);
+                    let pct = self.frontlight as u32 * 100 / device::FRONTLIGHT_MAX.max(1) as u32;
+                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN + 90, baseline, &format!("{pct}%"), 26.0, COLOR_GRAY);
+                }
+                1 => {
+                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, baseline, "夜间模式", 30.0, COLOR_BLACK);
+                    canvas.draw_rect_border(switch_x, ry + 14, switch_w, 72, 2, COLOR_BLACK);
+                    canvas.draw_text_centered(fonts, switch_x, ry + 14, switch_w, 72, if self.state.night_mode { "● 开启" } else { "○ 关闭" }, 28.0, COLOR_BLACK);
+                }
+                2 => {
+                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, baseline, "排序方式", 30.0, COLOR_BLACK);
+                    let value = match self.state.library_sort { LibrarySortMode::Recent => "最近阅读", LibrarySortMode::Title => "书名" };
+                    canvas.draw_text_line(fonts, switch_x - 160, baseline, value, 28.0, COLOR_DARK);
+                    canvas.draw_text_line(fonts, switch_x + 150, baseline, "切换", 26.0, COLOR_GRAY);
+                }
+                3 => {
+                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, baseline, "屏保", 30.0, COLOR_BLACK);
+                    canvas.draw_text_line(fonts, switch_x - 160, baseline, &self.screensaver_city, 28.0, COLOR_DARK);
+                    canvas.draw_text_line(fonts, switch_x + 110, baseline, "选择 ›", 26.0, COLOR_GRAY);
+                }
+                4 => {
+                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, baseline, "SSH 服务", 30.0, COLOR_BLACK);
+                    let status = fonts.truncate_text(&self.ssh_message, 25.0, (switch_x - MENU_SIDE_MARGIN - 30) as f32);
+                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN + 180, baseline, &status, 24.0, if self.ssh_running { COLOR_DARK } else { COLOR_GRAY });
+                    canvas.draw_rect_border(switch_x, ry + 14, switch_w, 72, 2, COLOR_BLACK);
+                    canvas.draw_text_centered(fonts, switch_x, ry + 14, switch_w, 72, if self.ssh_enabled_requested { "关闭" } else { "开启" }, 28.0, COLOR_BLACK);
+                }
+                5 => {
+                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, baseline, "设置 ›", 30.0, COLOR_BLACK);
+                }
+                6 => {
+                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, baseline, "退出 EasyDu", 30.0, COLOR_BLACK);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn render_library_settings(&self, canvas: &mut Canvas, fonts: &FontSet) {
+        let y = TOP_BAR_H;
+        let h = 650;
+        canvas.fill_rect(0, y, self.width, h, COLOR_WHITE);
+        canvas.draw_text_line_bold(
+            fonts,
+            MENU_SIDE_MARGIN,
+            y + 58,
+            "设备设置",
+            36.0,
+            COLOR_BLACK,
+        );
+        let left = MENU_SIDE_MARGIN;
+        let (minus_x0, minus_x1, val_x0, _, plus_x0, plus_x1) = self.settings_row_control_bounds();
+        let sleep = if self.state.sleep_timeout_mins == 0 {
+            "从不".to_string()
+        } else {
+            format!("{} 分钟", self.state.sleep_timeout_mins)
+        };
+        let rows = [
+            ("休眠时间", sleep),
+            ("屏保地点", self.screensaver_city.clone()),
+            (
+                "SSH 服务",
+                if self.ssh_running {
+                    self.ssh_message.clone()
+                } else {
+                    "已关闭".to_string()
+                },
+            ),
+            (
+                "独立密码",
+                if self.ssh_settings.has_password() {
+                    "已设置".to_string()
+                } else {
+                    "未设置".to_string()
+                },
+            ),
+            (
+                "免密码登录",
+                if self.ssh_settings.allow_passwordless {
+                    "危险 · 开启".to_string()
+                } else {
+                    "关闭".to_string()
+                },
+            ),
+        ];
+        for (idx, (label, value)) in rows.iter().enumerate() {
+            let ry = y + 104 + idx as i32 * OVERLAY_ROW_H;
+            canvas.draw_hline(left, ry, self.width - left * 2, 1, COLOR_LIGHT_GRAY);
+            canvas.draw_text_line(fonts, left, ry + 48, label, 30.0, COLOR_BLACK);
+            if idx == 0 {
+                for (bx, text) in [(minus_x0, "−"), (plus_x0, "+")] {
+                    canvas.fill_rect(bx, ry + 14, OVERLAY_BTN_W, OVERLAY_BTN_H, COLOR_SOFT_BG);
+                    canvas.draw_rect_border(
+                        bx,
+                        ry + 14,
+                        OVERLAY_BTN_W,
+                        OVERLAY_BTN_H,
+                        2,
+                        COLOR_BLACK,
+                    );
+                    canvas.draw_text_centered(
+                        fonts,
+                        bx,
+                        ry + 14,
+                        OVERLAY_BTN_W,
+                        OVERLAY_BTN_H,
+                        text,
+                        36.0,
+                        COLOR_BLACK,
+                    );
+                }
+                canvas.draw_text_centered(
+                    fonts,
+                    val_x0,
+                    ry + 14,
+                    OVERLAY_VAL_W,
+                    OVERLAY_BTN_H,
+                    value,
+                    27.0,
+                    COLOR_DARK,
+                );
+            } else {
+                let value_w = (plus_x0 - minus_x1 - 12).max(80);
+                canvas.draw_text_centered(
+                    fonts,
+                    minus_x1,
+                    ry + 14,
+                    value_w,
+                    OVERLAY_BTN_H,
+                    value,
+                    23.0,
+                    COLOR_DARK,
+                );
+                canvas.fill_rect(
+                    plus_x0,
+                    ry + 14,
+                    plus_x1 - plus_x0,
+                    OVERLAY_BTN_H,
+                    COLOR_SOFT_BG,
+                );
+                canvas.draw_rect_border(
+                    plus_x0,
+                    ry + 14,
+                    plus_x1 - plus_x0,
+                    OVERLAY_BTN_H,
+                    2,
+                    COLOR_BLACK,
+                );
+                let action = match idx {
+                    1 => "选择",
+                    2 => {
+                        if self.ssh_enabled_requested {
+                            "关闭"
+                        } else {
+                            "开启"
+                        }
+                    }
+                    3 => "设置",
+                    _ => {
+                        if self.ssh_settings.allow_passwordless {
+                            "关闭"
+                        } else {
+                            "开启"
+                        }
+                    }
+                };
+                canvas.draw_text_centered(
+                    fonts,
+                    plus_x0,
+                    ry + 14,
+                    plus_x1 - plus_x0,
+                    OVERLAY_BTN_H,
+                    action,
+                    26.0,
+                    COLOR_BLACK,
+                );
+            }
+        }
     }
 
     fn draw_justified_line(
@@ -2594,6 +3399,9 @@ impl App {
         if let Screen::Reader(ref s) = self.screen {
             if let ReaderMenuState::Toc { scroll_px } = s.menu_state {
                 self.render_toc_panel(canvas, fonts, s, scroll_px);
+                if self.state.night_mode {
+                    canvas.invert_rows(y0, y1);
+                }
                 return;
             }
             if let Some(ref sel) = s.selection {
@@ -2625,6 +3433,9 @@ impl App {
                     );
                 }
             }
+        }
+        if self.state.night_mode {
+            canvas.invert_rows(y0, y1);
         }
     }
 
@@ -3090,7 +3901,11 @@ impl App {
             btn_y,
             CARD_AI_BTN_W,
             CARD_BTN_H,
-            if disable_left { COLOR_SOFT_BG } else { COLOR_WHITE },
+            if disable_left {
+                COLOR_SOFT_BG
+            } else {
+                COLOR_WHITE
+            },
         );
         canvas.draw_rect_border(
             left_x,
@@ -3098,7 +3913,11 @@ impl App {
             CARD_AI_BTN_W,
             CARD_BTN_H,
             2,
-            if disable_left { COLOR_LIGHT_GRAY } else { COLOR_BLACK },
+            if disable_left {
+                COLOR_LIGHT_GRAY
+            } else {
+                COLOR_BLACK
+            },
         );
         canvas.draw_text_centered_bold(
             fonts,
@@ -3108,7 +3927,11 @@ impl App {
             CARD_BTN_H,
             left_label,
             33.0,
-            if disable_left { COLOR_GRAY } else { COLOR_BLACK },
+            if disable_left {
+                COLOR_GRAY
+            } else {
+                COLOR_BLACK
+            },
         );
 
         canvas.fill_rect(close_x, btn_y, CARD_CLOSE_BTN_W, CARD_BTN_H, COLOR_WHITE);
@@ -3163,8 +3986,15 @@ impl App {
         let body_h = (body_bottom - body_top).max(120);
 
         enum DictRow {
-            Text { text: String, size: f32, bold: bool, color: u8 },
-            RootBanner { text: String },
+            Text {
+                text: String,
+                size: f32,
+                bold: bool,
+                color: u8,
+            },
+            RootBanner {
+                text: String,
+            },
             Spacer,
         }
 
@@ -3175,11 +4005,8 @@ impl App {
         let step = 46;
         for raw in &card.dict.lines {
             let is_pos = is_pos_header(raw);
-            let wrapped = wrap_paragraph_lines(
-                |s| fonts.measure_text_styled(s, size, is_pos),
-                raw,
-                body_w,
-            );
+            let wrapped =
+                wrap_paragraph_lines(|s| fonts.measure_text_styled(s, size, is_pos), raw, body_w);
             for line in wrapped {
                 rows.push((
                     DictRow::Text {
@@ -3245,7 +4072,12 @@ impl App {
                 // Only draw rows fully inside vertical clip bounds for crispness
                 if cy >= body_top - 4 && cy + *rh <= body_bottom + 4 {
                     match row {
-                        DictRow::Text { text, size, bold, color } => {
+                        DictRow::Text {
+                            text,
+                            size,
+                            bold,
+                            color,
+                        } => {
                             if *bold {
                                 canvas.draw_text_line_bold(fonts, body_x, cy, text, *size, *color);
                             } else {
@@ -3272,7 +4104,14 @@ impl App {
             cy += *rh;
         }
 
-        self.draw_scrollbar(canvas, rect, body_top, body_bottom, card.local_scroll, total_h);
+        self.draw_scrollbar(
+            canvas,
+            rect,
+            body_top,
+            body_bottom,
+            card.local_scroll,
+            total_h,
+        );
         self.draw_card_footer(canvas, fonts, rect, "AI 解释", false);
     }
 
@@ -3283,7 +4122,13 @@ impl App {
         rect: &CardRect,
         card: &WordCard,
     ) {
-        self.draw_card_frame(canvas, fonts, rect, &card.hit.word, Some("正在请求 DeepSeek AI 解释…"));
+        self.draw_card_frame(
+            canvas,
+            fonts,
+            rect,
+            &card.hit.word,
+            Some("正在请求 DeepSeek AI 解释…"),
+        );
         let div_y = rect.y + 132;
         canvas.draw_hline(rect.x + 24, div_y, rect.w - 48, 2, COLOR_LIGHT_GRAY);
         canvas.draw_text_centered(
@@ -3335,7 +4180,8 @@ impl App {
         let excerpt_size = 50.0;
         let excerpt_line_h = 52;
         let max_excerpt_lines = 10;
-        let excerpt_lines = wrap_rich_spans(fonts, &excerpt_spans, excerpt_size, (box_w - 40) as f32);
+        let excerpt_lines =
+            wrap_rich_spans(fonts, &excerpt_spans, excerpt_size, (box_w - 40) as f32);
         let show_excerpt_lines = excerpt_lines.len().min(max_excerpt_lines);
         let box_h = 34 + show_excerpt_lines as i32 * excerpt_line_h;
         canvas.fill_rect(box_x, box_y, box_w, box_h, COLOR_SOFT_BG);
@@ -3457,27 +4303,74 @@ impl App {
             self.top_bar_button_bounds();
 
         canvas.draw_rect_border(back_x0, btn_y, BACK_BTN_W, MENU_BTN_H, 3, COLOR_BLACK);
-        canvas.draw_text_centered(fonts, back_x0, btn_y, BACK_BTN_W, MENU_BTN_H, "‹ 书架", 30.0, COLOR_BLACK);
+        canvas.draw_text_centered(
+            fonts,
+            back_x0,
+            btn_y,
+            BACK_BTN_W,
+            MENU_BTN_H,
+            "‹ 书架",
+            30.0,
+            COLOR_BLACK,
+        );
 
         let toc_active = matches!(s.menu_state, ReaderMenuState::Toc { .. });
         if toc_active {
             canvas.fill_rect(toc_x0, btn_y, MENU_TAB_W, MENU_BTN_H, COLOR_BLACK);
-            canvas.draw_text_centered(fonts, toc_x0, btn_y, MENU_TAB_W, MENU_BTN_H, "目录", 30.0, COLOR_WHITE);
+            canvas.draw_text_centered(
+                fonts,
+                toc_x0,
+                btn_y,
+                MENU_TAB_W,
+                MENU_BTN_H,
+                "目录",
+                30.0,
+                COLOR_WHITE,
+            );
         } else {
             canvas.draw_rect_border(toc_x0, btn_y, MENU_TAB_W, MENU_BTN_H, 3, COLOR_BLACK);
-            canvas.draw_text_centered(fonts, toc_x0, btn_y, MENU_TAB_W, MENU_BTN_H, "目录", 30.0, COLOR_BLACK);
+            canvas.draw_text_centered(
+                fonts,
+                toc_x0,
+                btn_y,
+                MENU_TAB_W,
+                MENU_BTN_H,
+                "目录",
+                30.0,
+                COLOR_BLACK,
+            );
         }
 
         let set_active = matches!(
             s.menu_state,
-            ReaderMenuState::Settings | ReaderMenuState::CityPicker { .. }
+            ReaderMenuState::Settings
+                | ReaderMenuState::DisplaySettings
+                | ReaderMenuState::CityPicker { .. }
         );
         if set_active {
             canvas.fill_rect(set_x0, btn_y, MENU_TAB_W, MENU_BTN_H, COLOR_BLACK);
-            canvas.draw_text_centered(fonts, set_x0, btn_y, MENU_TAB_W, MENU_BTN_H, "设置", 30.0, COLOR_WHITE);
+            canvas.draw_text_centered(
+                fonts,
+                set_x0,
+                btn_y,
+                MENU_TAB_W,
+                MENU_BTN_H,
+                "···",
+                34.0,
+                COLOR_WHITE,
+            );
         } else {
             canvas.draw_rect_border(set_x0, btn_y, MENU_TAB_W, MENU_BTN_H, 3, COLOR_BLACK);
-            canvas.draw_text_centered(fonts, set_x0, btn_y, MENU_TAB_W, MENU_BTN_H, "设置", 30.0, COLOR_BLACK);
+            canvas.draw_text_centered(
+                fonts,
+                set_x0,
+                btn_y,
+                MENU_TAB_W,
+                MENU_BTN_H,
+                "···",
+                34.0,
+                COLOR_BLACK,
+            );
         }
 
         let time_str = device::format_hhmm(self.state.utc_offset_minutes);
@@ -3496,8 +4389,10 @@ impl App {
         canvas.draw_hline(0, TOP_BAR_H - 3, self.width, 3, COLOR_BLACK);
 
         match s.menu_state {
-            ReaderMenuState::Closed | ReaderMenuState::TopBar => {}
+            ReaderMenuState::Closed => {}
+            ReaderMenuState::TopBar => self.render_reader_quick_menu(canvas, fonts),
             ReaderMenuState::Settings => self.render_settings_dropdown(canvas, fonts),
+            ReaderMenuState::DisplaySettings => self.render_display_settings(canvas, fonts),
             ReaderMenuState::Toc { scroll_px } => {
                 self.render_toc_panel(canvas, fonts, s, scroll_px)
             }
@@ -3507,11 +4402,35 @@ impl App {
         }
     }
 
+    fn render_reader_quick_menu(&self, canvas: &mut Canvas, fonts: &FontSet) {
+        let w = 460;
+        let x = (self.width - w) / 2;
+        let y = TOP_BAR_H;
+        canvas.fill_rect(x, y, w, 150, COLOR_WHITE);
+        canvas.draw_rect_border(x, y, w, 150, 2, COLOR_BLACK);
+        canvas.draw_text_line(fonts, x + 28, y + 55, "亮度", 32.0, COLOR_BLACK);
+        canvas.draw_text_line(fonts, x + w - 150, y + 55, "打开 ›", 28.0, COLOR_DARK);
+        canvas.draw_hline(x + 20, y + 82, w - 40, 1, COLOR_LIGHT_GRAY);
+        canvas.draw_text_line(fonts, x + 28, y + 126, "夜间模式", 25.0, COLOR_GRAY);
+        canvas.draw_text_line(
+            fonts,
+            x + w - 150,
+            y + 126,
+            if self.state.night_mode {
+                "开启"
+            } else {
+                "关闭"
+            },
+            24.0,
+            COLOR_GRAY,
+        );
+    }
+
     fn city_picker_cell_rect(&self, idx_on_page: usize) -> CardRect {
         let grid_top = TOP_BAR_H + CITY_PICKER_HEADER_H + 14;
         let inner_w = self.width - MENU_SIDE_MARGIN * 2;
-        let cell_w = (inner_w - CITY_PICKER_GAP * (CITY_PICKER_COLS as i32 - 1))
-            / CITY_PICKER_COLS as i32;
+        let cell_w =
+            (inner_w - CITY_PICKER_GAP * (CITY_PICKER_COLS as i32 - 1)) / CITY_PICKER_COLS as i32;
         let col = (idx_on_page % CITY_PICKER_COLS) as i32;
         let row = (idx_on_page / CITY_PICKER_COLS) as i32;
         CardRect {
@@ -3718,10 +4637,7 @@ impl App {
             let abs_idx = start + local_idx;
             let rect = self.city_picker_cell_rect(local_idx);
             let (label, selected) = match province_idx {
-                None => (
-                    PROVINCES[abs_idx].name,
-                    cur_prov == Some(abs_idx),
-                ),
+                None => (PROVINCES[abs_idx].name, cur_prov == Some(abs_idx)),
                 Some(p) => {
                     let c = &PROVINCES[p].cities[abs_idx];
                     (c.name, c.name == self.screensaver_city)
@@ -3782,7 +4698,14 @@ impl App {
                 COLOR_BLACK,
             );
         } else {
-            canvas.draw_rect_border(MENU_SIDE_MARGIN, p_btn_y, p_btn_w, p_btn_h, 1, COLOR_LIGHT_GRAY);
+            canvas.draw_rect_border(
+                MENU_SIDE_MARGIN,
+                p_btn_y,
+                p_btn_w,
+                p_btn_h,
+                1,
+                COLOR_LIGHT_GRAY,
+            );
             canvas.draw_text_centered(
                 fonts,
                 MENU_SIDE_MARGIN,
@@ -3837,39 +4760,42 @@ impl App {
     }
 
     fn render_settings_dropdown(&self, canvas: &mut Canvas, fonts: &FontSet) {
+        if matches!(self.screen, Screen::Reader(_)) {
+            self.render_reader_settings(canvas, fonts);
+            return;
+        }
         let panel_y = TOP_BAR_H;
         canvas.fill_rect(0, panel_y, self.width, SETTINGS_DROPDOWN_H, COLOR_WHITE);
-        canvas.draw_hline(0, panel_y + SETTINGS_DROPDOWN_H - 4, self.width, 4, COLOR_BLACK);
+        canvas.draw_hline(
+            0,
+            panel_y + SETTINGS_DROPDOWN_H - 4,
+            self.width,
+            4,
+            COLOR_BLACK,
+        );
 
         let start_y = panel_y + 24;
 
-        // Row 0: 亮度 + interactive progress bar + +/- buttons
-        let bl_btn_y = start_y + (OVERLAY_ROW_H - OVERLAY_BTN_H) / 2;
-        canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, start_y + 32, "亮度", 32.0, COLOR_BLACK);
-        let bl_val = format!("{}", self.frontlight);
-        canvas.draw_text_line(fonts, MENU_SIDE_MARGIN + 84, start_y + 32, &bl_val, 30.0, COLOR_GRAY);
-
-        let bl_minus_x0 = 220;
-        canvas.fill_rect(bl_minus_x0, bl_btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, COLOR_SOFT_BG);
-        canvas.draw_rect_border(bl_minus_x0, bl_btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, 2, COLOR_BLACK);
-        canvas.draw_text_centered(fonts, bl_minus_x0, bl_btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, "-", 40.0, COLOR_BLACK);
-
-        let (bar_x0, bar_x1) = self.brightness_bar_bounds();
-        let bar_w = (bar_x1 - bar_x0).max(60);
-        let bar_y = start_y + (OVERLAY_ROW_H - BRIGHTNESS_BAR_H) / 2;
-        canvas.fill_rect(bar_x0, bar_y, bar_w, BRIGHTNESS_BAR_H, COLOR_SOFT_BG);
-        canvas.draw_rect_border(bar_x0, bar_y, bar_w, BRIGHTNESS_BAR_H, 2, COLOR_BLACK);
-        let fill_w = ((self.frontlight as f32 / device::FRONTLIGHT_MAX as f32) * bar_w as f32)
-            .round() as i32;
-        if fill_w > 0 {
-            canvas.fill_rect(bar_x0, bar_y, fill_w.min(bar_w), BRIGHTNESS_BAR_H, COLOR_BLACK);
-        }
+        // Row 0: link to the shared brightness and night mode panel.
+        canvas.draw_text_line(
+            fonts,
+            MENU_SIDE_MARGIN,
+            start_y + 32,
+            "亮度与夜间模式",
+            32.0,
+            COLOR_BLACK,
+        );
+        canvas.draw_text_line(
+            fonts,
+            self.width - MENU_SIDE_MARGIN - 160,
+            start_y + 32,
+            "打开 ›",
+            28.0,
+            COLOR_DARK,
+        );
 
         let (minus_x0, _minus_x1, val_x0, _val_x1, plus_x0, _plus_x1) =
             self.settings_row_control_bounds();
-        canvas.fill_rect(plus_x0, bl_btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, COLOR_SOFT_BG);
-        canvas.draw_rect_border(plus_x0, bl_btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, 2, COLOR_BLACK);
-        canvas.draw_text_centered(fonts, plus_x0, bl_btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, "+", 40.0, COLOR_BLACK);
 
         canvas.draw_hline(
             MENU_SIDE_MARGIN,
@@ -3885,7 +4811,10 @@ impl App {
             format!("{} 分钟", self.state.sleep_timeout_mins)
         };
         let rows: [(&str, String); 4] = [
-            ("字号", format!("{}", self.state.settings.font_size.round() as i32)),
+            (
+                "字号",
+                format!("{}", self.state.settings.font_size.round() as i32),
+            ),
             ("行距", format!("{:.2}", self.state.settings.line_height)),
             ("边距", format!("{}", self.state.settings.side_margin)),
             ("休眠", sleep_label),
@@ -3895,17 +4824,58 @@ impl App {
             let row_y = start_y + (idx as i32 + 1) * OVERLAY_ROW_H;
             let btn_y = row_y + (OVERLAY_ROW_H - OVERLAY_BTN_H) / 2;
 
-            canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, row_y + 32, label, 32.0, COLOR_BLACK);
+            canvas.draw_text_line(
+                fonts,
+                MENU_SIDE_MARGIN,
+                row_y + 32,
+                label,
+                32.0,
+                COLOR_BLACK,
+            );
 
             canvas.fill_rect(minus_x0, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, COLOR_SOFT_BG);
-            canvas.draw_rect_border(minus_x0, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, 2, COLOR_BLACK);
-            canvas.draw_text_centered(fonts, minus_x0, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, "-", 40.0, COLOR_BLACK);
+            canvas.draw_rect_border(
+                minus_x0,
+                btn_y,
+                OVERLAY_BTN_W,
+                OVERLAY_BTN_H,
+                2,
+                COLOR_BLACK,
+            );
+            canvas.draw_text_centered(
+                fonts,
+                minus_x0,
+                btn_y,
+                OVERLAY_BTN_W,
+                OVERLAY_BTN_H,
+                "-",
+                40.0,
+                COLOR_BLACK,
+            );
 
-            canvas.draw_text_centered(fonts, val_x0, btn_y, OVERLAY_VAL_W, OVERLAY_BTN_H, val, 32.0, COLOR_DARK);
+            canvas.draw_text_centered(
+                fonts,
+                val_x0,
+                btn_y,
+                OVERLAY_VAL_W,
+                OVERLAY_BTN_H,
+                val,
+                32.0,
+                COLOR_DARK,
+            );
 
             canvas.fill_rect(plus_x0, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, COLOR_SOFT_BG);
             canvas.draw_rect_border(plus_x0, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, 2, COLOR_BLACK);
-            canvas.draw_text_centered(fonts, plus_x0, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, "+", 40.0, COLOR_BLACK);
+            canvas.draw_text_centered(
+                fonts,
+                plus_x0,
+                btn_y,
+                OVERLAY_BTN_W,
+                OVERLAY_BTN_H,
+                "+",
+                40.0,
+                COLOR_BLACK,
+            );
         }
 
         // Row 5: 屏保地点
@@ -3940,7 +4910,14 @@ impl App {
             COLOR_DARK,
         );
         canvas.fill_rect(switch_x, city_btn_y, switch_w, OVERLAY_BTN_H, COLOR_SOFT_BG);
-        canvas.draw_rect_border(switch_x, city_btn_y, switch_w, OVERLAY_BTN_H, 2, COLOR_BLACK);
+        canvas.draw_rect_border(
+            switch_x,
+            city_btn_y,
+            switch_w,
+            OVERLAY_BTN_H,
+            2,
+            COLOR_BLACK,
+        );
         canvas.draw_text_centered(
             fonts,
             switch_x,
@@ -3950,6 +4927,403 @@ impl App {
             "切换",
             30.0,
             COLOR_BLACK,
+        );
+
+        let ssh_y = start_y + 6 * OVERLAY_ROW_H;
+        canvas.draw_hline(
+            MENU_SIDE_MARGIN,
+            ssh_y,
+            self.width - MENU_SIDE_MARGIN * 2,
+            1,
+            COLOR_LIGHT_GRAY,
+        );
+        canvas.draw_text_line(
+            fonts,
+            MENU_SIDE_MARGIN,
+            ssh_y + 32,
+            "SSH 服务",
+            32.0,
+            COLOR_BLACK,
+        );
+        let ssh_status = fonts.truncate_text(
+            &self.ssh_message,
+            23.0,
+            (switch_x - MENU_SIDE_MARGIN - 24) as f32,
+        );
+        canvas.draw_text_line(
+            fonts,
+            MENU_SIDE_MARGIN,
+            ssh_y + 68,
+            &ssh_status,
+            23.0,
+            if self.ssh_running {
+                COLOR_DARK
+            } else {
+                COLOR_GRAY
+            },
+        );
+        let ssh_btn_y = ssh_y + (OVERLAY_ROW_H - OVERLAY_BTN_H) / 2;
+        canvas.fill_rect(switch_x, ssh_btn_y, switch_w, OVERLAY_BTN_H, COLOR_SOFT_BG);
+        canvas.draw_rect_border(switch_x, ssh_btn_y, switch_w, OVERLAY_BTN_H, 2, COLOR_BLACK);
+        canvas.draw_text_centered(
+            fonts,
+            switch_x,
+            ssh_btn_y,
+            switch_w,
+            OVERLAY_BTN_H,
+            if self.ssh_enabled_requested {
+                "关闭"
+            } else {
+                "开启"
+            },
+            28.0,
+            COLOR_BLACK,
+        );
+
+        let pass_y = start_y + 7 * OVERLAY_ROW_H;
+        canvas.draw_hline(
+            MENU_SIDE_MARGIN,
+            pass_y,
+            self.width - MENU_SIDE_MARGIN * 2,
+            1,
+            COLOR_LIGHT_GRAY,
+        );
+        canvas.draw_text_line(
+            fonts,
+            MENU_SIDE_MARGIN,
+            pass_y + 32,
+            "独立密码",
+            32.0,
+            COLOR_BLACK,
+        );
+        let pass_label = if self.ssh_settings.has_password() {
+            "已设置"
+        } else {
+            "未设置"
+        };
+        canvas.draw_text_line(
+            fonts,
+            MENU_SIDE_MARGIN + 176,
+            pass_y + 32,
+            pass_label,
+            27.0,
+            COLOR_GRAY,
+        );
+        let pass_btn_y = pass_y + (OVERLAY_ROW_H - OVERLAY_BTN_H) / 2;
+        canvas.fill_rect(switch_x, pass_btn_y, switch_w, OVERLAY_BTN_H, COLOR_SOFT_BG);
+        canvas.draw_rect_border(
+            switch_x,
+            pass_btn_y,
+            switch_w,
+            OVERLAY_BTN_H,
+            2,
+            COLOR_BLACK,
+        );
+        canvas.draw_text_centered(
+            fonts,
+            switch_x,
+            pass_btn_y,
+            switch_w,
+            OVERLAY_BTN_H,
+            "设置",
+            28.0,
+            COLOR_BLACK,
+        );
+
+        let no_pass_y = start_y + 8 * OVERLAY_ROW_H;
+        canvas.draw_hline(
+            MENU_SIDE_MARGIN,
+            no_pass_y,
+            self.width - MENU_SIDE_MARGIN * 2,
+            1,
+            COLOR_LIGHT_GRAY,
+        );
+        canvas.draw_text_line(
+            fonts,
+            MENU_SIDE_MARGIN,
+            no_pass_y + 32,
+            "免密码登录",
+            32.0,
+            COLOR_BLACK,
+        );
+        canvas.draw_text_line(
+            fonts,
+            MENU_SIDE_MARGIN,
+            no_pass_y + 68,
+            "危险：同一网络中的任何人都可登录",
+            22.0,
+            COLOR_GRAY,
+        );
+        let no_pass_y_btn = no_pass_y + (OVERLAY_ROW_H - OVERLAY_BTN_H) / 2;
+        canvas.fill_rect(
+            switch_x,
+            no_pass_y_btn,
+            switch_w,
+            OVERLAY_BTN_H,
+            COLOR_SOFT_BG,
+        );
+        canvas.draw_rect_border(
+            switch_x,
+            no_pass_y_btn,
+            switch_w,
+            OVERLAY_BTN_H,
+            2,
+            COLOR_BLACK,
+        );
+        canvas.draw_text_centered(
+            fonts,
+            switch_x,
+            no_pass_y_btn,
+            switch_w,
+            OVERLAY_BTN_H,
+            if self.ssh_settings.allow_passwordless {
+                "开启"
+            } else {
+                "关闭"
+            },
+            28.0,
+            COLOR_BLACK,
+        );
+    }
+
+    fn render_reader_settings(&self, canvas: &mut Canvas, fonts: &FontSet) {
+        let y = TOP_BAR_H;
+        canvas.fill_rect(0, y, self.width, 520, COLOR_WHITE);
+        canvas.draw_text_line_bold(
+            fonts,
+            MENU_SIDE_MARGIN,
+            y + 58,
+            "阅读设置",
+            36.0,
+            COLOR_BLACK,
+        );
+        let (minus_x0, _, val_x0, _, plus_x0, _) = self.settings_row_control_bounds();
+        let rows = [
+            ("亮度与夜间模式", "打开 ›".to_string()),
+            (
+                "字号",
+                format!("{}", self.state.settings.font_size.round() as i32),
+            ),
+            ("行距", format!("{:.2}", self.state.settings.line_height)),
+            ("页边距", format!("{}", self.state.settings.side_margin)),
+        ];
+        for (idx, (label, value)) in rows.iter().enumerate() {
+            let ry = y + 104 + idx as i32 * OVERLAY_ROW_H;
+            canvas.draw_hline(
+                MENU_SIDE_MARGIN,
+                ry,
+                self.width - MENU_SIDE_MARGIN * 2,
+                1,
+                COLOR_LIGHT_GRAY,
+            );
+            canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, ry + 48, label, 30.0, COLOR_BLACK);
+            if idx == 0 {
+                canvas.draw_text_centered(
+                    fonts,
+                    self.width - MENU_SIDE_MARGIN - 190,
+                    ry + 14,
+                    190,
+                    OVERLAY_BTN_H,
+                    value,
+                    26.0,
+                    COLOR_DARK,
+                );
+            } else {
+                let btn_y = ry + 14;
+                for (bx, label) in [(minus_x0, "−"), (plus_x0, "+")] {
+                    canvas.fill_rect(bx, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, COLOR_SOFT_BG);
+                    canvas.draw_rect_border(
+                        bx,
+                        btn_y,
+                        OVERLAY_BTN_W,
+                        OVERLAY_BTN_H,
+                        2,
+                        COLOR_BLACK,
+                    );
+                    canvas.draw_text_centered(
+                        fonts,
+                        bx,
+                        btn_y,
+                        OVERLAY_BTN_W,
+                        OVERLAY_BTN_H,
+                        label,
+                        36.0,
+                        COLOR_BLACK,
+                    );
+                }
+                canvas.draw_text_centered(
+                    fonts,
+                    val_x0,
+                    btn_y,
+                    OVERLAY_VAL_W,
+                    OVERLAY_BTN_H,
+                    value,
+                    28.0,
+                    COLOR_DARK,
+                );
+            }
+        }
+    }
+
+    fn render_display_settings(&self, canvas: &mut Canvas, fonts: &FontSet) {
+        let y = TOP_BAR_H;
+        let h = 640;
+        canvas.fill_rect(0, y, self.width, h, COLOR_WHITE);
+        canvas.draw_text_line_bold(
+            fonts,
+            MENU_SIDE_MARGIN,
+            y + 56,
+            "亮度与夜间模式",
+            36.0,
+            COLOR_BLACK,
+        );
+        let (bar_x0, bar_x1) = self.brightness_bar_bounds();
+        let (minus_x0, _minus_x1) = (220, 220 + OVERLAY_BTN_W);
+        let plus_x0 = self.width - MENU_SIDE_MARGIN - OVERLAY_BTN_W;
+        let value_y = y + 132;
+        let btn_y = value_y - 18;
+        canvas.draw_text_line(
+            fonts,
+            MENU_SIDE_MARGIN,
+            value_y + 30,
+            "屏幕亮度",
+            30.0,
+            COLOR_BLACK,
+        );
+        let pct = self.frontlight as u32 * 100 / device::FRONTLIGHT_MAX.max(1) as u32;
+        canvas.draw_text_line(
+            fonts,
+            self.width - MENU_SIDE_MARGIN - 90,
+            value_y + 30,
+            &format!("{pct}%"),
+            28.0,
+            COLOR_DARK,
+        );
+        for (bx, label) in [(minus_x0, "−"), (plus_x0, "+")] {
+            canvas.fill_rect(bx, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, COLOR_SOFT_BG);
+            canvas.draw_rect_border(bx, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, 2, COLOR_BLACK);
+            canvas.draw_text_centered(
+                fonts,
+                bx,
+                btn_y,
+                OVERLAY_BTN_W,
+                OVERLAY_BTN_H,
+                label,
+                38.0,
+                COLOR_BLACK,
+            );
+        }
+        let bar_y = btn_y + 20;
+        let bar_w = (bar_x1 - bar_x0).max(60);
+        canvas.fill_rect(bar_x0, bar_y, bar_w, BRIGHTNESS_BAR_H, COLOR_SOFT_BG);
+        canvas.draw_rect_border(bar_x0, bar_y, bar_w, BRIGHTNESS_BAR_H, 2, COLOR_BLACK);
+        let fill_w = ((self.frontlight as f32 / device::FRONTLIGHT_MAX as f32) * bar_w as f32)
+            .round() as i32;
+        canvas.fill_rect(
+            bar_x0,
+            bar_y,
+            fill_w.clamp(0, bar_w),
+            BRIGHTNESS_BAR_H,
+            COLOR_BLACK,
+        );
+        let toggle_y = y + 290;
+        canvas.draw_hline(
+            MENU_SIDE_MARGIN,
+            toggle_y - 18,
+            self.width - MENU_SIDE_MARGIN * 2,
+            1,
+            COLOR_LIGHT_GRAY,
+        );
+        canvas.draw_text_line(
+            fonts,
+            MENU_SIDE_MARGIN,
+            toggle_y + 24,
+            "夜间模式",
+            32.0,
+            COLOR_BLACK,
+        );
+        let toggle_x = self.width - MENU_SIDE_MARGIN - 220;
+        canvas.fill_rect(toggle_x, toggle_y - 20, 220, 76, COLOR_SOFT_BG);
+        canvas.draw_rect_border(toggle_x, toggle_y - 20, 220, 76, 2, COLOR_BLACK);
+        canvas.draw_text_centered(
+            fonts,
+            toggle_x,
+            toggle_y - 20,
+            220,
+            76,
+            if self.state.night_mode {
+                "● 开启"
+            } else {
+                "○ 关闭"
+            },
+            28.0,
+            COLOR_BLACK,
+        );
+        if self.state.night_mode {
+            let night_label_y = y + 402;
+            canvas.draw_text_line(
+                fonts,
+                MENU_SIDE_MARGIN,
+                night_label_y,
+                "夜间亮度",
+                30.0,
+                COLOR_BLACK,
+            );
+            let night_pct =
+                self.state.night_brightness as u32 * 100 / device::FRONTLIGHT_MAX.max(1) as u32;
+            canvas.draw_text_line(
+                fonts,
+                self.width - MENU_SIDE_MARGIN - 90,
+                night_label_y,
+                &format!("{night_pct}%"),
+                28.0,
+                COLOR_DARK,
+            );
+            let night_btn_y = y + 414;
+            for (bx, label) in [(minus_x0, "−"), (plus_x0, "+")] {
+                canvas.fill_rect(bx, night_btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, COLOR_SOFT_BG);
+                canvas.draw_rect_border(
+                    bx,
+                    night_btn_y,
+                    OVERLAY_BTN_W,
+                    OVERLAY_BTN_H,
+                    2,
+                    COLOR_BLACK,
+                );
+                canvas.draw_text_centered(
+                    fonts,
+                    bx,
+                    night_btn_y,
+                    OVERLAY_BTN_W,
+                    OVERLAY_BTN_H,
+                    label,
+                    38.0,
+                    COLOR_BLACK,
+                );
+            }
+            let night_bar_y = y + 436;
+            canvas.fill_rect(bar_x0, night_bar_y, bar_w, BRIGHTNESS_BAR_H, COLOR_SOFT_BG);
+            canvas.draw_rect_border(bar_x0, night_bar_y, bar_w, BRIGHTNESS_BAR_H, 2, COLOR_BLACK);
+            let night_fill = ((self.state.night_brightness as f32 / device::FRONTLIGHT_MAX as f32)
+                * bar_w as f32)
+                .round() as i32;
+            canvas.fill_rect(
+                bar_x0,
+                night_bar_y,
+                night_fill.clamp(0, bar_w),
+                BRIGHTNESS_BAR_H,
+                COLOR_BLACK,
+            );
+        }
+        canvas.draw_text_centered(
+            fonts,
+            self.width / 2 - 160,
+            y + 540,
+            320,
+            70,
+            "完成",
+            30.0,
+            COLOR_DARK,
         );
     }
 
@@ -3974,9 +5348,8 @@ impl App {
         let scroll_px = scroll_px.clamp(0, max_px);
         let active_idx = Self::active_toc_index(s);
 
-        let right_edge = self.width
-            - MENU_SIDE_MARGIN
-            - if max_px > 0 { TOC_SCROLLBAR_W } else { 0 };
+        let right_edge =
+            self.width - MENU_SIDE_MARGIN - if max_px > 0 { TOC_SCROLLBAR_W } else { 0 };
         let has_tree = s
             .book
             .toc
@@ -4121,7 +5494,9 @@ mod tests {
         };
         let paragraphs: Vec<Paragraph> = (0..18)
             .map(|i| Paragraph {
-                text: format!("Line {i}: Reading on Kindle Oasis should feel effortless and crisp."),
+                text: format!(
+                    "Line {i}: Reading on Kindle Oasis should feel effortless and crisp."
+                ),
                 is_heading: i == 0,
                 heading_level: if i == 0 { 1 } else { 0 },
                 anchors: Vec::new(),
@@ -4349,18 +5724,30 @@ mod tests {
         );
         assert!(matches!(
             app.screen,
-            Screen::Reader(ReaderSession { menu_state: ReaderMenuState::TopBar, .. })
+            Screen::Reader(ReaderSession {
+                menu_state: ReaderMenuState::TopBar,
+                ..
+            })
         ));
 
         // Open Settings dropdown via [ 设置 ] tab
         let (_, (toc_x0, toc_x1), (set_x0, set_x1)) = app.top_bar_button_bounds();
         assert_eq!(
-            app.handle_event(InputEvent::Tap { x: (set_x0 + set_x1) / 2, y: 60 }, None),
+            app.handle_event(
+                InputEvent::Tap {
+                    x: (set_x0 + set_x1) / 2,
+                    y: 60
+                },
+                None
+            ),
             UpdateResult::Redraw { flashing: false }
         );
         assert!(matches!(
             app.screen,
-            Screen::Reader(ReaderSession { menu_state: ReaderMenuState::Settings, .. })
+            Screen::Reader(ReaderSession {
+                menu_state: ReaderMenuState::Settings,
+                ..
+            })
         ));
 
         // Tap brightness bar midpoint -> ~12
@@ -4394,12 +5781,21 @@ mod tests {
 
         // Tap [ 目录 ] tab -> opens TOC panel
         assert_eq!(
-            app.handle_event(InputEvent::Tap { x: (toc_x0 + toc_x1) / 2, y: 60 }, None),
+            app.handle_event(
+                InputEvent::Tap {
+                    x: (toc_x0 + toc_x1) / 2,
+                    y: 60
+                },
+                None
+            ),
             UpdateResult::Redraw { flashing: false }
         );
         assert!(matches!(
             app.screen,
-            Screen::Reader(ReaderSession { menu_state: ReaderMenuState::Toc { .. }, .. })
+            Screen::Reader(ReaderSession {
+                menu_state: ReaderMenuState::Toc { .. },
+                ..
+            })
         ));
 
         // Tap below TOC panel -> closes menu
@@ -4409,7 +5805,10 @@ mod tests {
         );
         assert!(matches!(
             app.screen,
-            Screen::Reader(ReaderSession { menu_state: ReaderMenuState::Closed, .. })
+            Screen::Reader(ReaderSession {
+                menu_state: ReaderMenuState::Closed,
+                ..
+            })
         ));
 
         // Re-open TopBar and tap [ ‹ 书架 ]
@@ -4716,7 +6115,10 @@ mod tests {
         );
         if let Screen::Reader(ref s) = app.screen {
             let sel = s.selection.as_ref().unwrap();
-            assert_eq!(sel.phase, SelectionPhase::ResultCard(PassageAiKind::Translate));
+            assert_eq!(
+                sel.phase,
+                SelectionPhase::ResultCard(PassageAiKind::Translate)
+            );
             assert!(sel.translate_cached);
         }
 
@@ -4735,7 +6137,10 @@ mod tests {
         );
         if let Screen::Reader(ref s) = app.screen {
             let sel = s.selection.as_ref().unwrap();
-            assert_eq!(sel.phase, SelectionPhase::ResultCard(PassageAiKind::Explain));
+            assert_eq!(
+                sel.phase,
+                SelectionPhase::ResultCard(PassageAiKind::Explain)
+            );
             assert!(sel.explain_cached);
         }
 
@@ -4815,14 +6220,24 @@ mod tests {
             app.screen = Screen::Reader(s);
             let mut canvas = Canvas::new(1264, 1680);
             app.render(&mut canvas, &fonts);
-            write_gray_png(&out_dir.join("step3_action_bar.png"), 1264, 1680, &canvas.pixels);
+            write_gray_png(
+                &out_dir.join("step3_action_bar.png"),
+                1264,
+                1680,
+                &canvas.pixels,
+            );
 
             if let Screen::Reader(ref mut s) = app.screen {
                 s.selection.as_mut().unwrap().phase =
                     SelectionPhase::ResultCard(PassageAiKind::Explain);
             }
             app.render(&mut canvas, &fonts);
-            write_gray_png(&out_dir.join("step3_passage_explain.png"), 1264, 1680, &canvas.pixels);
+            write_gray_png(
+                &out_dir.join("step3_passage_explain.png"),
+                1264,
+                1680,
+                &canvas.pixels,
+            );
         }
     }
 
@@ -4864,7 +6279,10 @@ mod tests {
             },
         ];
         // Attach anchors to distinct paragraphs spanning multiple pages.
-        assert!(sess.pages.len() >= 2, "mock session should span at least 2 pages");
+        assert!(
+            sess.pages.len() >= 2,
+            "mock session should span at least 2 pages"
+        );
         let p1_idx = sess.pages[1].first_para_idx;
         let last_idx = sess.paragraphs.len() - 1;
         sess.paragraphs[0].anchors = vec!["a0".to_string()];
@@ -4879,11 +6297,20 @@ mod tests {
         // Open TOC -> auto-expands "Part 1" (idx 1) and highlights "Section 1.2" (idx 3).
         let (_, (toc_x0, toc_x1), _) = app.top_bar_button_bounds();
         assert_eq!(
-            app.handle_event(InputEvent::Tap { x: (toc_x0 + toc_x1) / 2, y: 60 }, None),
+            app.handle_event(
+                InputEvent::Tap {
+                    x: (toc_x0 + toc_x1) / 2,
+                    y: 60
+                },
+                None
+            ),
             UpdateResult::Redraw { flashing: false }
         );
         if let Screen::Reader(ref s) = app.screen {
-            assert!(matches!(s.menu_state, ReaderMenuState::Toc { scroll_px: 0 }));
+            assert!(matches!(
+                s.menu_state,
+                ReaderMenuState::Toc { scroll_px: 0 }
+            ));
             assert_eq!(App::active_toc_index(s), 3);
             assert!(s.toc_expanded.contains(&1));
             assert!(!App::toc_has_children(&s.book.toc, 0));
@@ -4900,7 +6327,13 @@ mod tests {
         // Tap triangle of "Part 1" (row 1, left of title tx) -> collapses without jumping!
         let row1_y = TOP_BAR_H + 12 + TOC_ROW_H + TOC_ROW_H / 2;
         assert!(matches!(
-            app.handle_event(InputEvent::Tap { x: MENU_SIDE_MARGIN + 30, y: row1_y }, None),
+            app.handle_event(
+                InputEvent::Tap {
+                    x: MENU_SIDE_MARGIN + 30,
+                    y: row1_y
+                },
+                None
+            ),
             UpdateResult::RedrawRegion { .. }
         ));
         if let Screen::Reader(ref s) = app.screen {
@@ -4916,7 +6349,13 @@ mod tests {
 
         // Tap triangle of "Part 1" again -> expands again without jumping!
         assert!(matches!(
-            app.handle_event(InputEvent::Tap { x: MENU_SIDE_MARGIN + 30, y: row1_y }, None),
+            app.handle_event(
+                InputEvent::Tap {
+                    x: MENU_SIDE_MARGIN + 30,
+                    y: row1_y
+                },
+                None
+            ),
             UpdateResult::RedrawRegion { .. }
         ));
         if let Screen::Reader(ref s) = app.screen {
@@ -4927,7 +6366,13 @@ mod tests {
         // Tap title text of "Cover" (row 0, right of triangle column) -> jumps to anchor page 0 & closes TOC.
         let row0_y = TOP_BAR_H + 12 + TOC_ROW_H / 2;
         assert_eq!(
-            app.handle_event(InputEvent::Tap { x: MENU_SIDE_MARGIN + 220, y: row0_y }, None),
+            app.handle_event(
+                InputEvent::Tap {
+                    x: MENU_SIDE_MARGIN + 220,
+                    y: row0_y
+                },
+                None
+            ),
             UpdateResult::Redraw { flashing: true }
         );
         if let Screen::Reader(ref s) = app.screen {
@@ -4939,7 +6384,13 @@ mod tests {
         if let Screen::Reader(ref mut s) = app.screen {
             s.menu_state = ReaderMenuState::TopBar;
         }
-        app.handle_event(InputEvent::Tap { x: (toc_x0 + toc_x1) / 2, y: 60 }, None);
+        app.handle_event(
+            InputEvent::Tap {
+                x: (toc_x0 + toc_x1) / 2,
+                y: 60,
+            },
+            None,
+        );
         if let Screen::Reader(ref s) = app.screen {
             assert!(s.toc_expanded.is_empty());
             assert_eq!(
@@ -5117,7 +6568,10 @@ mod tests {
         ));
         if let Screen::Reader(ref s) = app.screen {
             assert!(!s.toc_expanded.contains(&0));
-            assert!(matches!(s.menu_state, ReaderMenuState::Toc { scroll_px: 0 }));
+            assert!(matches!(
+                s.menu_state,
+                ReaderMenuState::Toc { scroll_px: 0 }
+            ));
         }
     }
 
@@ -5366,7 +6820,8 @@ mod tests {
         );
         if let Screen::Reader(ref s) = app.screen {
             let c = s.word_card.as_ref().unwrap();
-            let expected = (((local_body_h / 2) as f32 / local_body_h as f32) * 2000.0).round() as i32;
+            let expected =
+                (((local_body_h / 2) as f32 / local_body_h as f32) * 2000.0).round() as i32;
             assert_eq!(c.local_scroll, expected);
         }
 

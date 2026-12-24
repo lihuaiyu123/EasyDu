@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-KINDLE_HOST="${KINDLE_HOST:-192.168.0.102}"
+KINDLE_HOST="${KINDLE_HOST:-192.168.0.101}"
 KINDLE_PORT="${KINDLE_PORT:-2222}"
 BIN_PATH="target/armv7-unknown-linux-musleabi/release/easydu"
 PKG_TAR="/tmp/easydu_pkg.tar"

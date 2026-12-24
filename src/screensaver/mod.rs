@@ -145,7 +145,11 @@ fn load_thought_library(primary: &Path, fallback: &Path) -> Vec<ThoughtItem> {
                 .filter(|it| !it.id.is_empty() && !it.zh.is_empty() && seen.insert(it.id.clone()))
                 .collect();
             if !items.is_empty() {
-                eprintln!("[easydu] loaded {} thought(s) from {}", items.len(), path.display());
+                eprintln!(
+                    "[easydu] loaded {} thought(s) from {}",
+                    items.len(),
+                    path.display()
+                );
                 return items;
             }
         }
@@ -223,9 +227,7 @@ impl ThoughtDeck {
         if !added.is_empty() {
             remaining.extend(shuffled_ids(&added, None, &mut rng));
         }
-        let current = raw_hist
-            .current
-            .filter(|id| valid.contains(id.as_str()));
+        let current = raw_hist.current.filter(|id| valid.contains(id.as_str()));
 
         let history = ThoughtHistory {
             version: 1,
@@ -446,9 +448,9 @@ impl ScreensaverManager {
         } else {
             None
         };
-        let warning = snap.and_then(|s| s.warning.as_ref()).filter(|w| {
-            w.day == Some(cal.day) && w.expires > now
-        });
+        let warning = snap
+            .and_then(|s| s.warning.as_ref())
+            .filter(|w| w.day == Some(cal.day) && w.expires > now);
         let battery = device::read_battery_percent();
         let model = RenderModel {
             now,
@@ -504,16 +506,6 @@ impl ScreensaverManager {
         self.draw_current(canvas, fonts, fb, Some(&next))?;
         self.schedule_daily_alarm();
         Ok(())
-    }
-
-    pub fn on_ready_to_suspend(
-        &mut self,
-        canvas: &mut Canvas,
-        fonts: &FontSet,
-        fb: &mut Framebuffer,
-    ) -> Result<(), String> {
-        let cur = self.thoughts.current().cloned();
-        self.draw_current(canvas, fonts, fb, cur.as_ref())
     }
 
     /// Silent RTC wakeup cycle: keep frontlight off, briefly enable Wi-Fi if needed,
