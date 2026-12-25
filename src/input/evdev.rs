@@ -30,9 +30,54 @@ pub enum InputEvent {
     KeyNextPage,
 }
 
+/// Release classification thresholds (px / ms).
+pub(crate) const SWIPE_MIN_PX: i32 = 80;
+pub(crate) const VSWIPE_MIN_PX: i32 = 50;
+pub(crate) const LONG_PRESS_MAX_MOVE_PX: i32 = 40;
+pub(crate) const LONG_PRESS_MIN_MS: u128 = 450;
+/// A tap must stay near its press point; drift beyond this is a
+/// dead zone (no event) instead of a tap at the release point.
+pub(crate) const TAP_MAX_MOVE_PX: i32 = 24;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReleaseKind {
+    Tap,
+    LongPress,
+    SwipeLeft,
+    SwipeRight,
+    SwipeUp,
+    SwipeDown,
+    None,
+}
+
+pub(crate) fn classify_release(dx: i32, dy: i32, held_ms: u128) -> ReleaseKind {
+    if dx.abs() >= SWIPE_MIN_PX && dx.abs() > dy.abs() {
+        if dx < 0 {
+            ReleaseKind::SwipeLeft
+        } else {
+            ReleaseKind::SwipeRight
+        }
+    } else if dy.abs() >= VSWIPE_MIN_PX && dy.abs() > dx.abs() {
+        if dy < 0 {
+            ReleaseKind::SwipeUp
+        } else {
+            ReleaseKind::SwipeDown
+        }
+    } else if held_ms >= LONG_PRESS_MIN_MS
+        && dx.abs() < LONG_PRESS_MAX_MOVE_PX
+        && dy.abs() < LONG_PRESS_MAX_MOVE_PX
+    {
+        ReleaseKind::LongPress
+    } else if dx.abs() <= TAP_MAX_MOVE_PX && dy.abs() <= TAP_MAX_MOVE_PX {
+        ReleaseKind::Tap
+    } else {
+        ReleaseKind::None
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::InputEvent;
+    use super::{classify_release, InputEvent, ReleaseKind, LONG_PRESS_MAX_MOVE_PX};
     use std::collections::VecDeque;
     use std::ffi::CStr;
     use std::fs::{File, OpenOptions};
@@ -55,9 +100,6 @@ mod platform {
     const ABS_MT_TRACKING_ID: u16 = 0x39;
 
     const MAX_SLOTS: usize = 10;
-    const SWIPE_MIN_PX: i32 = 80;
-    const VSWIPE_MIN_PX: i32 = 50;
-    const LONG_PRESS_MAX_MOVE_PX: i32 = 40;
     const LONG_PRESS_MIN_DURATION: Duration = Duration::from_millis(450);
     const HOLD_MOVE_MIN_PX: i32 = 12;
     const HOLD_MOVE_THROTTLE: Duration = Duration::from_millis(40);
@@ -719,26 +761,30 @@ mod platform {
                             held.as_millis()
                         );
 
-                        if dx.abs() >= SWIPE_MIN_PX && dx.abs() > dy.abs() {
-                            if dx < 0 {
-                                self.pending_events.push_back(InputEvent::SwipeLeft);
-                            } else {
-                                self.pending_events.push_back(InputEvent::SwipeRight);
+                        // Tap/LongPress report the press point,
+                        // not the release point; drifted releases
+                        // in the dead zone emit nothing.
+                        match classify_release(dx, dy, held.as_millis()) {
+                            ReleaseKind::SwipeLeft => {
+                                self.pending_events.push_back(InputEvent::SwipeLeft)
                             }
-                        } else if dy.abs() >= VSWIPE_MIN_PX && dy.abs() > dx.abs() {
-                            if dy < 0 {
-                                self.pending_events.push_back(InputEvent::SwipeUp);
-                            } else {
-                                self.pending_events.push_back(InputEvent::SwipeDown);
+                            ReleaseKind::SwipeRight => {
+                                self.pending_events.push_back(InputEvent::SwipeRight)
                             }
-                        } else if held >= LONG_PRESS_MIN_DURATION
-                            && dx.abs() < LONG_PRESS_MAX_MOVE_PX
-                            && dy.abs() < LONG_PRESS_MAX_MOVE_PX
-                        {
-                            self.pending_events
-                                .push_back(InputEvent::LongPress { x: start_x, y: start_y });
-                        } else {
-                            self.pending_events.push_back(InputEvent::Tap { x, y });
+                            ReleaseKind::SwipeUp => {
+                                self.pending_events.push_back(InputEvent::SwipeUp)
+                            }
+                            ReleaseKind::SwipeDown => {
+                                self.pending_events.push_back(InputEvent::SwipeDown)
+                            }
+                            ReleaseKind::LongPress => self.pending_events.push_back(
+                                InputEvent::LongPress { x: start_x, y: start_y },
+                            ),
+                            ReleaseKind::Tap => self.pending_events.push_back(InputEvent::Tap {
+                                x: start_x,
+                                y: start_y,
+                            }),
+                            ReleaseKind::None => {}
                         }
                     }
                     if suppress_other_slots {
@@ -796,3 +842,27 @@ mod platform {
 }
 
 pub use platform::EvdevInput;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_classification_tap_dead_zone_and_swipes() {
+        assert_eq!(classify_release(0, 0, 100), ReleaseKind::Tap);
+        assert_eq!(classify_release(24, -24, 100), ReleaseKind::Tap);
+        // Drifted release: dead zone, not a tap.
+        assert_eq!(classify_release(25, 0, 100), ReleaseKind::None);
+        assert_eq!(classify_release(60, 40, 100), ReleaseKind::None);
+        assert_eq!(classify_release(0, 49, 100), ReleaseKind::None);
+        // Long press and swipes keep their meaning.
+        assert_eq!(classify_release(10, 10, 500), ReleaseKind::LongPress);
+        assert_eq!(classify_release(10, 10, 449), ReleaseKind::Tap);
+        assert_eq!(classify_release(-90, 10, 100), ReleaseKind::SwipeLeft);
+        assert_eq!(classify_release(90, 10, 100), ReleaseKind::SwipeRight);
+        assert_eq!(classify_release(10, -60, 100), ReleaseKind::SwipeUp);
+        assert_eq!(classify_release(10, 60, 100), ReleaseKind::SwipeDown);
+        // Held long but moved too far for long-press: dead zone.
+        assert_eq!(classify_release(45, 0, 900), ReleaseKind::None);
+    }
+}

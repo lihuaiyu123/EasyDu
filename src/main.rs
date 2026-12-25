@@ -17,16 +17,17 @@ use ai::client::{
 };
 use ai::config::{AiConfig, DEFAULT_CONFIG_PATH};
 use app::{AiRequestKind, App, UpdateResult};
+use display::fbink::RefreshMode;
 use device::PowerEvent;
 use dict::DictEngine;
 use display::canvas::{Canvas, FontSet};
 use display::fbink::Framebuffer;
-use epub::scan_books;
+use epub::{scan_books_cached, DEFAULT_LIBRARY_INDEX_PATH};
 use input::evdev::EvdevInput;
 use screensaver::ScreensaverManager;
 use ssh::{SshService, SSH_PORT};
 use state::{AppState, DEFAULT_STATE_PATH};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const LATIN_FONTS: &[&str] = &[
@@ -58,34 +59,49 @@ const LATIN_ITALIC_FONTS: &[&str] = &[
 
 const BOOK_DIRS: &[&str] = &["/mnt/us/documents/books", "/mnt/us/documents"];
 
+/// M11: transient draw/input errors in the main loop are logged and the
+/// loop carries on; only this many failures in a row (with no success in
+/// between) are treated as fatal, so one hiccup cannot kill the reader
+/// but a genuinely dead framebuffer/input device still exits.
+const MAX_CONSECUTIVE_LOOP_ERRORS: u32 = 10;
+
+/// Record a main-loop draw result. Returns true when the caller should
+/// give up (too many consecutive failures); a success resets the count.
+fn draw_failed(result: Result<(), String>, consecutive_errors: &mut u32) -> bool {
+    match result {
+        Ok(()) => {
+            *consecutive_errors = 0;
+            false
+        }
+        Err(error) => {
+            *consecutive_errors += 1;
+            eprintln!(
+                "[easydu] draw failed ({consecutive_errors}/{MAX_CONSECUTIVE_LOOP_ERRORS} \
+                 consecutive): {error}"
+            );
+            *consecutive_errors >= MAX_CONSECUTIVE_LOOP_ERRORS
+        }
+    }
+}
+
 fn run() -> Result<(), String> {
+    let t_start = Instant::now();
+    let mut t_stage = Instant::now();
+    let mut log_stage = |name: &str| {
+        eprintln!(
+            "[easydu] startup {name}: {}ms (total {}ms)",
+            t_stage.elapsed().as_millis(),
+            t_start.elapsed().as_millis()
+        );
+        t_stage = Instant::now();
+    };
     let mut fb = Framebuffer::open()?;
     let width = fb.width();
     let height = fb.height();
-    eprintln!("[easydu] framebuffer ready: {width}x{height}");
-
-    let splash = image::load_from_memory(include_bytes!("../assets/easydu-splash.png"))
-        .map_err(|e| format!("启动图读取失败：{e}"))?
-        .to_luma8();
-    let scale = (width as f32 / splash.width() as f32).min(height as f32 / splash.height() as f32);
-    let splash_w = ((splash.width() as f32 * scale).round() as usize).max(1);
-    let splash_h = ((splash.height() as f32 * scale).round() as usize).max(1);
-    let resized = image::imageops::resize(
-        &splash,
-        splash_w as u32,
-        splash_h as u32,
-        image::imageops::FilterType::Lanczos3,
+    eprintln!(
+        "[easydu] framebuffer ready: {width}x{height} ({}ms)",
+        t_start.elapsed().as_millis()
     );
-    let mut splash_pixels = vec![0u8; width * height];
-    let left = (width - splash_w) / 2;
-    let top = (height - splash_h) / 2;
-    for sy in 0..splash_h {
-        let dst = (top + sy) * width + left;
-        for sx in 0..splash_w {
-            splash_pixels[dst + sx] = resized.get_pixel(sx as u32, sy as u32)[0];
-        }
-    }
-    fb.draw_y8(&splash_pixels, width, height, true)?;
 
     let fonts = FontSet::from_system_paths_full(
         LATIN_FONTS,
@@ -94,17 +110,21 @@ fn run() -> Result<(), String> {
         CJK_BOLD_FONTS,
         LATIN_ITALIC_FONTS,
     )?;
+    log_stage("fonts");
     let mut input = EvdevInput::open(width as i32, height as i32)?;
+    log_stage("input");
 
     let state_path = PathBuf::from(DEFAULT_STATE_PATH);
     let state = AppState::load(&state_path);
-    let books = scan_books(BOOK_DIRS);
+    let books = scan_books_cached(BOOK_DIRS, Some(Path::new(DEFAULT_LIBRARY_INDEX_PATH)));
     eprintln!("[easydu] scanned {} EPUB book(s)", books.len());
+    log_stage("state+scan_books");
 
     let dict = DictEngine::open_default();
     let ai_config = AiConfig::load(&PathBuf::from(DEFAULT_CONFIG_PATH));
     let ai_cache_path = PathBuf::from(DEFAULT_CACHE_PATH);
     let ai_cache = AiCache::load(&ai_cache_path);
+    log_stage("dict-register+ai-config");
 
     let mut canvas = Canvas::new(width, height);
     let mut app = App::new(
@@ -121,9 +141,9 @@ fn run() -> Result<(), String> {
 
     let mut screensaver = ScreensaverManager::load_default();
     app.set_screensaver_city_label(screensaver.current_city());
-    screensaver.maybe_start_awake_update();
 
     let power_rx = device::spawn_power_monitor();
+    let mut last_weather_check = Instant::now();
     let mut last_activity = Instant::now();
     let mut last_screensaver_timeout_reset = Instant::now();
     let mut in_screensaver = false;
@@ -131,13 +151,54 @@ fn run() -> Result<(), String> {
     let mut sleep_triggered_at: Option<Instant> = None;
     let mut ssh_service: Option<SshService> = None;
 
-    // Initial full flashing draw
+    log_stage("app+screensaver-load");
+    // Initial bookshelf draw: GC16 partial clears the native UI
+    // underneath (any-to-any) without a black flash. Cover decode
+    // was deferred for this first frame; enable it now, idle-time
+    // warming fills covers in one by one.
     app.render(&mut canvas, &fonts);
-    fb.draw_y8(&canvas.pixels, width, height, true)?;
+    log_stage("first-render");
+    fb.draw_y8_mode(&canvas.pixels, width, height, RefreshMode::Gc16Partial)?;
+    app.defer_cover_decode = false;
+    log_stage("first-draw");
+    // Weather update only after the bookshelf is on screen.
+    screensaver.maybe_start_awake_update();
 
+    let mut consecutive_input_errors: u32 = 0;
+    let mut consecutive_draw_errors: u32 = 0;
     loop {
-        let ev_opt = input.next_event_timeout(Duration::from_millis(500))?;
+        // M11: a transient input error (e.g. EINTR, a device hiccup) is
+        // logged and treated as "no event this round" so power/screensaver
+        // handling still runs; only repeated consecutive failures exit.
+        let ev_opt = match input.next_event_timeout(Duration::from_millis(500)) {
+            Ok(ev) => {
+                consecutive_input_errors = 0;
+                ev
+            }
+            Err(error) => {
+                consecutive_input_errors += 1;
+                eprintln!(
+                    "[easydu] input failed ({consecutive_input_errors}/\
+                     {MAX_CONSECUTIVE_LOOP_ERRORS} consecutive): {error}"
+                );
+                if consecutive_input_errors >= MAX_CONSECUTIVE_LOOP_ERRORS {
+                    return Err(format!(
+                        "input failed {consecutive_input_errors} times in a row: {error}"
+                    ));
+                }
+                // The error may return immediately; do not busy-spin.
+                std::thread::sleep(Duration::from_millis(100));
+                None
+            }
+        };
         screensaver.poll_background_weather();
+        // Periodic awake weather check: enables the failure
+        // backoff retry (and the daily update if the app was
+        // already running before update time). Cheap when not due.
+        if !in_screensaver && last_weather_check.elapsed() >= Duration::from_secs(60) {
+            last_weather_check = Instant::now();
+            screensaver.maybe_start_awake_update();
+        }
 
         while let Ok(pev) = power_rx.try_recv() {
             match pev {
@@ -171,12 +232,15 @@ fn run() -> Result<(), String> {
                         last_screensaver_timeout_reset = Instant::now();
                         input.drain_stale();
                         if let Some(level) = saved_frontlight.take() {
-                            device::set_frontlight(level);
-                            app.frontlight = level;
+                            app.restore_frontlight(level);
                         }
-                        screensaver.maybe_start_awake_update();
-                        app.render(&mut canvas, &fonts);
-                        fb.draw_y8(&canvas.pixels, width, height, true)?;
+                                            app.render(&mut canvas, &fonts);
+                        if draw_failed(
+                            fb.draw_y8(&canvas.pixels, width, height, true),
+                            &mut consecutive_draw_errors,
+                        ) {
+                            return Err("framebuffer draw failed repeatedly".into());
+                        }
                     }
                 }
             }
@@ -203,7 +267,33 @@ fn run() -> Result<(), String> {
             }
         }
 
+        // SSH thread health: if it died on its own, sync the UI
+        // state instead of showing "running" forever.
+        if !in_screensaver
+            && ssh_service
+                .as_ref()
+                .is_some_and(|service| !service.is_running())
+        {
+            if let Some(mut dead) = ssh_service.take() {
+                dead.stop();
+            }
+            app.ssh_enabled_requested = false;
+            app.set_ssh_runtime(false, "服务已停止（线程退出）".into());
+            eprintln!("[easydu] SSH service thread exited; UI state synced");
+            app.render(&mut canvas, &fonts);
+            if draw_failed(
+                fb.draw_y8(&canvas.pixels, width, height, false),
+                &mut consecutive_draw_errors,
+            ) {
+                return Err("framebuffer draw failed repeatedly".into());
+            }
+        }
+
         let Some(ev) = ev_opt else {
+            if !in_screensaver && app.warm_next_visible_cover() {
+                app.render(&mut canvas, &fonts);
+                let _ = fb.draw_y8(&canvas.pixels, width, height, false);
+            }
             continue;
         };
         if in_screensaver {
@@ -216,26 +306,51 @@ fn run() -> Result<(), String> {
             UpdateResult::None => {}
             UpdateResult::Redraw { flashing } => {
                 app.render(&mut canvas, &fonts);
-                fb.draw_y8(&canvas.pixels, width, height, flashing)?;
+                if draw_failed(
+                    fb.draw_y8(&canvas.pixels, width, height, flashing),
+                    &mut consecutive_draw_errors,
+                ) {
+                    return Err("framebuffer draw failed repeatedly".into());
+                }
+            }
+            UpdateResult::RedrawMode { mode } => {
+                app.render(&mut canvas, &fonts);
+                if draw_failed(
+                    fb.draw_y8_mode(&canvas.pixels, width, height, mode),
+                    &mut consecutive_draw_errors,
+                ) {
+                    return Err("framebuffer draw failed repeatedly".into());
+                }
             }
             UpdateResult::RedrawRegion {
                 top_y,
                 height: reg_h,
+                mode,
             } => {
-                app.render_reader_band(&mut canvas, &fonts, top_y, reg_h);
-                fb.draw_y8_region(&canvas.pixels, width, height, top_y, reg_h, false)?;
-            }
-            UpdateResult::RedrawRegionFast {
-                top_y,
-                height: reg_h,
-            } => {
-                app.render_reader_band(&mut canvas, &fonts, top_y, reg_h);
-                fb.draw_y8_region_fast(&canvas.pixels, width, height, top_y, reg_h)?;
+                // Non-AUTO bands render the full frame, then
+                // refresh only the band; AUTO reader bands render
+                // just the band.
+                if mode == RefreshMode::Auto {
+                    app.render_reader_band(&mut canvas, &fonts, top_y, reg_h);
+                } else {
+                    app.render(&mut canvas, &fonts);
+                }
+                if draw_failed(
+                    fb.draw_y8_region_mode(&canvas.pixels, width, height, top_y, reg_h, mode),
+                    &mut consecutive_draw_errors,
+                ) {
+                    return Err("framebuffer draw failed repeatedly".into());
+                }
             }
             UpdateResult::FetchAi => {
                 // Draw loading state immediately so e-ink responds before network call
                 app.render(&mut canvas, &fonts);
-                fb.draw_y8(&canvas.pixels, width, height, false)?;
+                if draw_failed(
+                    fb.draw_y8(&canvas.pixels, width, height, false),
+                    &mut consecutive_draw_errors,
+                ) {
+                    return Err("framebuffer draw failed repeatedly".into());
+                }
 
                 if let Some(req) = app.pending_ai_request() {
                     let resp = match req.kind {
@@ -263,7 +378,12 @@ fn run() -> Result<(), String> {
                     };
                     app.finish_ai_request(req.cache_key, resp);
                     app.render(&mut canvas, &fonts);
-                    fb.draw_y8(&canvas.pixels, width, height, true)?;
+                    if draw_failed(
+                        fb.draw_y8(&canvas.pixels, width, height, true),
+                        &mut consecutive_draw_errors,
+                    ) {
+                        return Err("framebuffer draw failed repeatedly".into());
+                    }
                 }
             }
             UpdateResult::SetScreensaverCity => {
@@ -271,7 +391,12 @@ fn run() -> Result<(), String> {
                     screensaver.set_city(city, lat, lon);
                 }
                 app.render(&mut canvas, &fonts);
-                fb.draw_y8(&canvas.pixels, width, height, false)?;
+                if draw_failed(
+                    fb.draw_y8(&canvas.pixels, width, height, false),
+                    &mut consecutive_draw_errors,
+                ) {
+                    return Err("framebuffer draw failed repeatedly".into());
+                }
             }
             UpdateResult::SshChanged => {
                 if app.ssh_enabled_requested {
@@ -301,7 +426,12 @@ fn run() -> Result<(), String> {
                     eprintln!("[easydu] SSH service stopped");
                 }
                 app.render(&mut canvas, &fonts);
-                fb.draw_y8(&canvas.pixels, width, height, false)?;
+                if draw_failed(
+                    fb.draw_y8(&canvas.pixels, width, height, false),
+                    &mut consecutive_draw_errors,
+                ) {
+                    return Err("framebuffer draw failed repeatedly".into());
+                }
             }
             UpdateResult::Exit => {
                 eprintln!("[easydu] exit requested by user");
@@ -309,6 +439,26 @@ fn run() -> Result<(), String> {
                     running.stop();
                 }
                 break;
+            }
+        }
+
+        // Whole-book page counts: show a notice frame first so
+        // the layout of every chapter never looks like a freeze.
+        if app.page_counts_pending() {
+            app.render_page_count_notice(&mut canvas, &fonts);
+            if draw_failed(
+                fb.draw_y8(&canvas.pixels, width, height, false),
+                &mut consecutive_draw_errors,
+            ) {
+                return Err("framebuffer draw failed repeatedly".into());
+            }
+            app.compute_pending_page_counts(Some(&fonts));
+            app.render(&mut canvas, &fonts);
+            if draw_failed(
+                fb.draw_y8(&canvas.pixels, width, height, false),
+                &mut consecutive_draw_errors,
+            ) {
+                return Err("framebuffer draw failed repeatedly".into());
             }
         }
     }
@@ -320,5 +470,25 @@ fn main() {
     if let Err(err) = run() {
         eprintln!("[easydu] fatal: {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draw_errors_are_fatal_only_after_consecutive_limit() {
+        let mut errors = 0;
+        for _ in 1..MAX_CONSECUTIVE_LOOP_ERRORS {
+            assert!(!draw_failed(Err("boom".into()), &mut errors));
+        }
+        // A success resets the streak, so isolated hiccups never add up.
+        assert!(!draw_failed(Ok(()), &mut errors));
+        assert_eq!(errors, 0);
+        for _ in 1..MAX_CONSECUTIVE_LOOP_ERRORS {
+            assert!(!draw_failed(Err("boom".into()), &mut errors));
+        }
+        assert!(draw_failed(Err("boom".into()), &mut errors));
     }
 }

@@ -2,11 +2,45 @@ use std::cmp::Ordering;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::io::AsRawFd;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::slice;
 
 const ANCHOR_STEP: usize = 128;
+/// Upper bound for one dictionary entry body; larger claims are corrupt.
+const MAX_DICT_BODY_BYTES: u32 = 2 * 1024 * 1024;
+/// Anchor offsets are u32; index files past 4 GiB are rejected
+/// instead of silently truncating offsets.
+const MAX_INDEX_BYTES: u64 = u32::MAX as u64;
+/// `.ifo` is a small key=value header; cap the read.
+const MAX_IFO_BYTES: u64 = 64 * 1024;
+
+/// Append a suffix to the full base path. `Path::with_extension`
+/// would eat a dotted stem (`my.dict.v2` -> `my.dict.idx`), so
+/// dictionary siblings are built by appending instead.
+fn sibling_with_suffix(base: &Path, suffix: &str) -> PathBuf {
+    let mut os: OsString = base.as_os_str().to_owned();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// Rank a case-insensitive match: exact bytes first, then the
+/// same upper/lower pattern, then any other case variant.
+fn case_match_rank(word: &[u8], query: &[u8]) -> u8 {
+    if word == query {
+        return 0;
+    }
+    if word.len() == query.len()
+        && word
+            .iter()
+            .zip(query.iter())
+            .all(|(w, q)| w.is_ascii_uppercase() == q.is_ascii_uppercase())
+    {
+        return 1;
+    }
+    2
+}
 
 struct MmapBytes {
     ptr: *mut libc::c_void,
@@ -16,10 +50,17 @@ struct MmapBytes {
 impl MmapBytes {
     fn open_readonly(path: &Path) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-        let len = file
+        let len_u64 = file
             .metadata()
             .map_err(|e| format!("stat {}: {e}", path.display()))?
-            .len() as usize;
+            .len();
+        if len_u64 > MAX_INDEX_BYTES {
+            return Err(format!(
+                "index file {} is {len_u64} bytes, over the u32 anchor limit",
+                path.display()
+            ));
+        }
+        let len = len_u64 as usize;
         if len == 0 {
             return Err(format!("empty file: {}", path.display()));
         }
@@ -122,10 +163,10 @@ pub struct StarDict {
 
 impl StarDict {
     pub fn lazy(info: StarDictInfo) -> Self {
-        let idx_path = info.base_path.with_extension("idx");
-        let dict_path = info.base_path.with_extension("dict");
+        let idx_path = sibling_with_suffix(&info.base_path, ".idx");
+        let dict_path = sibling_with_suffix(&info.base_path, ".dict");
         let syn_path = if info.has_syn {
-            Some(info.base_path.with_extension("syn"))
+            Some(sibling_with_suffix(&info.base_path, ".syn"))
         } else {
             None
         };
@@ -250,8 +291,25 @@ impl StarDict {
     }
 
     fn read_dict_body(&self, offset: u32, size: u32) -> Result<String, String> {
+        if size > MAX_DICT_BODY_BYTES {
+            return Err(format!(
+                "dict entry size {size} exceeds limit {MAX_DICT_BODY_BYTES}"
+            ));
+        }
         let mut file =
             File::open(&self.dict_path).map_err(|e| format!("open dict {}: {e}", self.dict_path.display()))?;
+        let file_len = file
+            .metadata()
+            .map_err(|e| format!("stat dict {}: {e}", self.dict_path.display()))?
+            .len();
+        let end = (offset as u64)
+            .checked_add(size as u64)
+            .ok_or_else(|| "dict entry offset+size overflow".to_string())?;
+        if end > file_len {
+            return Err(format!(
+                "dict entry [{offset}, {end}) out of bounds for file length {file_len}"
+            ));
+        }
         file.seek(SeekFrom::Start(offset as u64))
             .map_err(|e| format!("seek dict: {e}"))?;
         let mut buf = vec![0u8; size as usize];
@@ -306,69 +364,44 @@ impl StarDict {
             }
         }
 
-        // Scan from `lo.saturating_sub(1)` to handle case-only tie boundaries cleanly
+        // Collect the whole case-insensitive equal segment, then
+        // prefer exact bytes, then same case pattern, then first:
+        // `Polish` must not return the `polish` entry (and vice
+        // versa), `US` must not return `us`.
         let scan_start_anchor = lo.saturating_sub(1);
         let mut pos = self.idx_anchors[scan_start_anchor] as usize;
-        let scan_limit = ANCHOR_STEP * 3 + 4;
-        for _ in 0..scan_limit {
+        let mut best: Option<(u8, Vec<u8>, u32, u32)> = None;
+        let mut scanned_less = 0usize;
+        for _ in 0..(ANCHOR_STEP * 3 + 10_000) {
             let Some((word, offset, size, next)) = Self::read_idx_entry_at(data, pos) else {
                 break;
             };
             match stardict_casecmp(word, q) {
                 Ordering::Equal => {
-                    let body = self.read_dict_body(offset, size).ok()?;
-                    return Some(RawEntry {
-                        word: String::from_utf8_lossy(word).into_owned(),
-                        body,
-                    });
+                    let rank = case_match_rank(word, q);
+                    if best.as_ref().map(|(r, _, _, _)| rank < *r).unwrap_or(true) {
+                        best = Some((rank, word.to_vec(), offset, size));
+                        if rank == 0 {
+                            break;
+                        }
+                    }
                 }
                 Ordering::Greater => break,
-                Ordering::Less => {}
-            }
-            pos = next;
-        }
-        None
-    }
-
-    pub fn contains_ci(&mut self, query: &str) -> bool {
-        if self.ensure_idx_loaded().is_err() {
-            return false;
-        }
-        let Some(mmap) = self.idx_mmap.as_ref() else {
-            return false;
-        };
-        let data = mmap.as_slice();
-        if self.idx_anchors.is_empty() {
-            return false;
-        }
-        let q = query.as_bytes();
-        let mut lo = 0usize;
-        let mut hi = self.idx_anchors.len();
-        while lo + 1 < hi {
-            let mid = (lo + hi) / 2;
-            let pos = self.idx_anchors[mid] as usize;
-            if let Some((word, _, _, _)) = Self::read_idx_entry_at(data, pos) {
-                match stardict_cmp(word, q) {
-                    Ordering::Less | Ordering::Equal => lo = mid,
-                    Ordering::Greater => hi = mid,
+                Ordering::Less => {
+                    scanned_less += 1;
+                    if scanned_less > ANCHOR_STEP * 3 + 4 {
+                        break;
+                    }
                 }
-            } else {
-                hi = mid;
-            }
-        }
-        let mut pos = self.idx_anchors[lo.saturating_sub(1)] as usize;
-        for _ in 0..(ANCHOR_STEP * 3 + 4) {
-            let Some((word, _, _, next)) = Self::read_idx_entry_at(data, pos) else {
-                break;
-            };
-            match stardict_casecmp(word, q) {
-                Ordering::Equal => return true,
-                Ordering::Greater => return false,
-                Ordering::Less => {}
             }
             pos = next;
         }
-        false
+        let (_, word, offset, size) = best?;
+        let body = self.read_dict_body(offset, size).ok()?;
+        Some(RawEntry {
+            word: String::from_utf8_lossy(&word).into_owned(),
+            body,
+        })
     }
 
     pub fn lookup_syn(&mut self, query: &str) -> Option<RawEntry> {
@@ -399,18 +432,33 @@ impl StarDict {
             }
         }
         let mut pos = self.syn_anchors[lo.saturating_sub(1)] as usize;
-        for _ in 0..(ANCHOR_STEP * 3 + 4) {
+        let mut best: Option<(u8, u32)> = None;
+        let mut scanned_less = 0usize;
+        for _ in 0..(ANCHOR_STEP * 3 + 10_000) {
             let Some((word, idx_num, next)) = Self::read_syn_entry_at(data, pos) else {
                 break;
             };
             match stardict_casecmp(word, q) {
-                Ordering::Equal => return self.entry_by_index(idx_num as usize),
+                Ordering::Equal => {
+                    let rank = case_match_rank(word, q);
+                    if best.map(|(r, _)| rank < r).unwrap_or(true) {
+                        best = Some((rank, idx_num));
+                        if rank == 0 {
+                            break;
+                        }
+                    }
+                }
                 Ordering::Greater => break,
-                Ordering::Less => {}
+                Ordering::Less => {
+                    scanned_less += 1;
+                    if scanned_less > ANCHOR_STEP * 3 + 4 {
+                        break;
+                    }
+                }
             }
             pos = next;
         }
-        None
+        best.and_then(|(_, idx_num)| self.entry_by_index(idx_num as usize))
     }
 }
 
@@ -442,6 +490,24 @@ pub fn discover_stardicts(roots: &[&str]) -> Vec<StarDictInfo> {
     found
 }
 
+fn read_ifo_capped(path: &Path) -> String {
+    let Ok(file) = File::open(path) else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    if file.take(MAX_IFO_BYTES + 1).read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    if buf.len() as u64 > MAX_IFO_BYTES {
+        eprintln!(
+            "[easydu-dict] {} exceeds {MAX_IFO_BYTES} bytes; parsing truncated header",
+            path.display()
+        );
+        buf.truncate(MAX_IFO_BYTES as usize);
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 fn inspect_dict_dir(dir: &Path) -> Option<StarDictInfo> {
     let entries = fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
@@ -460,11 +526,15 @@ fn inspect_dict_dir(dir: &Path) -> Option<StarDictInfo> {
         {
             continue;
         }
-        let base = path.with_extension("");
-        if !base.with_extension("idx").is_file() || !base.with_extension("dict").is_file() {
+        // Strip only the ".ifo" suffix: dotted stems like
+        // "my.dict.v2.ifo" keep their full base name.
+        let base = dir.join(&fname[..fname.len() - 4]);
+        if !sibling_with_suffix(&base, ".idx").is_file()
+            || !sibling_with_suffix(&base, ".dict").is_file()
+        {
             continue;
         }
-        let ifo_text = fs::read_to_string(&path).unwrap_or_default();
+        let ifo_text = read_ifo_capped(&path);
         let mut bookname = dir
             .file_name()
             .and_then(|n| n.to_str())
@@ -480,7 +550,7 @@ fn inspect_dict_dir(dir: &Path) -> Option<StarDictInfo> {
                 seq = v.trim().to_string();
             }
         }
-        let has_syn = base.with_extension("syn").is_file();
+        let has_syn = sibling_with_suffix(&base, ".syn").is_file();
         return Some(StarDictInfo {
             name: bookname,
             base_path: base,
@@ -489,4 +559,122 @@ fn inspect_dict_dir(dir: &Path) -> Option<StarDictInfo> {
         });
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dict_with_body(body: &[u8]) -> (StarDict, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("easydu_stardict_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("testdict");
+        fs::write(base.with_extension("dict"), body).unwrap();
+        let dict = StarDict::lazy(StarDictInfo {
+            name: "test".to_string(),
+            base_path: base,
+            same_type_seq: String::new(),
+            has_syn: false,
+        });
+        (dict, dir)
+    }
+
+    fn write_dict_files(base: &Path, entries: &[(&str, &str)]) {
+        let mut sorted: Vec<(&str, &str)> = entries.to_vec();
+        sorted.sort_by(|a, b| stardict_cmp(a.0.as_bytes(), b.0.as_bytes()));
+        let mut dict_buf = Vec::new();
+        let mut idx_buf = Vec::new();
+        for (word, body) in sorted {
+            let off = dict_buf.len() as u32;
+            dict_buf.extend_from_slice(body.as_bytes());
+            idx_buf.extend_from_slice(word.as_bytes());
+            idx_buf.push(0);
+            idx_buf.extend_from_slice(&off.to_be_bytes());
+            idx_buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        }
+        fs::write(sibling_with_suffix(base, ".dict"), dict_buf).unwrap();
+        fs::write(sibling_with_suffix(base, ".idx"), idx_buf).unwrap();
+    }
+
+    #[test]
+    fn exact_case_wins_over_case_variants() {
+        let dir = std::env::temp_dir().join(format!("easydu_stardict_case_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("casedict");
+        write_dict_files(
+            &base,
+            &[
+                ("polish", "verb: shine"),
+                ("Polish", "adj: from Poland"),
+                ("POLISH", "upper"),
+                ("us", "pronoun"),
+                ("Us", "mixed"),
+                ("US", "country"),
+            ],
+        );
+        let mut dict = StarDict::open_eager(StarDictInfo {
+            name: "case".to_string(),
+            base_path: base,
+            same_type_seq: String::new(),
+            has_syn: false,
+        })
+        .unwrap();
+        assert_eq!(dict.lookup_exact_ci("Polish").unwrap().body, "adj: from Poland");
+        assert_eq!(dict.lookup_exact_ci("polish").unwrap().body, "verb: shine");
+        assert_eq!(dict.lookup_exact_ci("POLISH").unwrap().body, "upper");
+        assert_eq!(dict.lookup_exact_ci("US").unwrap().body, "country");
+        assert_eq!(dict.lookup_exact_ci("us").unwrap().body, "pronoun");
+        assert_eq!(dict.lookup_exact_ci("Us").unwrap().body, "mixed");
+        // No exact/pattern match: first variant in index order.
+        assert!(dict.lookup_exact_ci("pOlIsH").is_some());
+        assert_eq!(case_match_rank(b"Polish", b"Polish"), 0);
+        assert_eq!(case_match_rank(b"Polish", b"Xolish"), 1);
+        assert_eq!(case_match_rank(b"polish", b"Polish"), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dotted_base_name_discovery_and_ifo_cap() {
+        let root = std::env::temp_dir().join(format!("easydu_stardict_dot_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("mydict");
+        fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("my.dict.v2");
+        write_dict_files(&base, &[("hello", "world")]);
+        // bookname first, then padding past the cap: still parsed.
+        let mut ifo = String::from("bookname=Dotted Dict\nsametypesequence=m\n");
+        ifo.push_str(&"x".repeat((MAX_IFO_BYTES as usize) + 100));
+        fs::write(sibling_with_suffix(&base, ".ifo"), ifo).unwrap();
+
+        let found = discover_stardicts(&[root.to_str().unwrap()]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "Dotted Dict");
+        assert_eq!(found[0].base_path, base);
+        let mut dict = StarDict::open_eager(StarDictInfo {
+            name: found[0].name.clone(),
+            base_path: found[0].base_path.clone(),
+            same_type_seq: String::new(),
+            has_syn: false,
+        })
+        .unwrap();
+        assert_eq!(dict.lookup_exact_ci("hello").unwrap().body, "world");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_dict_body_bounds_checked() {
+        let (dict, dir) = dict_with_body(b"hello world");
+        assert_eq!(dict.read_dict_body(0, 5).unwrap(), "hello");
+        assert_eq!(dict.read_dict_body(6, 5).unwrap(), "world");
+        // Past EOF, partially past EOF, and oversize claims all error
+        // instead of allocating / reading garbage.
+        assert!(dict.read_dict_body(11, 1).is_err());
+        assert!(dict.read_dict_body(8, 10).is_err());
+        assert!(dict.read_dict_body(u32::MAX, 1).is_err());
+        assert!(dict.read_dict_body(0, MAX_DICT_BODY_BYTES + 1).is_err());
+        assert!(dict.read_dict_body(0, u32::MAX).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

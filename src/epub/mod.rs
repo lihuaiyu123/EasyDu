@@ -1,10 +1,41 @@
 use quick_xml::events::Event;
 use quick_xml::Reader;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 use zip::ZipArchive;
+
+pub const DEFAULT_LIBRARY_INDEX_PATH: &str = "/mnt/us/easydu/library_index.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LibraryIndexEntry {
+    size: u64,
+    mtime_secs: u64,
+    title: String,
+    author: String,
+}
+
+fn load_library_index(path: &Path) -> HashMap<String, LibraryIndexEntry> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_library_index(path: &Path, index: &HashMap<String, LibraryIndexEntry>) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_vec(index) {
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, json).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct BookEntry {
@@ -43,28 +74,70 @@ pub struct EpubBook {
     pub toc: Vec<TocItem>,
 }
 
+#[allow(dead_code)]
 pub fn scan_books(dirs: &[&str]) -> Vec<BookEntry> {
+    scan_books_cached(dirs, None)
+}
+
+pub fn scan_books_cached(dirs: &[&str], cache_path: Option<&Path>) -> Vec<BookEntry> {
     let mut seen = HashSet::new();
+    // Canonical dirs already walked: nested roots (e.g. documents/books
+    // inside documents) and symlink loops are traversed only once.
+    let mut visited_dirs = HashSet::new();
     let mut books = Vec::new();
+    let mut index = cache_path.map(load_library_index).unwrap_or_default();
+    let mut cache_dirty = false;
+    let mut live_keys = HashSet::new();
 
     for dir in dirs {
         let root = Path::new(dir);
         if root.is_dir() {
-            scan_dir_recursive(root, 0, 3, &mut seen, &mut books);
+            scan_dir_recursive(
+                root,
+                0,
+                3,
+                &mut seen,
+                &mut visited_dirs,
+                &mut books,
+                &mut index,
+                &mut live_keys,
+                &mut cache_dirty,
+            );
         }
     }
 
-    books.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    let prev_len = index.len();
+    index.retain(|k, _| live_keys.contains(k));
+    if index.len() != prev_len {
+        cache_dirty = true;
+    }
+
+    if cache_dirty {
+        if let Some(path) = cache_path {
+            save_library_index(path, &index);
+        }
+    }
+
+    books.sort_by_cached_key(|b| b.title.to_lowercase());
     books
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_dir_recursive(
     dir: &Path,
     depth: usize,
     max_depth: usize,
     seen: &mut HashSet<PathBuf>,
+    visited_dirs: &mut HashSet<PathBuf>,
     books: &mut Vec<BookEntry>,
+    index: &mut HashMap<String, LibraryIndexEntry>,
+    live_keys: &mut HashSet<String>,
+    cache_dirty: &mut bool,
 ) {
+    let canonical_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited_dirs.insert(canonical_dir) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -78,7 +151,17 @@ fn scan_dir_recursive(
         }
         if path.is_dir() {
             if depth < max_depth {
-                scan_dir_recursive(&path, depth + 1, max_depth, seen, books);
+                scan_dir_recursive(
+                    &path,
+                    depth + 1,
+                    max_depth,
+                    seen,
+                    visited_dirs,
+                    books,
+                    index,
+                    live_keys,
+                    cache_dirty,
+                );
             }
             continue;
         }
@@ -96,29 +179,83 @@ fn scan_dir_recursive(
             continue;
         }
 
-        let fallback_title = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("未命名书籍")
-            .to_string();
+        let key = canonical.to_string_lossy().to_string();
+        live_keys.insert(key.clone());
 
-        let (title, author) = match read_epub_meta_only(&path) {
-            Ok((t, a)) => (
-                if t.trim().is_empty() {
-                    fallback_title
-                } else {
-                    t
-                },
-                a,
-            ),
-            Err(err) => {
-                eprintln!("[easydu] skip metadata for {}: {err}", path.display());
-                (fallback_title, String::new())
+        let (file_size, mtime_secs) = fs::metadata(&path)
+            .map(|m| {
+                let mt = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                (m.len(), mt)
+            })
+            .unwrap_or((0, 0));
+
+        let (title, author) = if let Some(hit) = index.get(&key) {
+            if hit.size == file_size && hit.mtime_secs == mtime_secs && file_size > 0 {
+                (hit.title.clone(), hit.author.clone())
+            } else {
+                let fallback_title = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("未命名书籍")
+                    .to_string();
+                let parsed = match read_epub_meta_only(&path) {
+                    Ok((t, a)) => (
+                        if t.trim().is_empty() { fallback_title } else { t },
+                        a,
+                    ),
+                    Err(err) => {
+                        eprintln!("[easydu] skip metadata for {}: {err}", path.display());
+                        (fallback_title, String::new())
+                    }
+                };
+                index.insert(
+                    key.clone(),
+                    LibraryIndexEntry {
+                        size: file_size,
+                        mtime_secs,
+                        title: parsed.0.clone(),
+                        author: parsed.1.clone(),
+                    },
+                );
+                *cache_dirty = true;
+                parsed
             }
+        } else {
+            let fallback_title = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("未命名书籍")
+                .to_string();
+            let parsed = match read_epub_meta_only(&path) {
+                Ok((t, a)) => (
+                    if t.trim().is_empty() { fallback_title } else { t },
+                    a,
+                ),
+                Err(err) => {
+                    eprintln!("[easydu] skip metadata for {}: {err}", path.display());
+                    (fallback_title, String::new())
+                }
+            };
+            index.insert(
+                key.clone(),
+                LibraryIndexEntry {
+                    size: file_size,
+                    mtime_secs,
+                    title: parsed.0.clone(),
+                    author: parsed.1.clone(),
+                },
+            );
+            *cache_dirty = true;
+            parsed
         };
 
         books.push(BookEntry {
-            key: canonical.to_string_lossy().to_string(),
+            key,
             path,
             title,
             author,
@@ -126,17 +263,131 @@ fn scan_dir_recursive(
     }
 }
 
+/// Cap for one text entry (container/OPF/nav/NCX/chapter XHTML). Guards
+/// against zip bombs exhausting memory on the reader.
+const MAX_ZIP_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Element-count / nesting-depth caps for every XML loop, so a
+/// hostile or corrupt EPUB cannot make the parser spin or grow
+/// stacks without bound. Real chapters stay far below these.
+const MAX_XML_ELEMENTS: usize = 1_000_000;
+const MAX_XML_DEPTH: usize = 256;
+
+struct XmlGuard {
+    context: &'static str,
+    elements: usize,
+    stack: Vec<Vec<u8>>,
+}
+
+impl XmlGuard {
+    fn new(context: &'static str) -> Self {
+        Self {
+            context,
+            elements: 0,
+            stack: Vec::new(),
+        }
+    }
+
+    /// Returns false when a cap is hit (logged); caller stops.
+    /// Void elements (br/img/...) and HTML-style auto-closed tags
+    /// (unclosed <p> after <p>) do not count as nesting.
+    fn observe(&mut self, event: &Result<Event, quick_xml::Error>) -> bool {
+        match event {
+            Ok(Event::Start(e)) => {
+                self.elements += 1;
+                let tag = local_name(e.name().as_ref()).to_ascii_lowercase();
+                const VOID: &[&[u8]] = &[
+                    b"br", b"hr", b"img", b"meta", b"link", b"input", b"col", b"area",
+                    b"base", b"wbr", b"source",
+                ];
+                const AUTO_CLOSE: &[&[u8]] = &[b"p", b"li", b"tr", b"td", b"th", b"option"];
+                if VOID.contains(&tag.as_slice()) {
+                    // not nesting
+                } else {
+                    if AUTO_CLOSE.contains(&tag.as_slice())
+                        && self.stack.last().map(|t| t.as_slice()) == Some(tag.as_slice())
+                    {
+                        self.stack.pop();
+                    }
+                    self.stack.push(tag);
+                }
+            }
+            Ok(Event::Empty(_)) => {
+                self.elements += 1;
+            }
+            Ok(Event::End(e)) => {
+                let tag = local_name(e.name().as_ref()).to_ascii_lowercase();
+                // Fast path for well-formed nesting; the rposition
+                // scan is only for mismatched end tags.
+                if self.stack.last().map(|t| t.as_slice()) == Some(tag.as_slice()) {
+                    self.stack.pop();
+                } else if let Some(pos) = self.stack.iter().rposition(|t| *t == tag) {
+                    self.stack.truncate(pos);
+                }
+            }
+            _ => {}
+        }
+        if self.elements > MAX_XML_ELEMENTS {
+            eprintln!(
+                "[easydu-epub] {}: element count exceeds {MAX_XML_ELEMENTS}, stopping parse",
+                self.context
+            );
+            return false;
+        }
+        if self.stack.len() > MAX_XML_DEPTH {
+            eprintln!(
+                "[easydu-epub] {}: nesting depth exceeds {MAX_XML_DEPTH}, stopping parse",
+                self.context
+            );
+            return false;
+        }
+        true
+    }
+}
+
+fn xml_reader<'a>(xml: &'a str, trim_text: bool) -> Reader<&'a [u8]> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(trim_text);
+    // Tolerate HTML-style mismatched end tags in real EPUBs.
+    reader.config_mut().check_end_names = false;
+    reader
+}
+
 fn read_zip_text(archive: &mut ZipArchive<File>, target: &str) -> Result<String, String> {
+    read_zip_text_limited(archive, target, MAX_ZIP_TEXT_BYTES)
+}
+
+fn read_entry_text_limited<R: Read>(
+    entry: &mut R,
+    name: &str,
+    limit: u64,
+) -> Result<String, String> {
+    let mut buf = Vec::new();
+    // take(limit + 1): one extra byte distinguishes "exactly at limit"
+    // from "over limit" without trusting the zip header's declared size.
+    entry
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read zip entry {name}: {e}"))?;
+    if buf.len() as u64 > limit {
+        return Err(format!(
+            "zip entry {name} exceeds text size limit {limit} bytes"
+        ));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn read_zip_text_limited(
+    archive: &mut ZipArchive<File>,
+    target: &str,
+    limit: u64,
+) -> Result<String, String> {
     let decoded = percent_decode(target);
     let candidates = [target.to_string(), decoded];
 
     for cand in &candidates {
         if let Ok(mut entry) = archive.by_name(cand) {
-            let mut buf = Vec::new();
-            entry
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("read zip entry {cand}: {e}"))?;
-            return Ok(String::from_utf8_lossy(&buf).into_owned());
+            return read_entry_text_limited(&mut entry, cand, limit);
         }
     }
 
@@ -146,11 +397,8 @@ fn read_zip_text(archive: &mut ZipArchive<File>, target: &str) -> Result<String,
         if let Ok(mut entry) = archive.by_index(i) {
             let name_norm = entry.name().replace('\\', "/").to_lowercase();
             if name_norm == needle {
-                let mut buf = Vec::new();
-                entry
-                    .read_to_end(&mut buf)
-                    .map_err(|e| format!("read zip entry {}: {e}", entry.name()))?;
-                return Ok(String::from_utf8_lossy(&buf).into_owned());
+                let name = entry.name().to_string();
+                return read_entry_text_limited(&mut entry, &name, limit);
             }
         }
     }
@@ -215,10 +463,14 @@ fn local_name(raw: &[u8]) -> &[u8] {
 }
 
 fn parse_container_opf_path(xml: &str) -> Result<String, String> {
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    let mut reader = xml_reader(xml, true);
+    let mut guard = XmlGuard::new("container.xml");
     loop {
-        match reader.read_event() {
+        let event = reader.read_event();
+        if !guard.observe(&event) {
+            break;
+        }
+        match event {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 if local_name(e.name().as_ref()).eq_ignore_ascii_case(b"rootfile") {
                     for attr in e.attributes().flatten() {
@@ -232,7 +484,10 @@ fn parse_container_opf_path(xml: &str) -> Result<String, String> {
                 }
             }
             Ok(Event::Eof) => break,
-            Err(err) => return Err(format!("parse container.xml failed: {err}")),
+            Err(err) => {
+                eprintln!("[easydu-epub] container.xml parse error: {err}");
+                return Err(format!("parse container.xml failed: {err}"));
+            }
             _ => {}
         }
     }
@@ -254,8 +509,8 @@ fn parse_opf(xml: &str, opf_path: &str) -> Result<OpfData, String> {
         .map(|(dir, _)| dir)
         .unwrap_or("");
 
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    let mut reader = xml_reader(xml, true);
+    let mut guard = XmlGuard::new("OPF");
 
     let mut title = String::new();
     let mut author = String::new();
@@ -269,7 +524,11 @@ fn parse_opf(xml: &str, opf_path: &str) -> Result<OpfData, String> {
     let mut guide_toc_path: Option<String> = None;
 
     loop {
-        match reader.read_event() {
+        let event = reader.read_event();
+        if !guard.observe(&event) {
+            break;
+        }
+        match event {
             Ok(Event::Start(ref e)) => {
                 let qname = e.name();
                 let lname = local_name(qname.as_ref());
@@ -343,7 +602,10 @@ fn parse_opf(xml: &str, opf_path: &str) -> Result<OpfData, String> {
                 }
             }
             Ok(Event::Eof) => break,
-            Err(err) => return Err(format!("parse OPF failed: {err}")),
+            Err(err) => {
+                eprintln!("[easydu-epub] OPF parse error: {err}");
+                return Err(format!("parse OPF failed: {err}"));
+            }
             _ => {}
         }
     }
@@ -500,8 +762,8 @@ fn dedup_toc(items: Vec<TocItem>) -> Vec<TocItem> {
 }
 
 fn parse_ncx_toc(xml: &str, base_dir: &str, spine: &[String]) -> Vec<TocItem> {
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    let mut reader = xml_reader(xml, true);
+    let mut guard = XmlGuard::new("NCX toc");
 
     let mut items = Vec::new();
     let mut in_nav_label = false;
@@ -511,7 +773,11 @@ fn parse_ncx_toc(xml: &str, base_dir: &str, spine: &[String]) -> Vec<TocItem> {
     let mut nav_depth: usize = 0;
 
     loop {
-        match reader.read_event() {
+        let event = reader.read_event();
+        if !guard.observe(&event) {
+            break;
+        }
+        match event {
             Ok(Event::Start(ref e)) => {
                 let lname = local_name(e.name().as_ref()).to_ascii_lowercase();
                 if lname == b"navpoint" {
@@ -606,7 +872,10 @@ fn parse_ncx_toc(xml: &str, base_dir: &str, spine: &[String]) -> Vec<TocItem> {
                 }
             }
             Ok(Event::Eof) => break,
-            Err(_) => break,
+            Err(err) => {
+                eprintln!("[easydu-epub] NCX toc parse error: {err}");
+                break;
+            }
             _ => {}
         }
     }
@@ -615,8 +884,8 @@ fn parse_ncx_toc(xml: &str, base_dir: &str, spine: &[String]) -> Vec<TocItem> {
 }
 
 fn parse_nav_toc(xhtml: &str, base_dir: &str, spine: &[String]) -> Vec<TocItem> {
-    let mut reader = Reader::from_str(xhtml);
-    reader.config_mut().trim_text(false);
+    let mut reader = xml_reader(xhtml, false);
+    let mut guard = XmlGuard::new("nav toc");
 
     let mut toc_items = Vec::new();
     let mut fallback_items = Vec::new();
@@ -627,7 +896,11 @@ fn parse_nav_toc(xhtml: &str, base_dir: &str, spine: &[String]) -> Vec<TocItem> 
     let mut cur_text = String::new();
 
     loop {
-        match reader.read_event() {
+        let event = reader.read_event();
+        if !guard.observe(&event) {
+            break;
+        }
+        match event {
             Ok(Event::Start(ref e)) => {
                 let lname = local_name(e.name().as_ref()).to_ascii_lowercase();
                 if lname == b"nav" {
@@ -700,7 +973,10 @@ fn parse_nav_toc(xhtml: &str, base_dir: &str, spine: &[String]) -> Vec<TocItem> 
                 }
             }
             Ok(Event::Eof) => break,
-            Err(_) => break,
+            Err(err) => {
+                eprintln!("[easydu-epub] nav toc parse error: {err}");
+                break;
+            }
             _ => {}
         }
     }
@@ -733,8 +1009,8 @@ fn enrich_toc_from_guide(
     base_dir: &str,
     spine: &[String],
 ) {
-    let mut reader = Reader::from_str(guide_xhtml);
-    reader.config_mut().trim_text(false);
+    let mut reader = xml_reader(guide_xhtml, false);
+    let mut guard = XmlGuard::new("guide toc");
 
     let mut prefixes: HashMap<(usize, String), String> = HashMap::new();
     let mut in_block = false;
@@ -776,7 +1052,11 @@ fn enrich_toc_from_guide(
     };
 
     loop {
-        match reader.read_event() {
+        let event = reader.read_event();
+        if !guard.observe(&event) {
+            break;
+        }
+        match event {
             Ok(Event::Start(ref e)) => {
                 let tag = local_name(e.name().as_ref()).to_ascii_lowercase();
                 if matches!(tag.as_slice(), b"p" | b"div" | b"li" | b"blockquote" | b"tr") {
@@ -840,7 +1120,10 @@ fn enrich_toc_from_guide(
                 }
             }
             Ok(Event::Eof) => break,
-            Err(_) => break,
+            Err(err) => {
+                eprintln!("[easydu-epub] guide toc parse error: {err}");
+                break;
+            }
             _ => {}
         }
     }
@@ -1064,18 +1347,26 @@ fn read_epub_meta_only(path: &Path) -> Result<(String, String), String> {
     Ok((opf.title, opf.author))
 }
 
-const MAX_COVER_BYTES: usize = 10 * 1024 * 1024;
+const MAX_COVER_BYTES: u64 = 10 * 1024 * 1024;
 
 fn read_zip_bytes(archive: &mut ZipArchive<File>, target: &str) -> Option<Vec<u8>> {
     let decoded = percent_decode(target);
     let candidates = [target.to_string(), decoded];
     for cand in &candidates {
         if let Ok(mut entry) = archive.by_name(cand) {
-            if entry.size() as usize > MAX_COVER_BYTES {
+            // Compare in u64 before any usize cast (32-bit target).
+            if entry.size() > MAX_COVER_BYTES {
                 return None;
             }
             let mut buf = Vec::new();
-            if entry.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+            if entry
+                .by_ref()
+                .take(MAX_COVER_BYTES + 1)
+                .read_to_end(&mut buf)
+                .is_ok()
+                && !buf.is_empty()
+                && (buf.len() as u64) <= MAX_COVER_BYTES
+            {
                 return Some(buf);
             }
         }
@@ -1085,11 +1376,18 @@ fn read_zip_bytes(archive: &mut ZipArchive<File>, target: &str) -> Option<Vec<u8
         if let Ok(mut entry) = archive.by_index(i) {
             let name_norm = entry.name().replace('\\', "/").to_lowercase();
             if name_norm == needle {
-                if entry.size() as usize > MAX_COVER_BYTES {
+                if entry.size() > MAX_COVER_BYTES {
                     return None;
                 }
                 let mut buf = Vec::new();
-                if entry.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                if entry
+                    .by_ref()
+                    .take(MAX_COVER_BYTES + 1)
+                    .read_to_end(&mut buf)
+                    .is_ok()
+                    && !buf.is_empty()
+                    && (buf.len() as u64) <= MAX_COVER_BYTES
+                {
                     return Some(buf);
                 }
             }
@@ -1103,8 +1401,8 @@ fn find_cover_path_in_opf(xml: &str, opf_path: &str) -> Option<String> {
         .rsplit_once('/')
         .map(|(dir, _)| dir)
         .unwrap_or("");
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    let mut reader = xml_reader(xml, true);
+    let mut guard = XmlGuard::new("cover OPF");
 
     let mut meta_cover_id: Option<String> = None;
     let mut id_to_href: HashMap<String, String> = HashMap::new();
@@ -1112,7 +1410,11 @@ fn find_cover_path_in_opf(xml: &str, opf_path: &str) -> Option<String> {
     let mut heuristic_cover_href: Option<String> = None;
 
     loop {
-        match reader.read_event() {
+        let event = reader.read_event();
+        if !guard.observe(&event) {
+            break;
+        }
+        match event {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 let lname = local_name(e.name().as_ref()).to_ascii_lowercase();
                 if lname == b"meta" {
@@ -1182,8 +1484,7 @@ fn find_cover_path_in_opf(xml: &str, opf_path: &str) -> Option<String> {
                                 props_cover_href = Some(resolved.clone());
                             }
                             if heuristic_cover_href.is_none()
-                                && (id.to_ascii_lowercase().contains("cover")
-                                    || href.to_ascii_lowercase().contains("cover"))
+                                && (has_cover_token(&id) || has_cover_token(&href))
                             {
                                 heuristic_cover_href = Some(resolved.clone());
                             }
@@ -1193,7 +1494,10 @@ fn find_cover_path_in_opf(xml: &str, opf_path: &str) -> Option<String> {
                 }
             }
             Ok(Event::Eof) => break,
-            Err(_) => break,
+            Err(err) => {
+                eprintln!("[easydu-epub] cover OPF parse error: {err}");
+                break;
+            }
             _ => {}
         }
     }
@@ -1206,15 +1510,39 @@ fn find_cover_path_in_opf(xml: &str, opf_path: &str) -> Option<String> {
     props_cover_href.or(heuristic_cover_href)
 }
 
-pub fn extract_cover_bytes(path: &Path) -> Option<Vec<u8>> {
-    let file = File::open(path).ok()?;
-    let mut archive = ZipArchive::new(file).ok()?;
+/// True when "cover" appears as a whole token (cover.jpg,
+/// front_cover.png, book-cover) — not inside "discovery.jpg".
+fn has_cover_token(name: &str) -> bool {
+    name.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == "cover" || tok == "covers")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoverExtract {
+    Bytes(Vec<u8>),
+    /// EPUB opened fine and definitively has no cover image.
+    NoCover,
+    /// EPUB could not be opened/parsed; absence is unconfirmed,
+    /// so callers must not write a negative cache entry.
+    Failed,
+}
+
+pub fn extract_cover_bytes(path: &Path) -> CoverExtract {
+    let Ok(file) = File::open(path) else {
+        return CoverExtract::Failed;
+    };
+    let Ok(mut archive) = ZipArchive::new(file) else {
+        return CoverExtract::Failed;
+    };
+    let mut opf_parsed = false;
     if let Ok(container) = read_zip_text(&mut archive, "META-INF/container.xml") {
         if let Ok(opf_path) = parse_container_opf_path(&container) {
             if let Ok(opf_xml) = read_zip_text(&mut archive, &opf_path) {
+                opf_parsed = true;
                 if let Some(cover_path) = find_cover_path_in_opf(&opf_xml, &opf_path) {
                     if let Some(bytes) = read_zip_bytes(&mut archive, &cover_path) {
-                        return Some(bytes);
+                        return CoverExtract::Bytes(bytes);
                     }
                 }
             }
@@ -1226,11 +1554,11 @@ pub fn extract_cover_bytes(path: &Path) -> Option<Vec<u8>> {
             Ok(entry) => {
                 let name = entry.name().to_string();
                 let base = name.rsplit('/').next().unwrap_or(&name).to_ascii_lowercase();
-                if base.contains("cover")
+                if has_cover_token(&base)
                     && (base.ends_with(".jpg")
                         || base.ends_with(".jpeg")
                         || base.ends_with(".png"))
-                    && (entry.size() as usize) <= MAX_COVER_BYTES
+                    && entry.size() <= MAX_COVER_BYTES
                 {
                     Some(name)
                 } else {
@@ -1241,11 +1569,15 @@ pub fn extract_cover_bytes(path: &Path) -> Option<Vec<u8>> {
         };
         if let Some(name) = candidate {
             if let Some(bytes) = read_zip_bytes(&mut archive, &name) {
-                return Some(bytes);
+                return CoverExtract::Bytes(bytes);
             }
         }
     }
-    None
+    if opf_parsed {
+        CoverExtract::NoCover
+    } else {
+        CoverExtract::Failed
+    }
 }
 
 impl EpubBook {
@@ -1544,8 +1876,8 @@ fn flush_paragraph(
 }
 
 pub fn parse_xhtml_paragraphs(html: &str) -> Vec<Paragraph> {
-    let mut reader = Reader::from_str(html);
-    reader.config_mut().trim_text(false);
+    let mut reader = xml_reader(html, false);
+    let mut guard = XmlGuard::new("chapter XHTML");
 
     let mut paragraphs = Vec::new();
     let mut current = String::new();
@@ -1558,7 +1890,11 @@ pub fn parse_xhtml_paragraphs(html: &str) -> Vec<Paragraph> {
     let mut skip_depth: usize = 0;
 
     loop {
-        match reader.read_event() {
+        let event = reader.read_event();
+        if !guard.observe(&event) {
+            break;
+        }
+        match event {
             Ok(Event::Start(ref e)) => {
                 let tag = local_name(e.name().as_ref()).to_ascii_lowercase();
                 if is_skip_tag(&tag) {
@@ -1678,8 +2014,9 @@ pub fn parse_xhtml_paragraphs(html: &str) -> Vec<Paragraph> {
                 }
             }
             Ok(Event::Eof) => break,
-            Err(_) => {
+            Err(err) => {
                 // Tolerate minor HTML5 quirks instead of failing the whole chapter.
+                eprintln!("[easydu-epub] chapter XHTML parse error: {err}");
                 break;
             }
             _ => {}
@@ -1705,7 +2042,9 @@ fn decode_html_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';') {
+        // Entity names are short; a far-away ';' is plain text,
+        // not an entity (also bounds resolve work per '&').
+        if let Some(semi) = after.find(';').filter(|&semi| semi <= 32) {
             let entity = &after[..semi];
             if let Some(ch_str) = resolve_entity(entity) {
                 out.push_str(&ch_str);
@@ -2020,5 +2359,105 @@ mod tests {
             nested.iter().map(|i| i.level).collect::<Vec<_>>(),
             vec![0, 1, 2]
         );
+    }
+
+    #[test]
+    fn read_zip_text_enforces_size_limit() {
+        let path = std::env::temp_dir().join(format!(
+            "easydu_epub_limit_test_{}.epub",
+            std::process::id()
+        ));
+        {
+            let file = File::create(&path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            zip.start_file("big.xhtml", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(&vec![b'a'; 1024]).unwrap();
+            zip.start_file("small.xhtml", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"hello").unwrap();
+            zip.finish().unwrap();
+        }
+        let file = File::open(&path).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        // Over the (test) limit: error, not a truncated/huge string.
+        assert!(read_zip_text_limited(&mut archive, "big.xhtml", 100).is_err());
+        // Exactly at / under the limit still reads.
+        assert_eq!(
+            read_zip_text_limited(&mut archive, "small.xhtml", 5).unwrap(),
+            "hello"
+        );
+        assert!(read_zip_text_limited(&mut archive, "small.xhtml", 4).is_err());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn xml_guard_caps_depth_and_tolerates_mismatched_ends() {
+        // 300-deep nesting: parse stops at the cap instead of
+        // growing stacks forever; text before it still returns.
+        let mut html = String::from("<html><body><p>before</p>");
+        for _ in 0..300 {
+            html.push_str("<div>");
+        }
+        html.push_str("<p>deep</p>");
+        let paras = parse_xhtml_paragraphs(&html);
+        assert!(paras.iter().any(|p| p.text == "before"));
+        // Mismatched end tags (HTML style) do not abort the chapter.
+        let paras = parse_xhtml_paragraphs(
+            "<html><body><p>one</div><p>two</span><p>three</body></html>",
+        );
+        let texts: Vec<&str> = paras.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(texts, vec!["one", "two", "three"]);
+        // Guard unit behavior.
+        let mut guard = XmlGuard::new("test");
+        for _ in 0..MAX_XML_DEPTH {
+            assert!(guard.observe(&Ok(Event::Start(
+                quick_xml::events::BytesStart::new("div")
+            ))));
+        }
+        assert!(!guard.observe(&Ok(Event::Start(
+            quick_xml::events::BytesStart::new("div")
+        ))));
+    }
+
+    #[test]
+    fn entity_decode_caps_entity_length() {
+        let long = format!("&{}; &amp; ok", "a".repeat(200));
+        let decoded = decode_html_entities(&long);
+        assert!(decoded.contains("& ok"), "{decoded}");
+        assert!(decoded.starts_with('&'));
+        assert_eq!(decode_html_entities("a &amp; b &#20013;"), "a & b 中");
+    }
+
+    #[test]
+    fn cover_token_word_boundary() {
+        assert!(has_cover_token("cover.jpg"));
+        assert!(has_cover_token("images/front_cover.png"));
+        assert!(has_cover_token("book-cover-1.jpg"));
+        assert!(!has_cover_token("discovery.jpg"));
+        assert!(!has_cover_token("uncovered.jpg"));
+        assert!(!has_cover_token("photo.jpg"));
+    }
+
+    #[test]
+    fn scan_books_nested_roots_not_duplicated() {
+        let root = std::env::temp_dir().join(format!(
+            "easydu_scan_nested_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let books_dir = root.join("books");
+        fs::create_dir_all(&books_dir).unwrap();
+        create_test_epub(&books_dir.join("demo.epub"));
+        create_test_epub(&root.join("top.epub"));
+
+        // Nested roots like [documents/books, documents]: each book once.
+        let books = scan_books(&[
+            books_dir.to_str().unwrap(),
+            root.to_str().unwrap(),
+            books_dir.to_str().unwrap(),
+        ]);
+        assert_eq!(books.len(), 2, "books: {:?}", books.iter().map(|b| &b.path).collect::<Vec<_>>());
+        let _ = fs::remove_dir_all(&root);
     }
 }

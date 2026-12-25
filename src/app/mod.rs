@@ -6,6 +6,7 @@ use crate::device;
 use crate::dict::cleaner::is_pos_header;
 use crate::dict::{DictEngine, LookupResult};
 use crate::display::canvas::{wrap_paragraph_lines, wrap_rich_spans, Canvas, FontSet, TextSpan};
+use crate::display::fbink::RefreshMode;
 use crate::epub::{BookEntry, EpubBook, Paragraph, TocItem};
 use crate::input::evdev::InputEvent;
 use crate::reader::{
@@ -33,7 +34,6 @@ const LIB_FOOTER_H: i32 = 96;
 const READER_FOOTER_H: i32 = 96;
 const READER_TOP_PAD: i32 = 56;
 const READER_BOTTOM_PAD: i32 = 24;
-const LIB_SIDE_MARGIN: i32 = 76;
 
 const GRID_COLS: usize = 3;
 const GRID_ROWS: usize = 2;
@@ -46,14 +46,101 @@ const GRID_CELL_W: i32 = COVER_W as i32;
 const GRID_CELL_H: i32 = 650;
 const GRID_COVER_H: i32 = COVER_H as i32;
 
-const EXIT_BTN_W: i32 = 210;
 const BACK_BTN_W: i32 = 210;
+const BRIGHTNESS_STEPS: u8 = 20;
+
+/// Device frontlight is 0..=24; the UI exposes 1..=20 steps （格）.
+/// Step 1 is the dimmest lit level, step 20 is full brightness.
+fn brightness_step(level: u8) -> u8 {
+    let level = level.clamp(1, device::FRONTLIGHT_MAX);
+    ((level as f32 / device::FRONTLIGHT_MAX as f32) * BRIGHTNESS_STEPS as f32)
+        .round()
+        .clamp(1.0, BRIGHTNESS_STEPS as f32) as u8
+}
+
+fn brightness_level_for_step(step: u8) -> u8 {
+    let step = step.clamp(1, BRIGHTNESS_STEPS);
+    ((step as f32 / BRIGHTNESS_STEPS as f32) * device::FRONTLIGHT_MAX as f32)
+        .round()
+        .clamp(1.0, device::FRONTLIGHT_MAX as f32) as u8
+}
+
+/// Snap any stored/device level onto the 1..=20 step grid.
+fn snap_brightness(level: u8) -> u8 {
+    brightness_level_for_step(brightness_step(level))
+}
+
+/// Top y of the "x/20 格" label in display settings: above the +/−
+/// buttons (28px text ends 8px before the button top) so the +
+/// button, drawn after the label, never covers it.
+fn brightness_step_label_y(btn_y: i32) -> i32 {
+    btn_y - 36
+}
+
+/// X coordinate of the boundary before cell `i` (0..=20) of a
+/// brightness bar. Fill and tick marks share this one function so
+/// they can never disagree by a cell (the old round-fill /
+/// truncating-tick mix showed one extra lit cell at steps
+/// 3, 4, 8, 9, 13, 14, 18, 19).
+fn brightness_cell_boundary(bar_x0: i32, bar_w: i32, i: i32) -> i32 {
+    bar_x0 + bar_w * i.clamp(0, BRIGHTNESS_STEPS as i32) / BRIGHTNESS_STEPS as i32
+}
+
+/// Map a tap fraction along the bar to a step: the cell tapped is
+/// the step shown (floor + 1), matching the per-cell rendering.
+fn brightness_step_from_frac(frac: f32) -> u8 {
+    ((frac.clamp(0.0, 1.0) * BRIGHTNESS_STEPS as f32).floor() as i32 + 1)
+        .clamp(1, BRIGHTNESS_STEPS as i32) as u8
+}
+
+/// Shared 20-cell brightness bar (dropdown row and display
+/// settings main/night bars). Lit cells are black, unlit cells
+/// keep a visible track with mid-gray ticks, and the border is
+/// drawn last so it stays complete over the fill.
+fn render_brightness_bar(
+    canvas: &mut Canvas,
+    bar_x0: i32,
+    bar_y: i32,
+    bar_w: i32,
+    bar_h: i32,
+    step: u8,
+    border_t: i32,
+) {
+    let step = step.clamp(1, BRIGHTNESS_STEPS) as i32;
+    for i in 0..BRIGHTNESS_STEPS as i32 {
+        let cx0 = brightness_cell_boundary(bar_x0, bar_w, i);
+        let cx1 = brightness_cell_boundary(bar_x0, bar_w, i + 1);
+        let color = if i < step { COLOR_BLACK } else { COLOR_SOFT_BG };
+        canvas.fill_rect(cx0, bar_y, (cx1 - cx0).max(0), bar_h, color);
+    }
+    for i in 1..BRIGHTNESS_STEPS as i32 {
+        let tx = brightness_cell_boundary(bar_x0, bar_w, i);
+        let color = if i < step { COLOR_WHITE } else { COLOR_GRAY };
+        canvas.fill_rect(tx, bar_y, 1, bar_h, color);
+    }
+    canvas.draw_rect_border(bar_x0, bar_y, bar_w, bar_h, border_t, COLOR_BLACK);
+}
+
+/// Clamp a saved chapter index into range; None for a 0-chapter book
+/// (chapter_count() - 1 would underflow).
+fn clamp_chapter_idx(saved: usize, chapter_count: usize) -> Option<usize> {
+    if chapter_count == 0 {
+        None
+    } else {
+        Some(saved.min(chapter_count - 1))
+    }
+}
+
+/// Back-button width follows the label so long names （‹ 设备设置）
+/// never squeeze or overlap the title/time next to it.
+fn back_button_width(label: &str) -> i32 {
+    (72 + label.chars().count() as i32 * 32).clamp(BACK_BTN_W, 380)
+}
 const MENU_SIDE_MARGIN: i32 = 52;
 const MENU_TAB_W: i32 = 156;
 const MENU_TAB_GAP: i32 = 20;
 const MENU_BTN_H: i32 = 72;
 
-const SETTINGS_DROPDOWN_H: i32 = 1100;
 const CITY_PICKER_H: i32 = 820;
 const CITY_PICKER_HEADER_H: i32 = 88;
 const CITY_PICKER_FOOTER_H: i32 = 92;
@@ -63,6 +150,22 @@ const CITY_PICKER_PER_PAGE: usize = CITY_PICKER_COLS * CITY_PICKER_ROWS;
 const CITY_PICKER_GAP: i32 = 20;
 const CITY_PICKER_BTN_H: i32 = 88;
 const OVERLAY_ROW_H: i32 = 100;
+/// Quick-menu row order (library and reader dropdowns share it):
+/// night mode first, brightness second, so the brightness row
+/// sits a full row (100px) below the title bar and the touch
+/// that opens the menu at the top can never land on it.
+/// Rendering, tap handling and the refresh band all derive the
+/// brightness row's y from these constants.
+const QUICK_MENU_NIGHT_ROW: i32 = 0;
+const QUICK_MENU_BRIGHTNESS_ROW: i32 = 1;
+
+fn quick_menu_row_y(row: i32) -> i32 {
+    TOP_BAR_H + row * OVERLAY_ROW_H
+}
+
+fn quick_menu_brightness_row_y() -> i32 {
+    quick_menu_row_y(QUICK_MENU_BRIGHTNESS_ROW)
+}
 const OVERLAY_BTN_W: i32 = 104;
 const OVERLAY_BTN_H: i32 = 72;
 const OVERLAY_VAL_W: i32 = 180;
@@ -244,8 +347,17 @@ pub enum Screen {
 pub enum UpdateResult {
     None,
     Redraw { flashing: bool },
-    RedrawRegion { top_y: i32, height: i32 },
-    RedrawRegionFast { top_y: i32, height: i32 },
+    /// Full-screen redraw with an explicit waveform (e.g. night-mode
+    /// toggle: GC16 partial instead of a black flash).
+    RedrawMode { mode: RefreshMode },
+    /// Horizontal band redraw with an explicit waveform (the
+    /// user-local RedrawRegionMode, folded in); `main` renders the
+    /// full frame first for non-AUTO bands, reader bands for AUTO.
+    RedrawRegion {
+        top_y: i32,
+        height: i32,
+        mode: RefreshMode,
+    },
     FetchAi,
     SetScreensaverCity,
     SshChanged,
@@ -283,7 +395,17 @@ pub struct App {
     pub error_banner: Option<String>,
     pub frontlight: u8,
     pub library_menu: LibraryMenuState,
+    pub library_top_bar_visible: bool,
     cover_cache: CoverCache,
+    /// Set when whole-book page counts need computing (cache
+    /// miss); main draws a notice first, then calls
+    /// `compute_pending_page_counts`, so the UI never freezes
+    /// silently on a big book.
+    pending_page_counts: bool,
+    /// First frame only: render covers from cache without decoding
+    /// EPUBs; main clears this after the first draw and idle-time
+    /// warming fills covers in (user-local startup optimization).
+    pub defer_cover_decode: bool,
     page_cache: HashMap<String, Vec<usize>>,
     page_cache_path: Option<PathBuf>,
     turns_since_full_refresh: u32,
@@ -305,7 +427,28 @@ pub enum LibraryMenuState {
     CityPicker {
         province_idx: Option<usize>,
         page: usize,
+        /// True when entered from 设备设置， false from the quick menu;
+        /// decides where the back button returns to.
+        return_to_settings: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuKey {
+    Library(LibraryMenuState),
+    Reader(ReaderMenuState),
+}
+
+struct MenuSnapshot {
+    panel_h: i32,
+    menu: MenuKey,
+    screen_key: (usize, usize, usize),
+    night_mode: bool,
+    brightness_step: u8,
+    /// Footer progress label flips 本章->全书 when counts arrive;
+    /// that change is below the menu band, so it must not be
+    /// squeezed into a band refresh.
+    page_counts_ready: bool,
 }
 
 impl App {
@@ -313,20 +456,30 @@ impl App {
         width: i32,
         height: i32,
         books: Vec<BookEntry>,
-        state: AppState,
+        mut state: AppState,
         state_path: Option<PathBuf>,
         dict: DictEngine,
         ai_config: AiConfig,
         ai_cache: AiCache,
         ai_cache_path: Option<PathBuf>,
     ) -> Self {
-        let frontlight = if state.night_mode {
+        // Write snapped values back so stored day/night levels are
+        // always on the 1..=20 step grid, whichever mode is active.
+        state.day_brightness = snap_brightness(state.day_brightness);
+        state.night_brightness = snap_brightness(state.night_brightness);
+        let fallback_fl = if state.night_mode {
             state.night_brightness
         } else {
             state.day_brightness
-        }
-        .clamp(device::FRONTLIGHT_MIN, device::FRONTLIGHT_MAX);
-        device::set_frontlight(frontlight);
+        };
+        // Show the device's actual level (snapped to the step grid)
+        // instead of forcing the stored level at startup; the stored
+        // day/night level applies on the next toggle/adjustment.
+        let frontlight = snap_brightness(
+            device::get_frontlight()
+                .unwrap_or(fallback_fl)
+                .clamp(device::FRONTLIGHT_MIN, device::FRONTLIGHT_MAX),
+        );
         let cover_dir = state_path
             .as_ref()
             .and_then(|p| p.parent().map(|d| d.join("covers")));
@@ -351,7 +504,10 @@ impl App {
             error_banner: None,
             frontlight,
             library_menu: LibraryMenuState::Closed,
+            library_top_bar_visible: false,
             cover_cache: CoverCache::new(cover_dir),
+            pending_page_counts: false,
+            defer_cover_decode: true,
             page_cache,
             page_cache_path,
             turns_since_full_refresh: 0,
@@ -369,14 +525,20 @@ impl App {
 
     pub fn sort_books(&mut self) {
         let books_progress = &self.state.books;
-        self.books.sort_by(|a, b| match self.state.library_sort {
+        match self.state.library_sort {
             LibrarySortMode::Recent => {
-                let ta = books_progress.get(&a.key).map(|p| p.last_read_ts).unwrap_or(0);
-                let tb = books_progress.get(&b.key).map(|p| p.last_read_ts).unwrap_or(0);
-                tb.cmp(&ta).then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                self.books.sort_by_cached_key(|b| {
+                    let ts = books_progress
+                        .get(&b.key)
+                        .map(|p| p.last_read_ts)
+                        .unwrap_or(0);
+                    (std::cmp::Reverse(ts), b.title.to_lowercase())
+                });
             }
-            LibrarySortMode::Title => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
-        });
+            LibrarySortMode::Title => {
+                self.books.sort_by_cached_key(|b| b.title.to_lowercase());
+            }
+        }
     }
 
     fn grid_cell_rect(slot: usize) -> (i32, i32) {
@@ -387,11 +549,43 @@ impl App {
         (x, y)
     }
 
+    fn is_library_center_tap(&self, x: i32, y: i32) -> bool {
+        // Generous center zone: on-device taps are often classified as
+        // LongPress (>=450ms), and users tap the middle of the screen,
+        // not a precise third. Outer columns / top / bottom of covers
+        // remain tappable to open books.
+        x >= self.width / 4
+            && x < (self.width * 3) / 4
+            && y >= (self.height * 35) / 100
+            && y < (self.height * 65) / 100
+    }
+
+    /// Reader menu call-up zone: top strip only, middle third
+    /// horizontally, within the top 128px. The old screen-center
+    /// zone is gone; tapping the center does nothing.
+    fn is_reader_menu_tap(&self, x: i32, y: i32) -> bool {
+        y >= 0
+            && y < TOP_BAR_H
+            && x >= self.width / 3
+            && x < (self.width * 2) / 3
+    }
+
     fn load_page_cache(path: &std::path::Path) -> HashMap<String, Vec<usize>> {
+        if fs::metadata(path).map(|m| m.len() > 4 * 1024 * 1024).unwrap_or(false) {
+            return HashMap::new();
+        }
         let Ok(raw) = fs::read_to_string(path) else {
             return HashMap::new();
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        let mut cache: HashMap<String, Vec<usize>> =
+            serde_json::from_str(&raw).unwrap_or_default();
+        // Bound growth from orphaned keys (replaced books, layout
+        // changes): keep an arbitrary subset, counts recompute.
+        while cache.len() > 256 {
+            let Some(k) = cache.keys().next().cloned() else { break };
+            cache.remove(&k);
+        }
+        cache
     }
 
     fn save_page_cache(&self) {
@@ -403,27 +597,45 @@ impl App {
         }
         if let Ok(json) = serde_json::to_string(&self.page_cache) {
             let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, json).is_ok() {
-                let _ = fs::rename(&tmp, path);
+            if fs::write(&tmp, json).is_ok() && fs::rename(&tmp, path).is_ok() {
+                crate::state::sync_parent_dir(path);
             }
         }
     }
 
-    fn page_cache_key(&self, book_key: &str) -> String {
+    fn page_cache_key(&self, book_key: &str, book_path: &std::path::Path) -> String {
         let body_height = self.height - READER_TOP_PAD - READER_FOOTER_H - READER_BOTTOM_PAD;
         let body_width = self.width - self.state.settings.side_margin * 2;
+        // File fingerprint: replacing the EPUB at the same path
+        // must not reuse the old book's page counts.
+        let fingerprint = match fs::metadata(book_path) {
+            Ok(meta) => {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| format!("{}.{:09}", d.as_secs(), d.subsec_nanos()))
+                    .unwrap_or_default();
+                format!("{}|{}", meta.len(), mtime)
+            }
+            Err(_) => String::new(),
+        };
         format!(
-            "{book_key}|{:.1}|{:.2}|{}|{body_width}x{body_height}|v2",
+            "{book_key}|{fingerprint}|{:.1}|{:.2}|{}|{body_width}x{body_height}|v3",
             self.state.settings.font_size,
             self.state.settings.line_height,
             self.state.settings.side_margin
         )
     }
 
-    fn ensure_book_page_counts(&mut self, fonts: Option<&FontSet>) {
-        let (book_key, ch_count, needs_compute) = match self.screen {
+    /// Cache-hit path only: on a miss, flag `pending_page_counts`
+    /// instead of freezing the UI laying out every chapter.
+    /// Main draws a notice, then calls `compute_pending_page_counts`.
+    fn ensure_book_page_counts(&mut self, _fonts: Option<&FontSet>) {
+        let (book_key, book_path, ch_count, needs_compute) = match self.screen {
             Screen::Reader(ref s) => (
                 s.book.key.clone(),
+                s.book.path.clone(),
                 s.book.chapter_count(),
                 s.book_page_counts.is_none(),
             ),
@@ -432,7 +644,7 @@ impl App {
         if !needs_compute {
             return;
         }
-        let cache_key = self.page_cache_key(&book_key);
+        let cache_key = self.page_cache_key(&book_key, &book_path);
         if let Some(cached) = self.page_cache.get(&cache_key).cloned() {
             if cached.len() == ch_count {
                 if let Screen::Reader(ref mut s) = self.screen {
@@ -441,25 +653,82 @@ impl App {
                 return;
             }
         }
+        self.pending_page_counts = true;
+    }
+
+    pub fn page_counts_pending(&self) -> bool {
+        self.pending_page_counts
+    }
+
+    /// The expensive whole-book layout, run by main after the
+    /// notice frame is on screen.
+    pub fn compute_pending_page_counts(&mut self, fonts: Option<&FontSet>) {
+        if !self.pending_page_counts {
+            return;
+        }
+        self.pending_page_counts = false;
+        let (book_key, book_path, ch_count) = match self.screen {
+            Screen::Reader(ref s) if s.book_page_counts.is_none() => {
+                (s.book.key.clone(), s.book.path.clone(), s.book.chapter_count())
+            }
+            _ => return,
+        };
+        let cache_key = self.page_cache_key(&book_key, &book_path);
 
         let mut counts = Vec::with_capacity(ch_count);
+        let mut load_failed = false;
         for ch_idx in 0..ch_count {
             let page_cnt = match self.screen {
                 Screen::Reader(ref s) if ch_idx == s.chapter_idx => s.pages.len().max(1),
                 Screen::Reader(ref s) => match s.book.load_chapter(ch_idx) {
                     Ok(paras) => self.layout_paragraphs(&paras, fonts).len().max(1),
-                    Err(_) => 1,
+                    Err(_) => {
+                        load_failed = true;
+                        1
+                    }
                 },
                 _ => 1,
             };
             counts.push(page_cnt);
         }
 
-        self.page_cache.insert(cache_key, counts.clone());
-        self.save_page_cache();
+        // A failed chapter load yields placeholder counts; keep them
+        // in memory for this session but never persist them, or the
+        // wrong total would stick in pagecache.json forever.
+        if !load_failed {
+            self.page_cache.insert(cache_key, counts.clone());
+            self.save_page_cache();
+        }
         if let Screen::Reader(ref mut s) = self.screen {
             s.book_page_counts = Some(counts);
         }
+        self.record_current_progress();
+    }
+
+    /// Notice frame shown before the page-count layout runs.
+    pub fn render_page_count_notice(&mut self, canvas: &mut Canvas, fonts: &FontSet) {
+        self.render(canvas, fonts);
+        let (bg, fg) = if self.state.night_mode {
+            (COLOR_BLACK, COLOR_WHITE)
+        } else {
+            (COLOR_WHITE, COLOR_BLACK)
+        };
+        let box_w = 640.min(self.width - 80).max(200);
+        let box_h = 160;
+        let box_x = (self.width - box_w) / 2;
+        let box_y = (self.height - box_h) / 2;
+        canvas.fill_rect(box_x, box_y, box_w, box_h, bg);
+        canvas.draw_rect_border(box_x, box_y, box_w, box_h, 3, fg);
+        canvas.draw_text_centered(
+            fonts,
+            box_x,
+            box_y,
+            box_w,
+            box_h,
+            "正在计算全书页数…",
+            36.0,
+            fg,
+        );
     }
 
     fn book_page_position(s: &ReaderSession) -> Option<(usize, usize)> {
@@ -587,10 +856,122 @@ impl App {
         if self.ssh_password_entry.is_some() {
             return self.handle_ssh_password_entry(event);
         }
-        match self.screen {
+        let before = self.menu_snapshot();
+        let tap_y = match event {
+            InputEvent::Tap { y, .. } | InputEvent::LongPress { y, .. } => Some(y),
+            _ => None,
+        };
+        let result = match self.screen {
             Screen::Library { .. } => self.handle_library(event, fonts),
             Screen::Reader(_) => self.handle_reader(event, fonts),
+        };
+        self.menu_transition_result(before, tap_y, result)
+    }
+
+    /// Height from screen top covered by the open menu panel
+    /// (top bar included), 0 when no menu is open.
+    fn menu_panel_height(&self) -> i32 {
+        match self.screen {
+            Screen::Library { .. } => match self.library_menu {
+                LibraryMenuState::Closed => 0,
+                LibraryMenuState::Quick => TOP_BAR_H + 7 * OVERLAY_ROW_H,
+                LibraryMenuState::Settings => TOP_BAR_H + 650,
+                LibraryMenuState::DisplaySettings => TOP_BAR_H + 640,
+                LibraryMenuState::CityPicker { .. } => TOP_BAR_H + CITY_PICKER_H,
+            },
+            Screen::Reader(ref sess) => match sess.menu_state {
+                ReaderMenuState::Closed => 0,
+                ReaderMenuState::TopBar => TOP_BAR_H + 6 * OVERLAY_ROW_H,
+                ReaderMenuState::Settings => TOP_BAR_H + 520,
+                ReaderMenuState::DisplaySettings => TOP_BAR_H + 640,
+                ReaderMenuState::Toc { .. } => TOP_BAR_H + self.toc_panel_height(),
+                ReaderMenuState::CityPicker { .. } => TOP_BAR_H + CITY_PICKER_H,
+            },
         }
+    }
+
+    fn menu_snapshot(&self) -> MenuSnapshot {
+        let (menu, screen_key) = match self.screen {
+            Screen::Library { page_idx } => (
+                MenuKey::Library(self.library_menu),
+                (0usize, page_idx, 0usize),
+            ),
+            Screen::Reader(ref sess) => (
+                MenuKey::Reader(sess.menu_state),
+                (1usize, sess.chapter_idx, sess.page_idx),
+            ),
+        };
+        MenuSnapshot {
+            panel_h: self.menu_panel_height(),
+            menu,
+            screen_key,
+            night_mode: self.state.night_mode,
+            brightness_step: self.active_brightness_step(),
+            page_counts_ready: matches!(
+                self.screen,
+                Screen::Reader(ref s) if s.book_page_counts.is_some()
+            ),
+        }
+    }
+
+    /// Menu open/close/switch: full-screen GC16 partial.
+    /// GL16 (band or full-screen, with or without a
+    /// wait-for-complete fence) left severe overlapping ghosting
+    /// of menu vs covers on device: per FBInk's fbink.h, GL16 is
+    /// a "from white to any" waveform, so over dark covers (or
+    /// dark menu text when closing) it under-drives pixels and
+    /// the previous frame shows through. GC16 is "from any to
+    /// any" with the lowest ghosting; with is_flashing=false it
+    /// updates only changed pixels, no black flash. The shim
+    /// fences it with wait-for-complete and logs each refresh.
+    /// Brightness-row adjustments still refresh just their band.
+    /// Night-mode toggles keep a full redraw but without the flash.
+    /// Anything that changed the underlying page/screen, or carries
+    /// a side effect (Exit/SSH/AI/city), passes through untouched.
+    fn menu_transition_result(
+        &self,
+        before: MenuSnapshot,
+        tap_y: Option<i32>,
+        result: UpdateResult,
+    ) -> UpdateResult {
+        let UpdateResult::Redraw { .. } = result else {
+            return result;
+        };
+        let after = self.menu_snapshot();
+        if after.screen_key != before.screen_key
+            || after.page_counts_ready != before.page_counts_ready
+        {
+            return result;
+        }
+        if after.night_mode != before.night_mode {
+            return UpdateResult::RedrawMode {
+                mode: RefreshMode::Gc16Partial,
+            };
+        }
+        if after.menu != before.menu {
+            return UpdateResult::RedrawMode {
+                mode: RefreshMode::Gc16Partial,
+            };
+        }
+        if after.brightness_step != before.brightness_step && after.panel_h > 0 {
+            let (top_y, height) = match after.menu {
+                MenuKey::Library(LibraryMenuState::DisplaySettings)
+                | MenuKey::Reader(ReaderMenuState::DisplaySettings) => {
+                    if tap_y.is_some_and(|y| y >= TOP_BAR_H + 350) {
+                        (TOP_BAR_H + 364, 140)
+                    } else {
+                        (TOP_BAR_H + 64, 140)
+                    }
+                }
+                _ => (quick_menu_brightness_row_y(), OVERLAY_ROW_H),
+            };
+            return UpdateResult::RedrawRegion {
+                top_y,
+                height,
+                mode: RefreshMode::Gc16Partial,
+            };
+        }
+        result
     }
 
     fn save_state(&self) {
@@ -599,6 +980,15 @@ impl App {
                 eprintln!("[easydu] warning: failed saving state: {err}");
             }
         }
+    }
+
+    /// Wake-from-sleep frontlight restore: snap onto the step
+    /// grid (the device may report 0 / an unsnapped level, which
+    /// would make the first − tap turn the light ON).
+    pub fn restore_frontlight(&mut self, level: u8) {
+        let level = snap_brightness(level);
+        self.frontlight = level;
+        device::set_frontlight_logged(level, "restore-frontlight");
     }
 
     pub fn set_ssh_runtime(&mut self, running: bool, message: String) {
@@ -616,10 +1006,33 @@ impl App {
         }
     }
 
+    pub fn warm_next_visible_cover(&mut self) -> bool {
+        let cur_page = match self.screen {
+            Screen::Library { page_idx } => page_idx,
+            _ => return false,
+        };
+        let start = cur_page * BOOKS_PER_PAGE;
+        let end = (start + BOOKS_PER_PAGE).min(self.books.len());
+        for idx in start..end {
+            let book = self.books[idx].clone();
+            if !self.cover_cache.is_cached(&book) {
+                return self.cover_cache.warm_one(&book);
+            }
+        }
+        false
+    }
+
+    fn ssh_key_width(&self, count: i32) -> i32 {
+        let w = self.width - MENU_SIDE_MARGIN * 2;
+        (w - 16 - 8 * (count - 1)) / count
+    }
+
     fn handle_ssh_password_entry(&mut self, event: InputEvent) -> UpdateResult {
-        let InputEvent::Tap { x, y } = event else {
+        // Slow on-device taps arrive as LongPress; treat as Tap here.
+        let (InputEvent::Tap { x, y } | InputEvent::LongPress { x, y }) = event else {
             return UpdateResult::None;
         };
+        let screen_width = self.width;
         let Some(entry) = self.ssh_password_entry.as_mut() else {
             return UpdateResult::None;
         };
@@ -679,7 +1092,7 @@ impl App {
                 continue;
             }
             let count = row.chars().count() as i32 + if row_idx == 2 { 1 } else { 0 };
-            let key_w = (self.width - MENU_SIDE_MARGIN * 2 - 8 * (count - 1)) / count;
+            let key_w = ((screen_width - MENU_SIDE_MARGIN * 2) - 16 - 8 * (count - 1)) / count;
             let row_width = key_w * count + 8 * (count - 1);
             let left = (self.width - row_width) / 2;
             let idx = ((x - left) / (key_w + 8)).clamp(0, count - 1) as usize;
@@ -738,7 +1151,7 @@ impl App {
         for (row_idx, row) in SSH_KEY_ROWS.iter().enumerate() {
             let chars: Vec<char> = row.chars().collect();
             let count = chars.len() as i32 + if row_idx == 2 { 1 } else { 0 };
-            let key_w = (w - 16 - 8 * (count - 1)) / count;
+            let key_w = self.ssh_key_width(count);
             let row_width = key_w * count + 8 * (count - 1);
             let left = (self.width - row_width) / 2;
             let top = 510 + row_idx as i32 * 102;
@@ -794,43 +1207,52 @@ impl App {
             _ => return UpdateResult::None,
         };
         if self.library_menu != LibraryMenuState::Closed {
-            let InputEvent::Tap { x, y } = event else {
+            // Slow on-device taps arrive as LongPress; treat as Tap
+            // while a menu is open (same as the library center zone).
+            let (InputEvent::Tap { x, y } | InputEvent::LongPress { x, y }) = event else {
                 return UpdateResult::None;
             };
+            if y < TOP_BAR_H {
+                if let Some(label) = self.library_back_label() {
+                    let back_x1 = MENU_SIDE_MARGIN + back_button_width(label);
+                    if x >= MENU_SIDE_MARGIN - 16 && x <= back_x1 + 16 {
+                        self.library_go_back();
+                        return UpdateResult::Redraw { flashing: false };
+                    }
+                }
+            }
             match self.library_menu {
                 LibraryMenuState::Quick => {
                     let panel_bottom = TOP_BAR_H + 7 * OVERLAY_ROW_H;
                     if y < TOP_BAR_H || y >= panel_bottom {
                         self.library_menu = LibraryMenuState::Closed;
+                        // Wrapper turns this into a full-screen GC16
+                        // partial; a GL16 band (user-local) ghosted
+                        // badly over covers on device.
                         return UpdateResult::Redraw { flashing: false };
                     }
                     let row = (y - TOP_BAR_H).div_euclid(OVERLAY_ROW_H);
-                    let (bar_x0, bar_x1) = self.brightness_bar_bounds();
                     match row {
-                        0 => {
-                            let plus_x0 = self.width - MENU_SIDE_MARGIN - OVERLAY_BTN_W;
-                            let next = if x >= 220 && x < 220 + OVERLAY_BTN_W {
-                                Some(self.frontlight.saturating_sub(1))
-                            } else if x >= plus_x0 {
-                                Some((self.frontlight + 1).min(device::FRONTLIGHT_MAX))
-                            } else if x >= bar_x0 && x <= bar_x1 {
-                                let frac = ((x - bar_x0) as f32 / (bar_x1 - bar_x0).max(1) as f32).clamp(0.0, 1.0);
-                                Some((frac * device::FRONTLIGHT_MAX as f32).round() as u8)
-                            } else { None };
-                            if let Some(level) = next { self.set_active_brightness(level); }
+                        QUICK_MENU_BRIGHTNESS_ROW => {
+                            // Require the tap clearly inside the row's
+                            // control band (user-local guard against
+                            // accidental top/bottom-border hits).
+                            let row_y = quick_menu_brightness_row_y();
+                            if y < row_y + 12 || y > row_y + OVERLAY_ROW_H - 12 {
+                                return UpdateResult::None;
+                            }
+                            if !self.handle_brightness_row_tap(x) { return UpdateResult::None; }
                         }
-                        1 => {
-                            self.state.night_mode = !self.state.night_mode;
-                            self.frontlight = if self.state.night_mode { self.state.night_brightness } else { self.state.day_brightness };
-                            device::set_frontlight(self.frontlight);
-                            self.save_state();
+                        QUICK_MENU_NIGHT_ROW => {
+                            self.toggle_night_mode();
+                            return UpdateResult::Redraw { flashing: true };
                         }
                         2 => {
                             self.state.library_sort = match self.state.library_sort { LibrarySortMode::Recent => LibrarySortMode::Title, LibrarySortMode::Title => LibrarySortMode::Recent };
                             self.sort_books();
                             self.save_state();
                         }
-                        3 => self.library_menu = LibraryMenuState::CityPicker { province_idx: None, page: 0 },
+                        3 => self.library_menu = LibraryMenuState::CityPicker { province_idx: None, page: 0, return_to_settings: false },
                         4 => { self.ssh_enabled_requested = !self.ssh_enabled_requested; return UpdateResult::SshChanged; }
                         5 => self.library_menu = LibraryMenuState::Settings,
                         6 => { self.save_state(); return UpdateResult::Exit; }
@@ -839,8 +1261,8 @@ impl App {
                     return UpdateResult::Redraw { flashing: false };
                 }
                 LibraryMenuState::DisplaySettings => return self.handle_display_settings_tap(x, y),
-                LibraryMenuState::CityPicker { province_idx, page } => {
-                    return self.handle_library_city_picker_tap(x, y, province_idx, page)
+                LibraryMenuState::CityPicker { province_idx, page, return_to_settings } => {
+                    return self.handle_library_city_picker_tap(x, y, province_idx, page, return_to_settings)
                 }
                 LibraryMenuState::Settings => return self.handle_library_settings_tap(x, y),
                 LibraryMenuState::Closed => {}
@@ -876,13 +1298,23 @@ impl App {
             | InputEvent::VerticalDrag { .. }
             | InputEvent::VerticalDragEnd => UpdateResult::None,
             InputEvent::Tap { x, y } | InputEvent::LongPress { x, y } => {
-                if y < TOP_BAR_H && x >= self.width - MENU_SIDE_MARGIN - MENU_TAB_W {
+                // Top-bar-height tap right of the title (blank area
+                // and the ··· position) opens the dropdown directly,
+                // even while the top bar is hidden; the left title /
+                // back-button area is excluded. Center tap still
+                // toggles the bar, cover taps below are unaffected.
+                if y >= 0 && y < TOP_BAR_H && x >= self.width / 4 {
+                    self.library_top_bar_visible = true;
                     self.library_menu = LibraryMenuState::Quick;
-                    return UpdateResult::Redraw { flashing: false };
+                    // Menu open: the wrapper converts this to a
+                    // full-screen GC16 partial (any-to-any, no black
+                    // flash). A GL16 band (user-local) ghosted over
+                    // the dark covers and missed the top bar.
+                    return UpdateResult::Redraw { flashing: true };
                 }
-                if y < TOP_BAR_H && x >= self.width - LIB_SIDE_MARGIN - EXIT_BTN_W {
-                    self.save_state();
-                    return UpdateResult::Exit;
+                if self.is_library_center_tap(x, y) {
+                    self.library_top_bar_visible = !self.library_top_bar_visible;
+                    return UpdateResult::Redraw { flashing: false };
                 }
                 let start = cur_page * BOOKS_PER_PAGE;
                 let end = (start + BOOKS_PER_PAGE).min(self.books.len());
@@ -937,6 +1369,7 @@ impl App {
                 self.library_menu = LibraryMenuState::CityPicker {
                     province_idx: None,
                     page: 0,
+                    return_to_settings: true,
                 };
                 return UpdateResult::Redraw { flashing: false };
             }
@@ -975,20 +1408,27 @@ impl App {
         y: i32,
         province_idx: Option<usize>,
         page: usize,
+        return_to_settings: bool,
     ) -> UpdateResult {
         use crate::screensaver::cities::PROVINCES;
+        let parent = if return_to_settings {
+            LibraryMenuState::Settings
+        } else {
+            LibraryMenuState::Quick
+        };
         let panel_bottom = TOP_BAR_H + CITY_PICKER_H;
         if y >= panel_bottom {
-            self.library_menu = LibraryMenuState::Settings;
+            self.library_menu = parent;
             return UpdateResult::Redraw { flashing: false };
         }
         if y < TOP_BAR_H + CITY_PICKER_HEADER_H {
-            if x >= self.width - MENU_SIDE_MARGIN - 180 {
-                self.library_menu = LibraryMenuState::Settings;
-            } else if province_idx.is_some() && x <= MENU_SIDE_MARGIN + 220 {
+            if x >= self.width - MENU_SIDE_MARGIN - 260 {
+                self.library_menu = parent;
+            } else if province_idx.is_some() && x <= MENU_SIDE_MARGIN + 260 {
                 self.library_menu = LibraryMenuState::CityPicker {
                     province_idx: None,
                     page: 0,
+                    return_to_settings,
                 };
             }
             return UpdateResult::Redraw { flashing: false };
@@ -1003,11 +1443,13 @@ impl App {
                 self.library_menu = LibraryMenuState::CityPicker {
                     province_idx,
                     page: cur_page - 1,
+                    return_to_settings,
                 };
             } else if x >= self.width - MENU_SIDE_MARGIN - 200 && cur_page + 1 < total_pages {
                 self.library_menu = LibraryMenuState::CityPicker {
                     province_idx,
                     page: cur_page + 1,
+                    return_to_settings,
                 };
             }
             return UpdateResult::Redraw { flashing: false };
@@ -1022,13 +1464,14 @@ impl App {
                         self.screensaver_city = city.name.to_string();
                         self.pending_screensaver_city =
                             Some((city.name.to_string(), city.lat, city.lon));
-                        self.library_menu = LibraryMenuState::Settings;
+                        self.library_menu = parent;
                         return UpdateResult::SetScreensaverCity;
                     }
                 } else if idx < PROVINCES.len() {
                     self.library_menu = LibraryMenuState::CityPicker {
                         province_idx: Some(idx),
                         page: 0,
+                        return_to_settings,
                     };
                     return UpdateResult::Redraw { flashing: false };
                 }
@@ -1051,10 +1494,14 @@ impl App {
             }
         };
 
-        let (chapter_idx, para_idx) = match self.state.get_progress(&book.key) {
-            Some(p) => (p.chapter_idx.min(book.chapter_count() - 1), p.para_idx),
-            None => (0, 0),
+        let saved = self.state.get_progress(&book.key);
+        let Some(chapter_idx) =
+            clamp_chapter_idx(saved.map(|p| p.chapter_idx).unwrap_or(0), book.chapter_count())
+        else {
+            self.error_banner = Some("打开失败：这本书没有可读章节".to_string());
+            return UpdateResult::Redraw { flashing: false };
         };
+        let para_idx = saved.map(|p| p.para_idx).unwrap_or(0);
 
         let paragraphs = match book.load_chapter(chapter_idx) {
             Ok(p) => p,
@@ -1134,10 +1581,6 @@ impl App {
 
     pub fn sleep_timeout_mins(&self) -> u32 {
         self.state.sleep_timeout_mins
-    }
-
-    pub fn utc_offset_minutes(&self) -> i32 {
-        self.state.utc_offset_minutes
     }
 
     pub fn set_screensaver_city_label(&mut self, city: impl Into<String>) {
@@ -1327,7 +1770,20 @@ impl App {
         }
 
         match event {
-            InputEvent::LongPress { x, y } => self.handle_start_selection(x, y, fonts),
+            // A slow tap arrives as LongPress: in the top-middle
+            // menu zone it opens the menu first (same as Tap)
+            // instead of starting a selection; elsewhere LongPress
+            // still starts text selection / word lookup.
+            InputEvent::LongPress { x, y } => {
+                if self.is_reader_menu_tap(x, y) {
+                    if let Screen::Reader(ref mut s) = self.screen {
+                        s.menu_state = ReaderMenuState::TopBar;
+                    }
+                    UpdateResult::Redraw { flashing: true }
+                } else {
+                    self.handle_start_selection(x, y, fonts)
+                }
+            }
             InputEvent::HoldMove { .. }
             | InputEvent::HoldEnd { .. }
             | InputEvent::VerticalDrag { .. }
@@ -1343,11 +1799,14 @@ impl App {
                     }
                     self.save_state();
                     UpdateResult::Redraw { flashing: false }
-                } else if y < 140 || (x >= self.width / 3 && x < (self.width * 2) / 3) {
+                } else if self.is_reader_menu_tap(x, y) {
                     if let Screen::Reader(ref mut s) = self.screen {
                         s.menu_state = ReaderMenuState::TopBar;
                     }
-                    UpdateResult::Redraw { flashing: false }
+                    // Menu open, same as library: wrapper GC16
+                    // partial full-screen (GL16 band ghosted and
+                    // its 170px height predates the dropdown).
+                    UpdateResult::Redraw { flashing: true }
                 } else {
                     UpdateResult::None
                 }
@@ -1394,6 +1853,7 @@ impl App {
         UpdateResult::RedrawRegion {
             top_y: band.0,
             height: band.1,
+            mode: RefreshMode::Auto,
         }
     }
 
@@ -1574,7 +2034,11 @@ impl App {
                             READER_TOP_PAD,
                             self.height - READER_TOP_PAD - READER_FOOTER_H,
                         ));
-                        UpdateResult::RedrawRegion { top_y, height }
+                        UpdateResult::RedrawRegion {
+                            top_y,
+                            height,
+                            mode: RefreshMode::Auto,
+                        }
                     } else {
                         UpdateResult::None
                     }
@@ -2076,6 +2540,7 @@ impl App {
         UpdateResult::RedrawRegion {
             top_y: TOP_BAR_H,
             height: self.toc_panel_height(),
+            mode: RefreshMode::Auto,
         }
     }
 
@@ -2194,8 +2659,149 @@ impl App {
         (bar_x0, bar_x1)
     }
 
+    fn active_brightness_step(&self) -> u8 {
+        brightness_step(self.frontlight)
+    }
+
+    /// Move the active (day or night) brightness by whole steps, 1..=20.
+    fn adjust_active_brightness_step(&mut self, dir: i32) {
+        let step = (self.active_brightness_step() as i32 + dir).clamp(1, BRIGHTNESS_STEPS as i32);
+        self.set_active_brightness(brightness_level_for_step(step as u8));
+    }
+
+    fn set_active_brightness_step_from_frac(&mut self, frac: f32) {
+        let step = brightness_step_from_frac(frac);
+        self.set_active_brightness(brightness_level_for_step(step));
+    }
+
+    /// Shared dropdown brightness row (QUICK_MENU_BRIGHTNESS_ROW): − one step / slider / + one step.
+    /// Returns true only when the step actually changed, so dead
+    /// zones and taps at the 1/20 limit redraw nothing.
+    fn handle_brightness_row_tap(&mut self, x: i32) -> bool {
+        let before = self.active_brightness_step();
+        let (bar_x0, bar_x1) = self.brightness_bar_bounds();
+        let plus_x0 = self.width - MENU_SIDE_MARGIN - OVERLAY_BTN_W;
+        if x >= 220 && x < 220 + OVERLAY_BTN_W {
+            self.adjust_active_brightness_step(-1);
+        } else if x >= plus_x0 && x <= plus_x0 + OVERLAY_BTN_W {
+            self.adjust_active_brightness_step(1);
+        } else if x >= bar_x0 && x <= bar_x1 {
+            let frac = (x - bar_x0) as f32 / (bar_x1 - bar_x0).max(1) as f32;
+            self.set_active_brightness_step_from_frac(frac);
+        }
+        self.active_brightness_step() != before
+    }
+
+    fn toggle_night_mode(&mut self) {
+        self.state.night_mode = !self.state.night_mode;
+        // Write snapped values back, not just to the frontlight.
+        self.state.day_brightness = snap_brightness(self.state.day_brightness);
+        self.state.night_brightness = snap_brightness(self.state.night_brightness);
+        self.frontlight = if self.state.night_mode {
+            self.state.night_brightness
+        } else {
+            self.state.day_brightness
+        };
+        device::set_frontlight_logged(self.frontlight, "toggle-night-mode");
+        self.save_state();
+    }
+
+    /// Open the TOC panel positioned at the current chapter (shared by the
+    /// top-bar 目录 button and the reader dropdown 目录 row).
+    fn open_reader_toc(&mut self, fonts: Option<&FontSet>) {
+        self.ensure_book_page_counts(fonts);
+        let vp_h = self.toc_viewport_height();
+        if let Screen::Reader(ref mut s) = self.screen {
+            let active = Self::active_toc_index(s);
+            s.toc_expanded = Self::toc_expand_ancestors(&s.book.toc, active);
+            let visible = Self::toc_visible_indices(&s.book.toc, &s.toc_expanded);
+            let vis_pos = visible.iter().position(|&idx| idx == active).unwrap_or(0);
+            let max_px = ((visible.len() as i32) * TOC_ROW_H - vp_h).max(0);
+            let initial_px = ((vis_pos as i32 - 2).max(0) * TOC_ROW_H).clamp(0, max_px);
+            s.toc_pending_scroll_px = None;
+            s.menu_state = ReaderMenuState::Toc {
+                scroll_px: initial_px,
+            };
+        }
+    }
+
+    /// Label of the layer the reader back button returns to.
+    fn reader_back_label(&self) -> &'static str {
+        match self.screen {
+            Screen::Reader(ref sess) => match sess.menu_state {
+                ReaderMenuState::Closed | ReaderMenuState::TopBar => "‹ 书架",
+                ReaderMenuState::Settings => "‹ 菜单",
+                ReaderMenuState::DisplaySettings => "‹ 设置",
+                ReaderMenuState::Toc { .. } => "‹ 阅读",
+                ReaderMenuState::CityPicker { province_idx, .. } => {
+                    if province_idx.is_some() { "‹ 选择省份" } else { "‹ 设置" }
+                }
+            },
+            Screen::Library { .. } => "‹ 书架",
+        }
+    }
+
+    /// Label of the layer the library back button returns to;
+    /// None at the outermost layer (plain bookshelf).
+    fn library_back_label(&self) -> Option<&'static str> {
+        match self.library_menu {
+            LibraryMenuState::Closed => None,
+            LibraryMenuState::Quick => Some("‹ 书架"),
+            LibraryMenuState::Settings => Some("‹ 菜单"),
+            LibraryMenuState::DisplaySettings => Some("‹ 设备设置"),
+            LibraryMenuState::CityPicker { province_idx, return_to_settings, .. } => {
+                if province_idx.is_some() {
+                    Some("‹ 选择省份")
+                } else if return_to_settings {
+                    Some("‹ 设备设置")
+                } else {
+                    Some("‹ 菜单")
+                }
+            }
+        }
+    }
+
+    fn library_current_layer_title(&self) -> &'static str {
+        match self.library_menu {
+            LibraryMenuState::Closed => "EasyDu · 书架",
+            LibraryMenuState::Quick => "菜单",
+            LibraryMenuState::Settings => "设备设置",
+            LibraryMenuState::DisplaySettings => "亮度与夜间模式",
+            LibraryMenuState::CityPicker { .. } => "屏保地点",
+        }
+    }
+
+    /// Go up exactly one layer in the library; returns false at the top.
+    fn library_go_back(&mut self) -> bool {
+        match self.library_menu {
+            LibraryMenuState::Closed => false,
+            LibraryMenuState::Quick => {
+                self.library_menu = LibraryMenuState::Closed;
+                true
+            }
+            LibraryMenuState::Settings => {
+                self.library_menu = LibraryMenuState::Quick;
+                true
+            }
+            LibraryMenuState::DisplaySettings => {
+                self.library_menu = LibraryMenuState::Settings;
+                true
+            }
+            LibraryMenuState::CityPicker { province_idx, return_to_settings, .. } => {
+                self.library_menu = if province_idx.is_some() {
+                    LibraryMenuState::CityPicker { province_idx: None, page: 0, return_to_settings }
+                } else if return_to_settings {
+                    LibraryMenuState::Settings
+                } else {
+                    LibraryMenuState::Quick
+                };
+                true
+            }
+        }
+    }
+
     fn top_bar_button_bounds(&self) -> ((i32, i32), (i32, i32), (i32, i32)) {
-        let back = (MENU_SIDE_MARGIN, MENU_SIDE_MARGIN + BACK_BTN_W);
+        let back = (MENU_SIDE_MARGIN, MENU_SIDE_MARGIN + back_button_width(self.reader_back_label()));
         let settings_x1 = self.width - MENU_SIDE_MARGIN;
         let settings_x0 = settings_x1 - MENU_TAB_W;
         let toc_x1 = settings_x0 - MENU_TAB_GAP;
@@ -2289,12 +2895,14 @@ impl App {
                         UpdateResult::None
                     };
                 }
-                InputEvent::Tap { .. } => {}
+                // Slow taps arrive as LongPress; treat as Tap.
+                InputEvent::Tap { .. } | InputEvent::LongPress { .. } => {}
                 _ => return UpdateResult::None,
             }
         }
 
-        let InputEvent::Tap { x, y } = event else {
+        // Slow taps arrive as LongPress; treat as Tap in overlays.
+        let (InputEvent::Tap { x, y } | InputEvent::LongPress { x, y }) = event else {
             return match event {
                 InputEvent::KeyPrevPage | InputEvent::KeyNextPage => {
                     if let Screen::Reader(ref mut s) = self.screen {
@@ -2310,11 +2918,47 @@ impl App {
             let ((back_x0, back_x1), (toc_x0, toc_x1), (set_x0, set_x1)) =
                 self.top_bar_button_bounds();
             if x >= back_x0 - 16 && x <= back_x1 + 16 {
-                self.record_current_progress();
-                self.sort_books();
-                self.screen = Screen::Library { page_idx: 0 };
-                self.turns_since_full_refresh = 0;
-                return UpdateResult::Redraw { flashing: true };
+                // Back goes up exactly one layer, matching the label:
+                // 设置→菜单， 亮度页/屏保地点→设置， 目录→阅读正文，
+                // 菜单/正文→书架.
+                let state = match self.screen {
+                    Screen::Reader(ref sess) => sess.menu_state,
+                    _ => ReaderMenuState::Closed,
+                };
+                match state {
+                    ReaderMenuState::Closed | ReaderMenuState::TopBar => {
+                        self.record_current_progress();
+                        self.sort_books();
+                        self.screen = Screen::Library { page_idx: 0 };
+                        self.turns_since_full_refresh = 0;
+                        return UpdateResult::Redraw { flashing: true };
+                    }
+                    ReaderMenuState::Settings => {
+                        if let Screen::Reader(ref mut sess) = self.screen {
+                            sess.menu_state = ReaderMenuState::TopBar;
+                        }
+                    }
+                    ReaderMenuState::DisplaySettings => {
+                        if let Screen::Reader(ref mut sess) = self.screen {
+                            sess.menu_state = ReaderMenuState::Settings;
+                        }
+                    }
+                    ReaderMenuState::Toc { .. } => {
+                        if let Screen::Reader(ref mut sess) = self.screen {
+                            sess.menu_state = ReaderMenuState::Closed;
+                        }
+                    }
+                    ReaderMenuState::CityPicker { province_idx, .. } => {
+                        if let Screen::Reader(ref mut sess) = self.screen {
+                            sess.menu_state = if province_idx.is_some() {
+                                ReaderMenuState::CityPicker { province_idx: None, page: 0 }
+                            } else {
+                                ReaderMenuState::Settings
+                            };
+                        }
+                    }
+                }
+                return UpdateResult::Redraw { flashing: false };
             }
             if x >= toc_x0 - 10 && x <= toc_x1 + 10 {
                 let is_open = matches!(
@@ -2324,44 +2968,20 @@ impl App {
                         ..
                     })
                 );
-                if !is_open {
-                    self.ensure_book_page_counts(fonts);
-                }
-                let vp_h = self.toc_viewport_height();
-                if let Screen::Reader(ref mut s) = self.screen {
-                    if is_open {
+                if is_open {
+                    if let Screen::Reader(ref mut s) = self.screen {
                         s.menu_state = ReaderMenuState::TopBar;
-                    } else {
-                        let active = Self::active_toc_index(s);
-                        s.toc_expanded = Self::toc_expand_ancestors(&s.book.toc, active);
-                        let visible = Self::toc_visible_indices(&s.book.toc, &s.toc_expanded);
-                        let vis_pos = visible.iter().position(|&idx| idx == active).unwrap_or(0);
-                        let max_px = ((visible.len() as i32) * TOC_ROW_H - vp_h).max(0);
-                        let initial_px = ((vis_pos as i32 - 2).max(0) * TOC_ROW_H).clamp(0, max_px);
-                        s.toc_pending_scroll_px = None;
-                        s.menu_state = ReaderMenuState::Toc {
-                            scroll_px: initial_px,
-                        };
                     }
+                } else {
+                    self.open_reader_toc(fonts);
                 }
                 return UpdateResult::Redraw { flashing: false };
             }
             if x >= set_x0 - 10 && x <= set_x1 + 10 {
-                if let Screen::Reader(ref mut s) = self.screen {
-                    s.menu_state = if matches!(
-                        s.menu_state,
-                        ReaderMenuState::Settings
-                            | ReaderMenuState::DisplaySettings
-                            | ReaderMenuState::CityPicker { .. }
-                    ) {
-                        ReaderMenuState::TopBar
-                    } else {
-                        ReaderMenuState::Settings
-                    };
-                }
-                return UpdateResult::Redraw { flashing: false };
-            }
-            if x >= self.width / 3 && x < (self.width * 2) / 3 {
+                let opening = !matches!(
+                    self.screen,
+                    Screen::Reader(ReaderSession { menu_state: ReaderMenuState::TopBar, .. })
+                );
                 if let Screen::Reader(ref mut s) = self.screen {
                     s.menu_state = if s.menu_state == ReaderMenuState::TopBar {
                         ReaderMenuState::Closed
@@ -2369,7 +2989,23 @@ impl App {
                         ReaderMenuState::TopBar
                     };
                 }
-                return UpdateResult::Redraw { flashing: false };
+                // Wrapper: GC16 partial full-screen on open/close
+                // (user-local GL16 band ghosted; see library menu).
+                return UpdateResult::Redraw { flashing: opening };
+            }
+            if self.is_reader_menu_tap(x, y) {
+                let opening = !matches!(
+                    self.screen,
+                    Screen::Reader(ReaderSession { menu_state: ReaderMenuState::TopBar, .. })
+                );
+                if let Screen::Reader(ref mut s) = self.screen {
+                    s.menu_state = if s.menu_state == ReaderMenuState::TopBar {
+                        ReaderMenuState::Closed
+                    } else {
+                        ReaderMenuState::TopBar
+                    };
+                }
+                return UpdateResult::Redraw { flashing: opening };
             }
             return UpdateResult::None;
         }
@@ -2377,145 +3013,47 @@ impl App {
         match menu_state {
             ReaderMenuState::Closed => UpdateResult::None,
             ReaderMenuState::TopBar => {
-                let panel_x = (self.width - 460) / 2;
-                if x >= panel_x && x <= panel_x + 460 && y >= TOP_BAR_H && y <= TOP_BAR_H + 150 {
+                let panel_bottom = TOP_BAR_H + 6 * OVERLAY_ROW_H;
+                if y >= panel_bottom {
                     if let Screen::Reader(ref mut s) = self.screen {
-                        s.menu_state = ReaderMenuState::DisplaySettings;
+                        s.menu_state = ReaderMenuState::Closed;
                     }
-                } else if let Screen::Reader(ref mut s) = self.screen {
-                    s.menu_state = ReaderMenuState::Closed;
+                    return UpdateResult::Redraw { flashing: false };
+                }
+                let row = (y - TOP_BAR_H).div_euclid(OVERLAY_ROW_H);
+                match row {
+                    QUICK_MENU_BRIGHTNESS_ROW => {
+                        let row_y = quick_menu_brightness_row_y();
+                        if y < row_y + 12 || y > row_y + OVERLAY_ROW_H - 12 {
+                            return UpdateResult::None;
+                        }
+                        if !self.handle_brightness_row_tap(x) { return UpdateResult::None; }
+                    }
+                    QUICK_MENU_NIGHT_ROW => {
+                        self.toggle_night_mode();
+                        return UpdateResult::Redraw { flashing: true };
+                    }
+                    2 | 4 => {
+                        if let Screen::Reader(ref mut s) = self.screen {
+                            s.menu_state = ReaderMenuState::Settings;
+                        }
+                    }
+                    3 => self.open_reader_toc(fonts),
+                    5 => {
+                        self.record_current_progress();
+                        self.save_state();
+                        return UpdateResult::Exit;
+                    }
+                    _ => {}
                 }
                 UpdateResult::Redraw { flashing: false }
             }
-            ReaderMenuState::Settings => self.handle_settings_dropdown_tap(x, y, fonts),
+            ReaderMenuState::Settings => self.handle_reader_settings_tap(x, y, fonts),
             ReaderMenuState::DisplaySettings => self.handle_display_settings_tap(x, y),
             ReaderMenuState::Toc { scroll_px } => self.handle_toc_panel_tap(x, y, scroll_px, fonts),
             ReaderMenuState::CityPicker { province_idx, page } => {
                 self.handle_city_picker_tap(x, y, province_idx, page)
             }
-        }
-    }
-
-    fn handle_settings_dropdown_tap(
-        &mut self,
-        x: i32,
-        y: i32,
-        fonts: Option<&FontSet>,
-    ) -> UpdateResult {
-        if matches!(self.screen, Screen::Reader(_)) {
-            return self.handle_reader_settings_tap(x, y, fonts);
-        }
-        let panel_bottom = TOP_BAR_H + SETTINGS_DROPDOWN_H;
-        if y >= panel_bottom {
-            if let Screen::Reader(ref mut s) = self.screen {
-                s.menu_state = ReaderMenuState::Closed;
-            }
-            return UpdateResult::Redraw { flashing: false };
-        }
-
-        let start_y = TOP_BAR_H + 24;
-        if y < start_y {
-            return UpdateResult::None;
-        }
-        let row_idx = (y - start_y).div_euclid(OVERLAY_ROW_H);
-
-        if row_idx == 0 {
-            if x > self.width / 2 {
-                if let Screen::Reader(ref mut s) = self.screen {
-                    s.menu_state = ReaderMenuState::DisplaySettings;
-                }
-                return UpdateResult::Redraw { flashing: false };
-            }
-            return UpdateResult::None;
-        }
-
-        let (minus_x0, minus_x1, _val_x0, _val_x1, plus_x0, plus_x1) =
-            self.settings_row_control_bounds();
-        let switch_w = OVERLAY_BTN_W + 44;
-        let switch_x = plus_x0 + OVERLAY_BTN_W - switch_w;
-        if row_idx == 5 {
-            if x >= minus_x0 && x <= plus_x1 {
-                if let Screen::Reader(ref mut s) = self.screen {
-                    s.menu_state = ReaderMenuState::CityPicker {
-                        province_idx: None,
-                        page: 0,
-                    };
-                }
-                return UpdateResult::Redraw { flashing: false };
-            }
-            return UpdateResult::None;
-        }
-        if row_idx == 6 {
-            if x >= switch_x && x <= switch_x + switch_w {
-                self.ssh_enabled_requested = !self.ssh_enabled_requested;
-                return UpdateResult::SshChanged;
-            }
-            return UpdateResult::None;
-        }
-        if row_idx == 7 {
-            if x >= switch_x && x <= switch_x + switch_w {
-                self.ssh_password_entry = Some(SshPasswordEntry {
-                    first: String::new(),
-                    current: String::new(),
-                    confirming: false,
-                    uppercase: false,
-                    error: None,
-                });
-                return UpdateResult::Redraw { flashing: false };
-            }
-            return UpdateResult::None;
-        }
-        if row_idx == 8 {
-            if x >= switch_x && x <= switch_x + switch_w {
-                self.ssh_settings.allow_passwordless = !self.ssh_settings.allow_passwordless;
-                return self.save_ssh_settings();
-            }
-            return UpdateResult::None;
-        }
-        let delta_sign = if x >= minus_x0 && x <= minus_x1 {
-            Some(-1)
-        } else if x >= plus_x0 && x <= plus_x1 {
-            Some(1)
-        } else {
-            None
-        };
-        let Some(sign) = delta_sign else {
-            return UpdateResult::None;
-        };
-
-        let changed = match row_idx {
-            1 => self
-                .state
-                .settings
-                .adjust_font_size(sign as f32 * LayoutSettings::FONT_SIZE_STEP),
-            2 => self
-                .state
-                .settings
-                .adjust_line_height(sign as f32 * LayoutSettings::LINE_HEIGHT_STEP),
-            3 => self
-                .state
-                .settings
-                .adjust_margin(sign * LayoutSettings::MARGIN_STEP),
-            4 => {
-                let ok = self.state.adjust_sleep_timeout(sign);
-                if ok {
-                    self.save_state();
-                }
-                return if ok {
-                    UpdateResult::Redraw { flashing: false }
-                } else {
-                    UpdateResult::None
-                };
-            }
-            _ => false,
-        };
-
-        if changed {
-            self.reflow_current_chapter(fonts);
-            self.record_current_progress();
-            UpdateResult::Redraw { flashing: false }
-        } else {
-            UpdateResult::None
         }
     }
 
@@ -2527,7 +3065,7 @@ impl App {
     ) -> UpdateResult {
         if y < TOP_BAR_H + 24 || y > TOP_BAR_H + 500 {
             if let Screen::Reader(ref mut s) = self.screen {
-                s.menu_state = ReaderMenuState::Closed;
+                s.menu_state = ReaderMenuState::TopBar;
             }
             return UpdateResult::Redraw { flashing: false };
         }
@@ -2577,24 +3115,32 @@ impl App {
     }
 
     fn set_active_brightness(&mut self, level: u8) {
-        let level = level.clamp(device::FRONTLIGHT_MIN, device::FRONTLIGHT_MAX);
+        let level = snap_brightness(level.clamp(device::FRONTLIGHT_MIN, device::FRONTLIGHT_MAX));
+        let stored = if self.state.night_mode {
+            self.state.night_brightness
+        } else {
+            self.state.day_brightness
+        };
+        if level == self.frontlight && level == stored {
+            return; // No change: skip set_frontlight + save_state.
+        }
         self.frontlight = level;
         if self.state.night_mode {
             self.state.night_brightness = level;
         } else {
             self.state.day_brightness = level;
         }
-        device::set_frontlight(level);
+        device::set_frontlight_logged(level, "set-active-brightness");
         self.save_state();
     }
 
     fn handle_display_settings_tap(&mut self, x: i32, y: i32) -> UpdateResult {
         if y < TOP_BAR_H + 24 || y > TOP_BAR_H + 620 {
             if let Screen::Reader(ref mut s) = self.screen {
-                s.menu_state = ReaderMenuState::TopBar;
+                s.menu_state = ReaderMenuState::Settings;
             }
             if matches!(self.screen, Screen::Library { .. }) {
-                self.library_menu = LibraryMenuState::Quick;
+                self.library_menu = LibraryMenuState::Settings;
             }
             return UpdateResult::Redraw { flashing: false };
         }
@@ -2603,56 +3149,53 @@ impl App {
         let button_right = self.width - MENU_SIDE_MARGIN - OVERLAY_BTN_W;
         let row = y - TOP_BAR_H;
         if row >= 100 && row < 190 {
-            let next = if x >= button_left && x <= button_left + OVERLAY_BTN_W {
-                Some(self.frontlight.saturating_sub(1))
+            let before = self.active_brightness_step();
+            if x >= button_left && x <= button_left + OVERLAY_BTN_W {
+                self.adjust_active_brightness_step(-1);
             } else if x >= button_right {
-                Some((self.frontlight + 1).min(device::FRONTLIGHT_MAX))
+                self.adjust_active_brightness_step(1);
             } else if x >= bar_x0 && x <= bar_x1 {
-                let frac = ((x - bar_x0) as f32 / (bar_x1 - bar_x0).max(1) as f32).clamp(0.0, 1.0);
-                Some((frac * device::FRONTLIGHT_MAX as f32).round() as u8)
-            } else {
-                None
-            };
-            if let Some(level) = next {
-                self.set_active_brightness(level);
-                return UpdateResult::Redraw { flashing: false };
+                let frac = (x - bar_x0) as f32 / (bar_x1 - bar_x0).max(1) as f32;
+                self.set_active_brightness_step_from_frac(frac);
             }
+            return if self.active_brightness_step() != before {
+                UpdateResult::Redraw { flashing: false }
+            } else {
+                UpdateResult::None
+            };
         } else if row >= 260 && row < 350 && x > self.width - MENU_SIDE_MARGIN - OVERLAY_BTN_W - 60
         {
-            self.state.night_mode = !self.state.night_mode;
-            self.frontlight = if self.state.night_mode {
-                self.state.night_brightness
-            } else {
-                self.state.day_brightness
-            };
-            device::set_frontlight(self.frontlight);
-            self.save_state();
+            self.toggle_night_mode();
             return UpdateResult::Redraw { flashing: true };
         } else if self.state.night_mode && row >= 390 && row < 510 {
+            let cur_step = brightness_step(self.state.night_brightness) as i32;
             let next = if x >= button_left && x <= button_left + OVERLAY_BTN_W {
-                Some(self.state.night_brightness.saturating_sub(1))
+                Some(brightness_level_for_step((cur_step - 1).clamp(1, BRIGHTNESS_STEPS as i32) as u8))
             } else if x >= button_right {
-                Some((self.state.night_brightness + 1).min(device::FRONTLIGHT_MAX))
+                Some(brightness_level_for_step((cur_step + 1).clamp(1, BRIGHTNESS_STEPS as i32) as u8))
             } else if x >= bar_x0 && x <= bar_x1 {
                 let frac = ((x - bar_x0) as f32 / (bar_x1 - bar_x0).max(1) as f32).clamp(0.0, 1.0);
-                Some((frac * device::FRONTLIGHT_MAX as f32).round() as u8)
+                Some(brightness_level_for_step(brightness_step_from_frac(frac)))
             } else {
                 None
             };
             if let Some(level) = next {
-                self.state.night_brightness =
-                    level.clamp(device::FRONTLIGHT_MIN, device::FRONTLIGHT_MAX);
-                self.frontlight = self.state.night_brightness;
-                device::set_frontlight(self.frontlight);
-                self.save_state();
-                return UpdateResult::Redraw { flashing: false };
+                // night_mode is on in this row, so this writes the
+                // night level and early-returns when unchanged.
+                let before = self.active_brightness_step();
+                self.set_active_brightness(level);
+                return if self.active_brightness_step() != before {
+                    UpdateResult::Redraw { flashing: false }
+                } else {
+                    UpdateResult::None
+                };
             }
         } else if row >= 520 {
             if let Screen::Reader(ref mut s) = self.screen {
-                s.menu_state = ReaderMenuState::TopBar;
+                s.menu_state = ReaderMenuState::Settings;
             }
             if matches!(self.screen, Screen::Library { .. }) {
-                self.library_menu = LibraryMenuState::Quick;
+                self.library_menu = LibraryMenuState::Settings;
             }
             return UpdateResult::Redraw { flashing: false };
         }
@@ -2799,11 +3342,13 @@ impl App {
                         s.page_idx = target_page;
                         s.menu_state = ReaderMenuState::Closed;
                     }
+                    self.error_banner = None;
                     self.record_current_progress();
                     self.turns_since_full_refresh = 0;
                     UpdateResult::Redraw { flashing: true }
                 } else {
-                    UpdateResult::None
+                    self.error_banner = Some("章节读取失败，无法跳转".to_string());
+                    UpdateResult::Redraw { flashing: false }
                 }
             }
         }
@@ -2879,10 +3424,12 @@ impl App {
                 }
                 Err(err) => {
                     eprintln!("[easydu] prev chapter load failed: {err}");
-                    UpdateResult::None
+                    self.error_banner = Some("上一章读取失败".to_string());
+                    UpdateResult::Redraw { flashing: false }
                 }
             }
         } else {
+            self.error_banner = None;
             self.record_current_progress();
             let flashing = self.next_turn_flashing();
             UpdateResult::Redraw { flashing }
@@ -2918,13 +3465,15 @@ impl App {
                         s.pages = pages;
                         s.page_idx = 0;
                     }
+                    self.error_banner = None;
                     self.record_current_progress();
                     let flashing = self.next_turn_flashing();
                     UpdateResult::Redraw { flashing }
                 }
                 Err(err) => {
                     eprintln!("[easydu] next chapter load failed: {err}");
-                    UpdateResult::None
+                    self.error_banner = Some("下一章读取失败".to_string());
+                    UpdateResult::Redraw { flashing: false }
                 }
             }
         } else {
@@ -2946,7 +3495,7 @@ impl App {
                 LibraryMenuState::Quick => self.render_library_quick_menu(canvas, fonts),
                 LibraryMenuState::Settings => self.render_library_settings(canvas, fonts),
                 LibraryMenuState::DisplaySettings => self.render_display_settings(canvas, fonts),
-                LibraryMenuState::CityPicker { province_idx, page } => {
+                LibraryMenuState::CityPicker { province_idx, page, .. } => {
                     self.render_city_picker(canvas, fonts, province_idx, page)
                 }
             }
@@ -2954,18 +3503,51 @@ impl App {
         if self.ssh_password_entry.is_some() {
             self.render_ssh_password_entry(canvas, fonts);
         }
+        if matches!(self.screen, Screen::Reader(_)) {
+            if let Some(ref err) = self.error_banner {
+                let strip_h = 72;
+                let strip_y = self.height - READER_FOOTER_H - strip_h - 12;
+                canvas.fill_rect(0, strip_y, self.width, strip_h, COLOR_WHITE);
+                canvas.draw_hline(0, strip_y, self.width, 2, COLOR_BLACK);
+                canvas.draw_hline(0, strip_y + strip_h - 2, self.width, 2, COLOR_BLACK);
+                let txt = fonts.truncate_text(
+                    err,
+                    28.0,
+                    (self.width - MENU_SIDE_MARGIN * 2) as f32,
+                );
+                canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, strip_y + 20, &txt, 28.0, COLOR_BLACK);
+            }
+        }
         if self.state.night_mode {
             canvas.invert_rows(0, self.height);
         }
     }
 
     fn render_library(&mut self, canvas: &mut Canvas, fonts: &FontSet, page_idx: usize) {
-        canvas.draw_text_line_bold(fonts, GRID_MARGIN_X, 46, "EasyDu · 书架", 42.0, COLOR_BLACK);
-        let btn_x = self.width - MENU_SIDE_MARGIN - MENU_TAB_W;
-        let btn_y = (TOP_BAR_H - MENU_BTN_H) / 2;
-        canvas.draw_rect_border(btn_x, btn_y, MENU_TAB_W, MENU_BTN_H, 3, COLOR_BLACK);
-        canvas.draw_text_centered(fonts, btn_x, btn_y, MENU_TAB_W, MENU_BTN_H, "···", 36.0, COLOR_BLACK);
-        canvas.draw_hline(0, TOP_BAR_H - 3, self.width, 3, COLOR_BLACK);
+        // Left title (书架 / current layer) is always shown so the user
+        // knows where they are. The [ ··· ] button and divider appear
+        // only after a center tap; a dropdown menu keeps them up.
+        // Grid layout below never moves either way.
+        {
+            // In a sub-layer the left side is a back button naming the
+            // layer above; the current layer title follows it.
+            let mut title_x = GRID_MARGIN_X;
+            if let Some(label) = self.library_back_label() {
+                let bw = back_button_width(label);
+                let btn_y = (TOP_BAR_H - MENU_BTN_H) / 2;
+                canvas.draw_rect_border(MENU_SIDE_MARGIN, btn_y, bw, MENU_BTN_H, 3, COLOR_BLACK);
+                canvas.draw_text_centered(fonts, MENU_SIDE_MARGIN, btn_y, bw, MENU_BTN_H, label, 30.0, COLOR_BLACK);
+                title_x = MENU_SIDE_MARGIN + bw + 28;
+            }
+            canvas.draw_text_line_bold(fonts, title_x, 46, self.library_current_layer_title(), 42.0, COLOR_BLACK);
+            if self.library_top_bar_visible || self.library_menu != LibraryMenuState::Closed {
+                let btn_x = self.width - MENU_SIDE_MARGIN - MENU_TAB_W;
+                let btn_y = (TOP_BAR_H - MENU_BTN_H) / 2;
+                canvas.draw_rect_border(btn_x, btn_y, MENU_TAB_W, MENU_BTN_H, 3, COLOR_BLACK);
+                canvas.draw_text_centered(fonts, btn_x, btn_y, MENU_TAB_W, MENU_BTN_H, "···", 36.0, COLOR_BLACK);
+                canvas.draw_hline(0, TOP_BAR_H - 3, self.width, 3, COLOR_BLACK);
+            }
+        }
 
         if let Some(ref err) = self.error_banner {
             let max_info_w = (self.width - GRID_MARGIN_X * 2) as f32;
@@ -3000,7 +3582,12 @@ impl App {
                 let book = self.books[idx].clone();
                 let progress = self.state.get_progress(&book.key).cloned();
 
-                if let Some(pixels) = self.cover_cache.get_or_load(&book) {
+                let cover_pixels = if self.defer_cover_decode {
+                    self.cover_cache.get_cached(&book)
+                } else {
+                    self.cover_cache.get_or_load(&book)
+                };
+                if let Some(pixels) = cover_pixels {
                     canvas.blit_y8(cx, cy, pixels, GRID_CELL_W, GRID_COVER_H);
                     canvas.draw_rect_border(cx, cy, GRID_CELL_W, GRID_COVER_H, 2, COLOR_BLACK);
                 } else {
@@ -3016,7 +3603,7 @@ impl App {
                         COLOR_LIGHT_GRAY,
                     );
                     let title_lines = wrap_paragraph_lines(
-                        |s| fonts.measure_text(s, 28.0),
+                        |s| fonts.measure_text_styled(s, 28.0, true),
                         &book.title,
                         (GRID_CELL_W - 60) as f32,
                     );
@@ -3024,7 +3611,7 @@ impl App {
                     let block_h = shown_lines.len() as i32 * 40;
                     let mut ty = cy + (GRID_COVER_H - block_h) / 2 - 20;
                     for line in &shown_lines {
-                        let lw = fonts.measure_text(line, 28.0).round() as i32;
+                        let lw = fonts.measure_text_styled(line, 28.0, true).round() as i32;
                         canvas.draw_text_line_bold(
                             fonts,
                             cx + (GRID_CELL_W - lw) / 2,
@@ -3129,63 +3716,117 @@ impl App {
         );
     }
 
-    fn render_library_quick_menu(&self, canvas: &mut Canvas, fonts: &FontSet) {
-        let y = TOP_BAR_H;
-        let h = 7 * OVERLAY_ROW_H;
-        canvas.fill_rect(0, y, self.width, h, COLOR_WHITE);
-        canvas.draw_rect_border(0, y, self.width, h, 2, COLOR_BLACK);
+    /// Full-width dropdown shell under the top bar: white panel, row dividers,
+    /// thick bottom edge. Rows are OVERLAY_ROW_H tall for finger taps.
+    fn render_dropdown_shell(&self, canvas: &mut Canvas, rows: i32) {
+        let h = rows * OVERLAY_ROW_H;
+        canvas.fill_rect(0, TOP_BAR_H, self.width, h, COLOR_WHITE);
+        for row in 1..rows {
+            canvas.draw_hline(
+                MENU_SIDE_MARGIN,
+                TOP_BAR_H + row * OVERLAY_ROW_H,
+                self.width - MENU_SIDE_MARGIN * 2,
+                1,
+                COLOR_LIGHT_GRAY,
+            );
+        }
+        canvas.draw_hline(0, TOP_BAR_H + h - 4, self.width, 4, COLOR_BLACK);
+    }
+
+    fn render_brightness_row(&self, canvas: &mut Canvas, fonts: &FontSet, ry: i32) {
         let (bar_x0, bar_x1) = self.brightness_bar_bounds();
         let minus_x = 220;
         let plus_x = self.width - MENU_SIDE_MARGIN - OVERLAY_BTN_W;
+        canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, ry + 62, "亮度", 32.0, COLOR_BLACK);
+        for (bx, label) in [(minus_x, "−"), (plus_x, "+")] {
+            canvas.draw_rect_border(bx, ry + 14, OVERLAY_BTN_W, OVERLAY_BTN_H, 2, COLOR_BLACK);
+            canvas.draw_text_centered(fonts, bx, ry + 14, OVERLAY_BTN_W, OVERLAY_BTN_H, label, 36.0, COLOR_BLACK);
+        }
+        let bar_w = bar_x1 - bar_x0;
+        let step = self.active_brightness_step();
+        render_brightness_bar(canvas, bar_x0, ry + 40, bar_w, 20, step, 1);
+        canvas.draw_text_line(fonts, MENU_SIDE_MARGIN + 96, ry + 62, &format!("{step}/{BRIGHTNESS_STEPS}"), 26.0, COLOR_GRAY);
+    }
+
+    fn render_night_row(&self, canvas: &mut Canvas, fonts: &FontSet, ry: i32) {
+        let switch_w = 190;
+        let switch_x = self.width - MENU_SIDE_MARGIN - switch_w;
+        canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, ry + 62, "夜间模式", 32.0, COLOR_BLACK);
+        canvas.draw_rect_border(switch_x, ry + 14, switch_w, OVERLAY_BTN_H, 2, COLOR_BLACK);
+        canvas.draw_text_centered(
+            fonts,
+            switch_x,
+            ry + 14,
+            switch_w,
+            OVERLAY_BTN_H,
+            if self.state.night_mode { "● 开启" } else { "○ 关闭" },
+            28.0,
+            COLOR_BLACK,
+        );
+    }
+
+    /// Label left, optional current value + chevron right-aligned.
+    fn render_menu_link_row(&self, canvas: &mut Canvas, fonts: &FontSet, ry: i32, label: &str, value: Option<&str>) {
+        canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, ry + 62, label, 32.0, COLOR_BLACK);
+        let right = match value {
+            Some(v) => format!("{v}  ›"),
+            None => "›".to_string(),
+        };
+        let w = fonts.measure_text(&right, 28.0).round() as i32;
+        canvas.draw_text_line(fonts, self.width - MENU_SIDE_MARGIN - w, ry + 62, &right, 28.0, COLOR_DARK);
+    }
+
+    fn render_library_quick_menu(&self, canvas: &mut Canvas, fonts: &FontSet) {
+        self.render_dropdown_shell(canvas, 7);
         let switch_w = 190;
         let switch_x = self.width - MENU_SIDE_MARGIN - switch_w;
         for row in 0..7 {
-            let ry = y + row * OVERLAY_ROW_H;
-            if row > 0 { canvas.draw_hline(MENU_SIDE_MARGIN, ry, self.width - MENU_SIDE_MARGIN * 2, 1, COLOR_LIGHT_GRAY); }
-            let baseline = ry + 62;
+            let ry = quick_menu_row_y(row);
             match row {
-                0 => {
-                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, baseline, "亮度", 30.0, COLOR_BLACK);
-                    for (bx, label) in [(minus_x, "−"), (plus_x, "+")] {
-                        canvas.draw_rect_border(bx, ry + 14, OVERLAY_BTN_W, 72, 2, COLOR_BLACK);
-                        canvas.draw_text_centered(fonts, bx, ry + 14, OVERLAY_BTN_W, 72, label, 36.0, COLOR_BLACK);
-                    }
-                    let bar_w = bar_x1 - bar_x0;
-                    canvas.fill_rect(bar_x0, ry + 48, bar_w, 20, COLOR_SOFT_BG);
-                    canvas.draw_rect_border(bar_x0, ry + 48, bar_w, 20, 1, COLOR_BLACK);
-                    let fill = ((self.frontlight as f32 / device::FRONTLIGHT_MAX as f32) * bar_w as f32).round() as i32;
-                    canvas.fill_rect(bar_x0, ry + 48, fill.clamp(0, bar_w), 20, COLOR_BLACK);
-                    let pct = self.frontlight as u32 * 100 / device::FRONTLIGHT_MAX.max(1) as u32;
-                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN + 90, baseline, &format!("{pct}%"), 26.0, COLOR_GRAY);
-                }
-                1 => {
-                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, baseline, "夜间模式", 30.0, COLOR_BLACK);
-                    canvas.draw_rect_border(switch_x, ry + 14, switch_w, 72, 2, COLOR_BLACK);
-                    canvas.draw_text_centered(fonts, switch_x, ry + 14, switch_w, 72, if self.state.night_mode { "● 开启" } else { "○ 关闭" }, 28.0, COLOR_BLACK);
-                }
+                QUICK_MENU_BRIGHTNESS_ROW => self.render_brightness_row(canvas, fonts, ry),
+                QUICK_MENU_NIGHT_ROW => self.render_night_row(canvas, fonts, ry),
                 2 => {
-                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, baseline, "排序方式", 30.0, COLOR_BLACK);
-                    let value = match self.state.library_sort { LibrarySortMode::Recent => "最近阅读", LibrarySortMode::Title => "书名" };
-                    canvas.draw_text_line(fonts, switch_x - 160, baseline, value, 28.0, COLOR_DARK);
-                    canvas.draw_text_line(fonts, switch_x + 150, baseline, "切换", 26.0, COLOR_GRAY);
+                    let value = match self.state.library_sort {
+                        LibrarySortMode::Recent => "最近阅读",
+                        LibrarySortMode::Title => "书名",
+                    };
+                    self.render_menu_link_row(canvas, fonts, ry, "排序方式", Some(value));
                 }
                 3 => {
-                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, baseline, "屏保", 30.0, COLOR_BLACK);
-                    canvas.draw_text_line(fonts, switch_x - 160, baseline, &self.screensaver_city, 28.0, COLOR_DARK);
-                    canvas.draw_text_line(fonts, switch_x + 110, baseline, "选择 ›", 26.0, COLOR_GRAY);
+                    let city = self.screensaver_city.clone();
+                    self.render_menu_link_row(canvas, fonts, ry, "屏保", Some(&city));
                 }
                 4 => {
-                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, baseline, "SSH 服务", 30.0, COLOR_BLACK);
-                    let status = fonts.truncate_text(&self.ssh_message, 25.0, (switch_x - MENU_SIDE_MARGIN - 30) as f32);
-                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN + 180, baseline, &status, 24.0, if self.ssh_running { COLOR_DARK } else { COLOR_GRAY });
-                    canvas.draw_rect_border(switch_x, ry + 14, switch_w, 72, 2, COLOR_BLACK);
-                    canvas.draw_text_centered(fonts, switch_x, ry + 14, switch_w, 72, if self.ssh_enabled_requested { "关闭" } else { "开启" }, 28.0, COLOR_BLACK);
+                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, ry + 62, "SSH 服务", 32.0, COLOR_BLACK);
+                    let status_x = MENU_SIDE_MARGIN + 196;
+                    let status = fonts.truncate_text(
+                        &self.ssh_message,
+                        25.0,
+                        (switch_x - status_x - 20).max(40) as f32,
+                    );
+                    canvas.draw_text_line(
+                        fonts,
+                        status_x,
+                        ry + 62,
+                        &status,
+                        25.0,
+                        if self.ssh_running { COLOR_DARK } else { COLOR_GRAY },
+                    );
+                    canvas.draw_rect_border(switch_x, ry + 14, switch_w, OVERLAY_BTN_H, 2, COLOR_BLACK);
+                    canvas.draw_text_centered(
+                        fonts,
+                        switch_x,
+                        ry + 14,
+                        switch_w,
+                        OVERLAY_BTN_H,
+                        if self.ssh_enabled_requested { "关闭" } else { "开启" },
+                        28.0,
+                        COLOR_BLACK,
+                    );
                 }
-                5 => {
-                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, baseline, "设置 ›", 30.0, COLOR_BLACK);
-                }
+                5 => self.render_menu_link_row(canvas, fonts, ry, "设置", None),
                 6 => {
-                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, baseline, "退出 EasyDu", 30.0, COLOR_BLACK);
+                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, ry + 62, "退出 EasyDu", 32.0, COLOR_BLACK);
                 }
                 _ => {}
             }
@@ -3821,7 +4462,7 @@ impl App {
         canvas.draw_rect_border(rect.x, rect.y, rect.w, rect.h, 3, COLOR_BLACK);
 
         let head_max_w = (rect.w - CARD_PAD_X * 2 - 90) as f32;
-        let head_text = fonts.truncate_text(title, 42.0, head_max_w);
+        let head_text = fonts.truncate_text_styled(title, 42.0, true, head_max_w);
         canvas.draw_text_line_bold(
             fonts,
             rect.x + CARD_PAD_X,
@@ -4299,17 +4940,19 @@ impl App {
     fn render_reader_overlay(&self, canvas: &mut Canvas, fonts: &FontSet, s: &ReaderSession) {
         canvas.fill_rect(0, 0, self.width, TOP_BAR_H, COLOR_WHITE);
         let btn_y = (TOP_BAR_H - MENU_BTN_H) / 2;
-        let ((back_x0, _back_x1), (toc_x0, _toc_x1), (set_x0, _set_x1)) =
+        let ((back_x0, back_x1), (toc_x0, _toc_x1), (set_x0, _set_x1)) =
             self.top_bar_button_bounds();
 
-        canvas.draw_rect_border(back_x0, btn_y, BACK_BTN_W, MENU_BTN_H, 3, COLOR_BLACK);
+        let back_label = self.reader_back_label();
+        let back_w = back_x1 - back_x0;
+        canvas.draw_rect_border(back_x0, btn_y, back_w, MENU_BTN_H, 3, COLOR_BLACK);
         canvas.draw_text_centered(
             fonts,
             back_x0,
             btn_y,
-            BACK_BTN_W,
+            back_w,
             MENU_BTN_H,
-            "‹ 书架",
+            back_label,
             30.0,
             COLOR_BLACK,
         );
@@ -4343,7 +4986,8 @@ impl App {
 
         let set_active = matches!(
             s.menu_state,
-            ReaderMenuState::Settings
+            ReaderMenuState::TopBar
+                | ReaderMenuState::Settings
                 | ReaderMenuState::DisplaySettings
                 | ReaderMenuState::CityPicker { .. }
         );
@@ -4374,7 +5018,7 @@ impl App {
         }
 
         let time_str = device::format_hhmm(self.state.utc_offset_minutes);
-        let time_x = back_x0 + BACK_BTN_W + 16;
+        let time_x = back_x1 + 16;
         let time_w = (toc_x0 - 16 - time_x).max(80);
         canvas.draw_text_centered_bold(
             fonts,
@@ -4391,7 +5035,7 @@ impl App {
         match s.menu_state {
             ReaderMenuState::Closed => {}
             ReaderMenuState::TopBar => self.render_reader_quick_menu(canvas, fonts),
-            ReaderMenuState::Settings => self.render_settings_dropdown(canvas, fonts),
+            ReaderMenuState::Settings => self.render_reader_settings(canvas, fonts),
             ReaderMenuState::DisplaySettings => self.render_display_settings(canvas, fonts),
             ReaderMenuState::Toc { scroll_px } => {
                 self.render_toc_panel(canvas, fonts, s, scroll_px)
@@ -4403,27 +5047,21 @@ impl App {
     }
 
     fn render_reader_quick_menu(&self, canvas: &mut Canvas, fonts: &FontSet) {
-        let w = 460;
-        let x = (self.width - w) / 2;
-        let y = TOP_BAR_H;
-        canvas.fill_rect(x, y, w, 150, COLOR_WHITE);
-        canvas.draw_rect_border(x, y, w, 150, 2, COLOR_BLACK);
-        canvas.draw_text_line(fonts, x + 28, y + 55, "亮度", 32.0, COLOR_BLACK);
-        canvas.draw_text_line(fonts, x + w - 150, y + 55, "打开 ›", 28.0, COLOR_DARK);
-        canvas.draw_hline(x + 20, y + 82, w - 40, 1, COLOR_LIGHT_GRAY);
-        canvas.draw_text_line(fonts, x + 28, y + 126, "夜间模式", 25.0, COLOR_GRAY);
-        canvas.draw_text_line(
-            fonts,
-            x + w - 150,
-            y + 126,
-            if self.state.night_mode {
-                "开启"
-            } else {
-                "关闭"
-            },
-            24.0,
-            COLOR_GRAY,
-        );
+        self.render_dropdown_shell(canvas, 6);
+        for row in 0..6 {
+            let ry = quick_menu_row_y(row);
+            match row {
+                QUICK_MENU_BRIGHTNESS_ROW => self.render_brightness_row(canvas, fonts, ry),
+                QUICK_MENU_NIGHT_ROW => self.render_night_row(canvas, fonts, ry),
+                2 => self.render_menu_link_row(canvas, fonts, ry, "字号与版式", Some("A")),
+                3 => self.render_menu_link_row(canvas, fonts, ry, "目录", None),
+                4 => self.render_menu_link_row(canvas, fonts, ry, "设置", None),
+                5 => {
+                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, ry + 62, "退出 EasyDu", 32.0, COLOR_BLACK);
+                }
+                _ => {}
+            }
+        }
     }
 
     fn city_picker_cell_rect(&self, idx_on_page: usize) -> CardRect {
@@ -4453,21 +5091,21 @@ impl App {
         let panel_bottom = TOP_BAR_H + CITY_PICKER_H;
         if y >= panel_bottom {
             if let Screen::Reader(ref mut s) = self.screen {
-                s.menu_state = ReaderMenuState::Closed;
+                s.menu_state = ReaderMenuState::Settings;
             }
             return UpdateResult::Redraw { flashing: false };
         }
 
         let header_bottom = TOP_BAR_H + CITY_PICKER_HEADER_H;
         if y < header_bottom {
-            let back_set_x0 = self.width - MENU_SIDE_MARGIN - 180;
+            let back_set_x0 = self.width - MENU_SIDE_MARGIN - 280;
             if x >= back_set_x0 {
                 if let Screen::Reader(ref mut s) = self.screen {
                     s.menu_state = ReaderMenuState::Settings;
                 }
                 return UpdateResult::Redraw { flashing: false };
             }
-            if province_idx.is_some() && x <= MENU_SIDE_MARGIN + 220 {
+            if province_idx.is_some() && x <= MENU_SIDE_MARGIN + 280 {
                 if let Screen::Reader(ref mut s) = self.screen {
                     s.menu_state = ReaderMenuState::CityPicker {
                         province_idx: None,
@@ -4577,7 +5215,7 @@ impl App {
                 );
             }
             Some(p) => {
-                let back_w = 190;
+                let back_w = back_button_width("‹ 选择省份");
                 canvas.fill_rect(MENU_SIDE_MARGIN, header_btn_y, back_w, 58, COLOR_SOFT_BG);
                 canvas.draw_rect_border(MENU_SIDE_MARGIN, header_btn_y, back_w, 58, 2, COLOR_BLACK);
                 canvas.draw_text_centered(
@@ -4586,7 +5224,7 @@ impl App {
                     header_btn_y,
                     back_w,
                     58,
-                    "‹ 返回省份",
+                    "‹ 选择省份",
                     28.0,
                     COLOR_BLACK,
                 );
@@ -4601,7 +5239,14 @@ impl App {
                 );
             }
         }
-        let back_set_w = 160;
+        let back_set_label = match self.screen {
+            Screen::Reader(_) => "‹ 设置",
+            Screen::Library { .. } => match self.library_menu {
+                LibraryMenuState::CityPicker { return_to_settings: true, .. } => "‹ 设备设置",
+                _ => "‹ 菜单",
+            },
+        };
+        let back_set_w = back_button_width(back_set_label);
         let back_set_x = self.width - MENU_SIDE_MARGIN - back_set_w;
         canvas.fill_rect(back_set_x, header_btn_y, back_set_w, 58, COLOR_SOFT_BG);
         canvas.draw_rect_border(back_set_x, header_btn_y, back_set_w, 58, 2, COLOR_BLACK);
@@ -4611,7 +5256,7 @@ impl App {
             header_btn_y,
             back_set_w,
             58,
-            "返回设置",
+            back_set_label,
             28.0,
             COLOR_BLACK,
         );
@@ -4759,333 +5404,6 @@ impl App {
         }
     }
 
-    fn render_settings_dropdown(&self, canvas: &mut Canvas, fonts: &FontSet) {
-        if matches!(self.screen, Screen::Reader(_)) {
-            self.render_reader_settings(canvas, fonts);
-            return;
-        }
-        let panel_y = TOP_BAR_H;
-        canvas.fill_rect(0, panel_y, self.width, SETTINGS_DROPDOWN_H, COLOR_WHITE);
-        canvas.draw_hline(
-            0,
-            panel_y + SETTINGS_DROPDOWN_H - 4,
-            self.width,
-            4,
-            COLOR_BLACK,
-        );
-
-        let start_y = panel_y + 24;
-
-        // Row 0: link to the shared brightness and night mode panel.
-        canvas.draw_text_line(
-            fonts,
-            MENU_SIDE_MARGIN,
-            start_y + 32,
-            "亮度与夜间模式",
-            32.0,
-            COLOR_BLACK,
-        );
-        canvas.draw_text_line(
-            fonts,
-            self.width - MENU_SIDE_MARGIN - 160,
-            start_y + 32,
-            "打开 ›",
-            28.0,
-            COLOR_DARK,
-        );
-
-        let (minus_x0, _minus_x1, val_x0, _val_x1, plus_x0, _plus_x1) =
-            self.settings_row_control_bounds();
-
-        canvas.draw_hline(
-            MENU_SIDE_MARGIN,
-            start_y + OVERLAY_ROW_H,
-            self.width - MENU_SIDE_MARGIN * 2,
-            1,
-            COLOR_LIGHT_GRAY,
-        );
-
-        let sleep_label = if self.state.sleep_timeout_mins == 0 {
-            "从不".to_string()
-        } else {
-            format!("{} 分钟", self.state.sleep_timeout_mins)
-        };
-        let rows: [(&str, String); 4] = [
-            (
-                "字号",
-                format!("{}", self.state.settings.font_size.round() as i32),
-            ),
-            ("行距", format!("{:.2}", self.state.settings.line_height)),
-            ("边距", format!("{}", self.state.settings.side_margin)),
-            ("休眠", sleep_label),
-        ];
-
-        for (idx, (label, val)) in rows.iter().enumerate() {
-            let row_y = start_y + (idx as i32 + 1) * OVERLAY_ROW_H;
-            let btn_y = row_y + (OVERLAY_ROW_H - OVERLAY_BTN_H) / 2;
-
-            canvas.draw_text_line(
-                fonts,
-                MENU_SIDE_MARGIN,
-                row_y + 32,
-                label,
-                32.0,
-                COLOR_BLACK,
-            );
-
-            canvas.fill_rect(minus_x0, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, COLOR_SOFT_BG);
-            canvas.draw_rect_border(
-                minus_x0,
-                btn_y,
-                OVERLAY_BTN_W,
-                OVERLAY_BTN_H,
-                2,
-                COLOR_BLACK,
-            );
-            canvas.draw_text_centered(
-                fonts,
-                minus_x0,
-                btn_y,
-                OVERLAY_BTN_W,
-                OVERLAY_BTN_H,
-                "-",
-                40.0,
-                COLOR_BLACK,
-            );
-
-            canvas.draw_text_centered(
-                fonts,
-                val_x0,
-                btn_y,
-                OVERLAY_VAL_W,
-                OVERLAY_BTN_H,
-                val,
-                32.0,
-                COLOR_DARK,
-            );
-
-            canvas.fill_rect(plus_x0, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, COLOR_SOFT_BG);
-            canvas.draw_rect_border(plus_x0, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, 2, COLOR_BLACK);
-            canvas.draw_text_centered(
-                fonts,
-                plus_x0,
-                btn_y,
-                OVERLAY_BTN_W,
-                OVERLAY_BTN_H,
-                "+",
-                40.0,
-                COLOR_BLACK,
-            );
-        }
-
-        // Row 5: 屏保地点
-        let city_row_y = start_y + 5 * OVERLAY_ROW_H;
-        let city_btn_y = city_row_y + (OVERLAY_ROW_H - OVERLAY_BTN_H) / 2;
-        canvas.draw_hline(
-            MENU_SIDE_MARGIN,
-            city_row_y,
-            self.width - MENU_SIDE_MARGIN * 2,
-            1,
-            COLOR_LIGHT_GRAY,
-        );
-        canvas.draw_text_line(
-            fonts,
-            MENU_SIDE_MARGIN,
-            city_row_y + 32,
-            "屏保地点",
-            32.0,
-            COLOR_BLACK,
-        );
-        let switch_w = OVERLAY_BTN_W + 44;
-        let switch_x = plus_x0 + OVERLAY_BTN_W - switch_w;
-        let city_val_w = (switch_x - minus_x0 - 16).max(80);
-        canvas.draw_text_centered(
-            fonts,
-            minus_x0,
-            city_btn_y,
-            city_val_w,
-            OVERLAY_BTN_H,
-            &self.screensaver_city,
-            32.0,
-            COLOR_DARK,
-        );
-        canvas.fill_rect(switch_x, city_btn_y, switch_w, OVERLAY_BTN_H, COLOR_SOFT_BG);
-        canvas.draw_rect_border(
-            switch_x,
-            city_btn_y,
-            switch_w,
-            OVERLAY_BTN_H,
-            2,
-            COLOR_BLACK,
-        );
-        canvas.draw_text_centered(
-            fonts,
-            switch_x,
-            city_btn_y,
-            switch_w,
-            OVERLAY_BTN_H,
-            "切换",
-            30.0,
-            COLOR_BLACK,
-        );
-
-        let ssh_y = start_y + 6 * OVERLAY_ROW_H;
-        canvas.draw_hline(
-            MENU_SIDE_MARGIN,
-            ssh_y,
-            self.width - MENU_SIDE_MARGIN * 2,
-            1,
-            COLOR_LIGHT_GRAY,
-        );
-        canvas.draw_text_line(
-            fonts,
-            MENU_SIDE_MARGIN,
-            ssh_y + 32,
-            "SSH 服务",
-            32.0,
-            COLOR_BLACK,
-        );
-        let ssh_status = fonts.truncate_text(
-            &self.ssh_message,
-            23.0,
-            (switch_x - MENU_SIDE_MARGIN - 24) as f32,
-        );
-        canvas.draw_text_line(
-            fonts,
-            MENU_SIDE_MARGIN,
-            ssh_y + 68,
-            &ssh_status,
-            23.0,
-            if self.ssh_running {
-                COLOR_DARK
-            } else {
-                COLOR_GRAY
-            },
-        );
-        let ssh_btn_y = ssh_y + (OVERLAY_ROW_H - OVERLAY_BTN_H) / 2;
-        canvas.fill_rect(switch_x, ssh_btn_y, switch_w, OVERLAY_BTN_H, COLOR_SOFT_BG);
-        canvas.draw_rect_border(switch_x, ssh_btn_y, switch_w, OVERLAY_BTN_H, 2, COLOR_BLACK);
-        canvas.draw_text_centered(
-            fonts,
-            switch_x,
-            ssh_btn_y,
-            switch_w,
-            OVERLAY_BTN_H,
-            if self.ssh_enabled_requested {
-                "关闭"
-            } else {
-                "开启"
-            },
-            28.0,
-            COLOR_BLACK,
-        );
-
-        let pass_y = start_y + 7 * OVERLAY_ROW_H;
-        canvas.draw_hline(
-            MENU_SIDE_MARGIN,
-            pass_y,
-            self.width - MENU_SIDE_MARGIN * 2,
-            1,
-            COLOR_LIGHT_GRAY,
-        );
-        canvas.draw_text_line(
-            fonts,
-            MENU_SIDE_MARGIN,
-            pass_y + 32,
-            "独立密码",
-            32.0,
-            COLOR_BLACK,
-        );
-        let pass_label = if self.ssh_settings.has_password() {
-            "已设置"
-        } else {
-            "未设置"
-        };
-        canvas.draw_text_line(
-            fonts,
-            MENU_SIDE_MARGIN + 176,
-            pass_y + 32,
-            pass_label,
-            27.0,
-            COLOR_GRAY,
-        );
-        let pass_btn_y = pass_y + (OVERLAY_ROW_H - OVERLAY_BTN_H) / 2;
-        canvas.fill_rect(switch_x, pass_btn_y, switch_w, OVERLAY_BTN_H, COLOR_SOFT_BG);
-        canvas.draw_rect_border(
-            switch_x,
-            pass_btn_y,
-            switch_w,
-            OVERLAY_BTN_H,
-            2,
-            COLOR_BLACK,
-        );
-        canvas.draw_text_centered(
-            fonts,
-            switch_x,
-            pass_btn_y,
-            switch_w,
-            OVERLAY_BTN_H,
-            "设置",
-            28.0,
-            COLOR_BLACK,
-        );
-
-        let no_pass_y = start_y + 8 * OVERLAY_ROW_H;
-        canvas.draw_hline(
-            MENU_SIDE_MARGIN,
-            no_pass_y,
-            self.width - MENU_SIDE_MARGIN * 2,
-            1,
-            COLOR_LIGHT_GRAY,
-        );
-        canvas.draw_text_line(
-            fonts,
-            MENU_SIDE_MARGIN,
-            no_pass_y + 32,
-            "免密码登录",
-            32.0,
-            COLOR_BLACK,
-        );
-        canvas.draw_text_line(
-            fonts,
-            MENU_SIDE_MARGIN,
-            no_pass_y + 68,
-            "危险：同一网络中的任何人都可登录",
-            22.0,
-            COLOR_GRAY,
-        );
-        let no_pass_y_btn = no_pass_y + (OVERLAY_ROW_H - OVERLAY_BTN_H) / 2;
-        canvas.fill_rect(
-            switch_x,
-            no_pass_y_btn,
-            switch_w,
-            OVERLAY_BTN_H,
-            COLOR_SOFT_BG,
-        );
-        canvas.draw_rect_border(
-            switch_x,
-            no_pass_y_btn,
-            switch_w,
-            OVERLAY_BTN_H,
-            2,
-            COLOR_BLACK,
-        );
-        canvas.draw_text_centered(
-            fonts,
-            switch_x,
-            no_pass_y_btn,
-            switch_w,
-            OVERLAY_BTN_H,
-            if self.ssh_settings.allow_passwordless {
-                "开启"
-            } else {
-                "关闭"
-            },
-            28.0,
-            COLOR_BLACK,
-        );
-    }
-
     fn render_reader_settings(&self, canvas: &mut Canvas, fonts: &FontSet) {
         let y = TOP_BAR_H;
         canvas.fill_rect(0, y, self.width, 520, COLOR_WHITE);
@@ -5190,12 +5508,12 @@ impl App {
             30.0,
             COLOR_BLACK,
         );
-        let pct = self.frontlight as u32 * 100 / device::FRONTLIGHT_MAX.max(1) as u32;
+        let step = self.active_brightness_step();
         canvas.draw_text_line(
             fonts,
-            self.width - MENU_SIDE_MARGIN - 90,
-            value_y + 30,
-            &format!("{pct}%"),
+            self.width - MENU_SIDE_MARGIN - 120,
+            brightness_step_label_y(btn_y),
+            &format!("{step}/{BRIGHTNESS_STEPS} 格"),
             28.0,
             COLOR_DARK,
         );
@@ -5215,17 +5533,7 @@ impl App {
         }
         let bar_y = btn_y + 20;
         let bar_w = (bar_x1 - bar_x0).max(60);
-        canvas.fill_rect(bar_x0, bar_y, bar_w, BRIGHTNESS_BAR_H, COLOR_SOFT_BG);
-        canvas.draw_rect_border(bar_x0, bar_y, bar_w, BRIGHTNESS_BAR_H, 2, COLOR_BLACK);
-        let fill_w = ((self.frontlight as f32 / device::FRONTLIGHT_MAX as f32) * bar_w as f32)
-            .round() as i32;
-        canvas.fill_rect(
-            bar_x0,
-            bar_y,
-            fill_w.clamp(0, bar_w),
-            BRIGHTNESS_BAR_H,
-            COLOR_BLACK,
-        );
+        render_brightness_bar(canvas, bar_x0, bar_y, bar_w, BRIGHTNESS_BAR_H, step, 2);
         let toggle_y = y + 290;
         canvas.draw_hline(
             MENU_SIDE_MARGIN,
@@ -5269,13 +5577,12 @@ impl App {
                 30.0,
                 COLOR_BLACK,
             );
-            let night_pct =
-                self.state.night_brightness as u32 * 100 / device::FRONTLIGHT_MAX.max(1) as u32;
+            let night_step = brightness_step(self.state.night_brightness);
             canvas.draw_text_line(
                 fonts,
-                self.width - MENU_SIDE_MARGIN - 90,
-                night_label_y,
-                &format!("{night_pct}%"),
+                self.width - MENU_SIDE_MARGIN - 120,
+                brightness_step_label_y(y + 414),
+                &format!("{night_step}/{BRIGHTNESS_STEPS} 格"),
                 28.0,
                 COLOR_DARK,
             );
@@ -5302,17 +5609,14 @@ impl App {
                 );
             }
             let night_bar_y = y + 436;
-            canvas.fill_rect(bar_x0, night_bar_y, bar_w, BRIGHTNESS_BAR_H, COLOR_SOFT_BG);
-            canvas.draw_rect_border(bar_x0, night_bar_y, bar_w, BRIGHTNESS_BAR_H, 2, COLOR_BLACK);
-            let night_fill = ((self.state.night_brightness as f32 / device::FRONTLIGHT_MAX as f32)
-                * bar_w as f32)
-                .round() as i32;
-            canvas.fill_rect(
+            render_brightness_bar(
+                canvas,
                 bar_x0,
                 night_bar_y,
-                night_fill.clamp(0, bar_w),
+                bar_w,
                 BRIGHTNESS_BAR_H,
-                COLOR_BLACK,
+                night_step,
+                2,
             );
         }
         canvas.draw_text_centered(
@@ -5463,6 +5767,12 @@ mod tests {
     use std::fs;
     use std::io::Write;
 
+    fn gc16_full() -> UpdateResult {
+        UpdateResult::RedrawMode {
+            mode: RefreshMode::Gc16Partial,
+        }
+    }
+
     fn mock_app(books: Vec<BookEntry>) -> App {
         let dict = DictEngine::open_default();
         App::new(
@@ -5599,6 +5909,77 @@ mod tests {
     }
 
     #[test]
+    fn library_top_bar_hidden_until_center_tap() {
+        let books: Vec<BookEntry> = (0..6)
+            .map(|i| BookEntry {
+                path: PathBuf::from(format!("b{i}.epub")),
+                key: format!("b{i}.epub"),
+                title: format!("Book {i}"),
+                author: "Author".to_string(),
+            })
+            .collect();
+        let mut app = mock_app(books);
+        // Default: no top bar; tapping the top area right of the
+        // title (blank / [ ··· ] position) opens the dropdown
+        // directly and shows the bar (on-device feedback).
+        assert!(!app.library_top_bar_visible);
+        assert_eq!(
+            app.handle_event(InputEvent::Tap { x: 1100, y: 60 }, None),
+            gc16_full()
+        );
+        assert_eq!(app.library_menu, LibraryMenuState::Quick);
+        assert!(app.library_top_bar_visible);
+        // Close the menu, then center-tap the bar away again.
+        app.handle_event(InputEvent::Tap { x: 600, y: 1500 }, None);
+        assert_eq!(app.library_menu, LibraryMenuState::Closed);
+        app.handle_event(InputEvent::Tap { x: 632, y: 840 }, None);
+        assert!(!app.library_top_bar_visible);
+        // Center long-press (slow on-device tap classified LongPress)
+        // also toggles, without opening a book.
+        assert_eq!(
+            app.handle_event(InputEvent::LongPress { x: 632, y: 840 }, None),
+            UpdateResult::Redraw { flashing: false }
+        );
+        assert!(app.library_top_bar_visible);
+        assert!(matches!(app.screen, Screen::Library { .. }));
+        assert_eq!(
+            app.handle_event(InputEvent::LongPress { x: 632, y: 840 }, None),
+            UpdateResult::Redraw { flashing: false }
+        );
+        assert!(!app.library_top_bar_visible);
+        // Center tap shows it without opening a book; again hides it.
+        assert_eq!(
+            app.handle_event(InputEvent::Tap { x: 632, y: 840 }, None),
+            UpdateResult::Redraw { flashing: false }
+        );
+        assert!(app.library_top_bar_visible);
+        assert!(matches!(app.screen, Screen::Library { .. }));
+        assert_eq!(
+            app.handle_event(InputEvent::Tap { x: 632, y: 840 }, None),
+            UpdateResult::Redraw { flashing: false }
+        );
+        assert!(!app.library_top_bar_visible);
+        // Cover tap outside the center zone still tries to open the book
+        // (mock path missing -> error banner), and does not toggle the bar.
+        let (cx, cy) = App::grid_cell_rect(0);
+        assert_eq!(
+            app.handle_event(InputEvent::Tap { x: cx + 40, y: cy + 40 }, None),
+            UpdateResult::Redraw { flashing: false }
+        );
+        assert!(app.error_banner.is_some());
+        assert!(!app.library_top_bar_visible);
+        // Menu open keeps the bar up; closing the menu leaves it visible
+        // until the next center tap.
+        app.handle_event(InputEvent::Tap { x: 632, y: 840 }, None);
+        app.handle_event(InputEvent::Tap { x: 1100, y: 60 }, None);
+        assert_eq!(app.library_menu, LibraryMenuState::Quick);
+        assert!(app.library_top_bar_visible);
+        app.handle_event(InputEvent::Tap { x: 600, y: 1500 }, None);
+        assert_eq!(app.library_menu, LibraryMenuState::Closed);
+        assert!(app.library_top_bar_visible);
+    }
+
+    #[test]
     fn library_exit_and_pagination() {
         let books: Vec<BookEntry> = (0..8)
             .map(|i| BookEntry {
@@ -5620,8 +6001,26 @@ mod tests {
             UpdateResult::Redraw { flashing: false }
         );
         assert!(matches!(app.screen, Screen::Library { page_idx: 0 }));
+        // Center tap reveals the top bar; then [ ··· ] opens the dropdown.
+        assert!(!app.library_top_bar_visible);
+        assert_eq!(
+            app.handle_event(InputEvent::Tap { x: 632, y: 840 }, None),
+            UpdateResult::Redraw { flashing: false }
+        );
+        assert!(app.library_top_bar_visible);
         assert_eq!(
             app.handle_event(InputEvent::Tap { x: 1100, y: 60 }, None),
+            gc16_full()
+        );
+        assert_eq!(app.library_menu, LibraryMenuState::Quick);
+        assert_eq!(
+            app.handle_event(
+                InputEvent::Tap {
+                    x: 600,
+                    y: TOP_BAR_H + 6 * OVERLAY_ROW_H + 50
+                },
+                None
+            ),
             UpdateResult::Exit
         );
     }
@@ -5718,9 +6117,22 @@ mod tests {
             app.handle_event(InputEvent::SwipeLeft, None),
             UpdateResult::Redraw { flashing: false }
         );
+        // Screen center no longer calls up the menu.
         assert_eq!(
             app.handle_event(InputEvent::Tap { x: 632, y: 900 }, None),
-            UpdateResult::Redraw { flashing: false }
+            UpdateResult::None
+        );
+        assert!(matches!(
+            app.screen,
+            Screen::Reader(ReaderSession {
+                menu_state: ReaderMenuState::Closed,
+                ..
+            })
+        ));
+        // Top-middle strip opens it.
+        assert_eq!(
+            app.handle_event(InputEvent::Tap { x: 632, y: 60 }, None),
+            gc16_full()
         );
         assert!(matches!(
             app.screen,
@@ -5730,7 +6142,9 @@ mod tests {
             })
         ));
 
-        // Open Settings dropdown via [ 设置 ] tab
+        // [ ··· ] tab closes the open dropdown; with the menu
+        // closed only the top-middle strip reopens it (the ···
+        // corner no longer calls the menu up).
         let (_, (toc_x0, toc_x1), (set_x0, set_x1)) = app.top_bar_button_bounds();
         assert_eq!(
             app.handle_event(
@@ -5740,7 +6154,66 @@ mod tests {
                 },
                 None
             ),
-            UpdateResult::Redraw { flashing: false }
+            gc16_full()
+        );
+        assert!(matches!(
+            app.screen,
+            Screen::Reader(ReaderSession {
+                menu_state: ReaderMenuState::Closed,
+                ..
+            })
+        ));
+        assert_eq!(
+            app.handle_event(
+                InputEvent::Tap {
+                    x: (set_x0 + set_x1) / 2,
+                    y: 60
+                },
+                None
+            ),
+            UpdateResult::None
+        );
+        assert_eq!(
+            app.handle_event(InputEvent::Tap { x: 632, y: 60 }, None),
+            gc16_full()
+        );
+        assert!(matches!(
+            app.screen,
+            Screen::Reader(ReaderSession {
+                menu_state: ReaderMenuState::TopBar,
+                ..
+            })
+        ));
+
+        // Tap brightness bar midpoint (dropdown second row): cell
+        // 11 of 20 (floor(frac*20)+1) -> level 13, band refresh only.
+        let (bar_x0, bar_x1) = app.brightness_bar_bounds();
+        assert_eq!(
+            app.handle_event(
+                InputEvent::Tap {
+                    x: (bar_x0 + bar_x1) / 2,
+                    y: quick_menu_brightness_row_y() + 50,
+                },
+                None
+            ),
+            UpdateResult::RedrawRegion {
+                top_y: quick_menu_brightness_row_y(),
+                height: OVERLAY_ROW_H,
+                mode: RefreshMode::Gc16Partial,
+            }
+        );
+        assert_eq!(app.frontlight, 13);
+
+        // Tap 字号与版式 (dropdown row 2) -> reading Settings
+        assert_eq!(
+            app.handle_event(
+                InputEvent::Tap {
+                    x: 600,
+                    y: TOP_BAR_H + 2 * OVERLAY_ROW_H + 50,
+                },
+                None
+            ),
+            gc16_full()
         );
         assert!(matches!(
             app.screen,
@@ -5750,28 +6223,14 @@ mod tests {
             })
         ));
 
-        // Tap brightness bar midpoint -> ~12
-        let (bar_x0, bar_x1) = app.brightness_bar_bounds();
-        assert_eq!(
-            app.handle_event(
-                InputEvent::Tap {
-                    x: (bar_x0 + bar_x1) / 2,
-                    y: TOP_BAR_H + 24 + 50,
-                },
-                None
-            ),
-            UpdateResult::Redraw { flashing: false }
-        );
-        assert_eq!(app.frontlight, 12);
-
-        // Tap font size '+' (row 1)
+        // Tap font size '+' (settings row 1)
         let (_, _, _, _, plus_x0, plus_x1) = app.settings_row_control_bounds();
         let old_size = app.state.settings.font_size;
         assert_eq!(
             app.handle_event(
                 InputEvent::Tap {
                     x: (plus_x0 + plus_x1) / 2,
-                    y: TOP_BAR_H + 24 + OVERLAY_ROW_H + 50,
+                    y: TOP_BAR_H + 104 + OVERLAY_ROW_H + 50,
                 },
                 None
             ),
@@ -5788,7 +6247,7 @@ mod tests {
                 },
                 None
             ),
-            UpdateResult::Redraw { flashing: false }
+            gc16_full()
         );
         assert!(matches!(
             app.screen,
@@ -5801,7 +6260,7 @@ mod tests {
         // Tap below TOC panel -> closes menu
         assert_eq!(
             app.handle_event(InputEvent::Tap { x: 600, y: 1620 }, None),
-            UpdateResult::Redraw { flashing: false }
+            gc16_full()
         );
         assert!(matches!(
             app.screen,
@@ -5811,13 +6270,80 @@ mod tests {
             })
         ));
 
-        // Re-open TopBar and tap [ ‹ 书架 ]
-        app.handle_event(InputEvent::Tap { x: 632, y: 900 }, None);
+        // Re-open TopBar (top-middle) and tap [ ‹ 书架 ]
+        app.handle_event(InputEvent::Tap { x: 632, y: 60 }, None);
         assert_eq!(
             app.handle_event(InputEvent::Tap { x: 160, y: 60 }, None),
             UpdateResult::Redraw { flashing: true }
         );
         assert!(matches!(app.screen, Screen::Library { page_idx: 0 }));
+    }
+
+    #[test]
+    fn dropdown_menus_map_rows_and_close_outside() {
+        // Library dropdown: rows toggle sort / open settings / exit; outside closes.
+        let mut app = mock_app(Vec::new());
+        app.library_menu = LibraryMenuState::Quick;
+        let sort_before = app.state.library_sort;
+        app.handle_event(
+            InputEvent::Tap { x: 600, y: TOP_BAR_H + 2 * OVERLAY_ROW_H + 50 },
+            None,
+        );
+        assert_ne!(app.state.library_sort, sort_before);
+        app.handle_event(
+            InputEvent::Tap { x: 600, y: TOP_BAR_H + 5 * OVERLAY_ROW_H + 50 },
+            None,
+        );
+        assert_eq!(app.library_menu, LibraryMenuState::Settings);
+        app.library_menu = LibraryMenuState::Quick;
+        assert_eq!(
+            app.handle_event(
+                InputEvent::Tap { x: 600, y: TOP_BAR_H + 6 * OVERLAY_ROW_H + 50 },
+                None
+            ),
+            UpdateResult::Exit
+        );
+        app.library_menu = LibraryMenuState::Quick;
+        app.handle_event(InputEvent::Tap { x: 600, y: 1500 }, None);
+        assert_eq!(app.library_menu, LibraryMenuState::Closed);
+
+        // Reader dropdown: 目录 row opens TOC, outside closes, 退出 row exits.
+        let mut app = mock_app(Vec::new());
+        let mut sess = mock_session();
+        sess.menu_state = ReaderMenuState::TopBar;
+        app.screen = Screen::Reader(sess);
+        app.handle_event(
+            InputEvent::Tap { x: 600, y: TOP_BAR_H + 3 * OVERLAY_ROW_H + 50 },
+            None,
+        );
+        assert!(matches!(
+            app.screen,
+            Screen::Reader(ReaderSession {
+                menu_state: ReaderMenuState::Toc { .. },
+                ..
+            })
+        ));
+        if let Screen::Reader(ref mut s) = app.screen {
+            s.menu_state = ReaderMenuState::TopBar;
+        }
+        app.handle_event(InputEvent::Tap { x: 600, y: 1500 }, None);
+        assert!(matches!(
+            app.screen,
+            Screen::Reader(ReaderSession {
+                menu_state: ReaderMenuState::Closed,
+                ..
+            })
+        ));
+        if let Screen::Reader(ref mut s) = app.screen {
+            s.menu_state = ReaderMenuState::TopBar;
+        }
+        assert_eq!(
+            app.handle_event(
+                InputEvent::Tap { x: 600, y: TOP_BAR_H + 5 * OVERLAY_ROW_H + 50 },
+                None
+            ),
+            UpdateResult::Exit
+        );
     }
 
     #[test]
@@ -5979,9 +6505,12 @@ mod tests {
         };
 
         let (mut engine, dir) = crate::dict::tests::make_real_sample_engine("shots");
-        let out_dir = std::path::PathBuf::from(
-            "/Users/my-mac/.gemini/antigravity-cli/brain/2e31e49b-2007-42e5-a7b3-a5053520b1ed",
-        );
+        if std::env::var_os("EASYDU_WRITE_PREVIEW").is_none() {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let out_dir = std::env::temp_dir().join("easydu-word-cards");
+        let _ = fs::create_dir_all(&out_dir);
 
         for word in ["gratification", "randomness", "principally", "aesthetic"] {
             let lookup = engine.lookup(word);
@@ -6035,8 +6564,10 @@ mod tests {
     fn hold_drag_selection_action_bar_and_passage_cards() {
         let mut app = mock_app(Vec::new());
         let sess = mock_session();
-        let line0_y = sess.pages[0].lines[0].y + 10;
-        let line1_y = sess.pages[0].lines[1].y + 10;
+        // Start below the top-bar band and left of the center zone:
+        // LongPress there still starts selection (top/center opens menu).
+        let line0_y = sess.pages[0].lines[2].y + 10;
+        let line1_y = sess.pages[0].lines[3].y + 10;
         let book_key = sess.book.key.clone();
         app.screen = Screen::Reader(sess);
 
@@ -6189,9 +6720,11 @@ mod tests {
         ];
         let cjk_b = &["/System/Library/Fonts/STHeiti Medium.ttc"];
         if let Ok(fonts) = FontSet::from_system_paths_with_bold(latin, cjk, latin_b, cjk_b) {
-            let out_dir = std::path::PathBuf::from(
-                "/Users/my-mac/.gemini/antigravity-cli/brain/2e31e49b-2007-42e5-a7b3-a5053520b1ed",
-            );
+            if std::env::var_os("EASYDU_WRITE_PREVIEW").is_none() {
+                return;
+            }
+            let out_dir = std::env::temp_dir().join("easydu-passage-cards");
+            let _ = fs::create_dir_all(&out_dir);
             let mut s = mock_session();
             s.selection = Some(TextSelection {
                 anchor: TextPos { page_idx: 0, line_idx: 0, word_idx: 1 },
@@ -6304,7 +6837,7 @@ mod tests {
                 },
                 None
             ),
-            UpdateResult::Redraw { flashing: false }
+            gc16_full()
         );
         if let Screen::Reader(ref s) = app.screen {
             assert!(matches!(
@@ -6906,34 +7439,247 @@ mod tests {
     }
 
     #[test]
-    fn city_picker_selects_province_and_city() {
+    fn back_button_labels_name_the_layer_above() {
+        // Reader layers
         let mut app = mock_app(Vec::new());
         let mut sess = mock_session();
-        sess.menu_state = ReaderMenuState::Settings;
+        sess.menu_state = ReaderMenuState::TopBar;
         app.screen = Screen::Reader(sess);
+        assert_eq!(app.reader_back_label(), "‹ 书架");
+        let set_state = |app: &mut App, st: ReaderMenuState| {
+            if let Screen::Reader(ref mut s) = app.screen { s.menu_state = st; }
+        };
+        set_state(&mut app, ReaderMenuState::Settings);
+        assert_eq!(app.reader_back_label(), "‹ 菜单");
+        // Back from 阅读设置 goes to the menu layer, not the bookshelf.
+        app.handle_event(InputEvent::Tap { x: 160, y: 60 }, None);
+        assert!(matches!(app.screen, Screen::Reader(ReaderSession { menu_state: ReaderMenuState::TopBar, .. })));
+        set_state(&mut app, ReaderMenuState::DisplaySettings);
+        assert_eq!(app.reader_back_label(), "‹ 设置");
+        app.handle_event(InputEvent::Tap { x: 160, y: 60 }, None);
+        assert!(matches!(app.screen, Screen::Reader(ReaderSession { menu_state: ReaderMenuState::Settings, .. })));
+        set_state(&mut app, ReaderMenuState::Toc { scroll_px: 0 });
+        assert_eq!(app.reader_back_label(), "‹ 阅读");
+        set_state(&mut app, ReaderMenuState::CityPicker { province_idx: None, page: 0 });
+        assert_eq!(app.reader_back_label(), "‹ 设置");
+        set_state(&mut app, ReaderMenuState::CityPicker { province_idx: Some(0), page: 0 });
+        assert_eq!(app.reader_back_label(), "‹ 选择省份");
+        // Long labels get a wider button than short ones.
+        assert!(back_button_width("‹ 设备设置") > back_button_width("‹ 书架"));
 
-        // Tap row 5 ("屏保地点") right side -> opens province picker
+        // Library layers
+        let mut app = mock_app(Vec::new());
+        assert_eq!(app.library_back_label(), None);
+        app.library_menu = LibraryMenuState::Quick;
+        assert_eq!(app.library_back_label(), Some("‹ 书架"));
+        app.library_menu = LibraryMenuState::Settings;
+        assert_eq!(app.library_back_label(), Some("‹ 菜单"));
+        // Back tap from 设备设置 returns to the menu layer.
+        app.handle_event(InputEvent::Tap { x: 160, y: 60 }, None);
+        assert_eq!(app.library_menu, LibraryMenuState::Quick);
+        app.library_menu = LibraryMenuState::CityPicker { province_idx: None, page: 0, return_to_settings: true };
+        assert_eq!(app.library_back_label(), Some("‹ 设备设置"));
+        app.handle_event(InputEvent::Tap { x: 200, y: 60 }, None);
+        assert_eq!(app.library_menu, LibraryMenuState::Settings);
+        app.library_menu = LibraryMenuState::CityPicker { province_idx: None, page: 0, return_to_settings: false };
+        assert_eq!(app.library_back_label(), Some("‹ 菜单"));
+        app.library_menu = LibraryMenuState::CityPicker { province_idx: Some(0), page: 0, return_to_settings: false };
+        assert_eq!(app.library_back_label(), Some("‹ 选择省份"));
+    }
+
+    #[test]
+    fn brightness_bar_lit_cells_equal_step_at_1264() {
+        // Pixel-level: count black runs on the bar midline for
+        // every step at the real 1264px width / bar bounds.
+        let app = mock_app(Vec::new());
+        let (bar_x0, bar_x1) = app.brightness_bar_bounds();
+        let bar_w = bar_x1 - bar_x0;
+        for step in 1..=BRIGHTNESS_STEPS {
+            let mut canvas = Canvas::new(1264, 80);
+            render_brightness_bar(&mut canvas, bar_x0, 20, bar_w, 20, step, 1);
+            let y = 30usize;
+            let mut runs = 0;
+            let mut in_black = false;
+            // Interior only: the 1px black border columns are the
+            // frame, not a lit cell.
+            for x in (bar_x0 + 1)..(bar_x1 - 1) {
+                let black = canvas.pixels[y * 1264 + x as usize] == COLOR_BLACK;
+                if black && !in_black {
+                    runs += 1;
+                }
+                in_black = black;
+            }
+            assert_eq!(runs, step as i32, "step {step} must show {step} lit cells");
+            // Border complete on all four sides.
+            assert_eq!(canvas.pixels[20 * 1264 + bar_x0 as usize], COLOR_BLACK);
+            assert_eq!(canvas.pixels[39 * 1264 + (bar_x1 - 1) as usize], COLOR_BLACK);
+            assert_eq!(canvas.pixels[y * 1264 + (bar_x1 - 1) as usize], COLOR_BLACK);
+        }
+        // Unlit track stays visible: mid-gray ticks beyond the fill.
+        let mut canvas = Canvas::new(1264, 80);
+        render_brightness_bar(&mut canvas, bar_x0, 20, bar_w, 20, 1, 1);
+        let tick_x = brightness_cell_boundary(bar_x0, bar_w, 10);
+        assert_eq!(canvas.pixels[30 * 1264 + tick_x as usize], COLOR_GRAY);
+        // Display-settings height/border variant, same cell count.
+        let mut canvas = Canvas::new(1264, 80);
+        render_brightness_bar(&mut canvas, bar_x0, 20, bar_w, BRIGHTNESS_BAR_H, 3, 2);
+        let y = 37usize;
+        let mut runs = 0;
+        let mut in_black = false;
+        for x in (bar_x0 + 2)..(bar_x1 - 2) {
+            let black = canvas.pixels[y * 1264 + x as usize] == COLOR_BLACK;
+            if black && !in_black {
+                runs += 1;
+            }
+            in_black = black;
+        }
+        assert_eq!(runs, 3);
+    }
+
+    #[test]
+    fn brightness_tap_frac_maps_to_tapped_cell() {
+        assert_eq!(brightness_step_from_frac(0.0), 1);
+        assert_eq!(brightness_step_from_frac(0.049), 1);
+        assert_eq!(brightness_step_from_frac(0.05), 2);
+        assert_eq!(brightness_step_from_frac(0.5), 11);
+        assert_eq!(brightness_step_from_frac(0.999), 20);
+        assert_eq!(brightness_step_from_frac(1.0), 20);
+        assert_eq!(brightness_step_from_frac(-1.0), 1);
+    }
+
+    #[test]
+    fn menu_transitions_use_full_gc16_partial_and_night_toggle_avoid_full_flash() {
+        // Library: open, submenu switch, close all
+        // full GC16 partial, night toggle likewise (no flash).
+        let mut app = mock_app(Vec::new());
+        assert_eq!(
+            app.handle_event(InputEvent::Tap { x: 1100, y: 60 }, None),
+            gc16_full()
+        );
+        assert_eq!(
+            app.handle_event(
+                InputEvent::Tap { x: 600, y: TOP_BAR_H + 5 * OVERLAY_ROW_H + 50 },
+                None
+            ),
+            gc16_full(),
+            "Quick -> Settings: full-screen GC16 partial"
+        );
+        assert_eq!(app.library_menu, LibraryMenuState::Settings);
+        app.library_menu = LibraryMenuState::Quick;
+        assert_eq!(
+            app.handle_event(
+                InputEvent::Tap { x: 600, y: quick_menu_row_y(QUICK_MENU_NIGHT_ROW) + 50 },
+                None
+            ),
+            UpdateResult::RedrawMode {
+                mode: RefreshMode::Gc16Partial
+            },
+            "night toggle: full screen but no black flash"
+        );
+        assert!(app.state.night_mode);
+        assert_eq!(
+            app.handle_event(InputEvent::Tap { x: 600, y: 1500 }, None),
+            gc16_full(),
+            "closing the menu: full-screen GC16 partial"
+        );
+
+        // Reader: LongPress top-middle opens menu; brightness
+        // at the limit and dead-zone taps redraw nothing.
+        let mut app = mock_app(Vec::new());
+        app.screen = Screen::Reader(mock_session());
+        assert_eq!(
+            app.handle_event(InputEvent::LongPress { x: 632, y: 60 }, None),
+            gc16_full()
+        );
+        app.set_active_brightness(brightness_level_for_step(20));
+        assert_eq!(
+            app.handle_event(
+                InputEvent::Tap { x: 1150, y: quick_menu_brightness_row_y() + 50 },
+                None
+            ),
+            UpdateResult::None,
+            "+ at step 20 is a no-op"
+        );
+        assert_eq!(
+            app.handle_event(
+                InputEvent::Tap { x: 100, y: quick_menu_brightness_row_y() + 50 },
+                None
+            ),
+            UpdateResult::None,
+            "label dead zone is a no-op"
+        );
+        assert_eq!(
+            app.handle_event(
+                InputEvent::Tap { x: 272, y: quick_menu_brightness_row_y() + 50 },
+                None
+            ),
+            UpdateResult::RedrawRegion {
+                top_y: quick_menu_brightness_row_y(),
+                height: OVERLAY_ROW_H,
+                mode: RefreshMode::Gc16Partial,
+            },
+            "brightness change refreshes only its row band"
+        );
+        assert_eq!(app.active_brightness_step(), 19);
+    }
+
+    #[test]
+    fn brightness_steps_clamp_1_to_20() {
+        assert_eq!(brightness_step(0), 1);
+        assert_eq!(brightness_step(24), 20);
+        assert_eq!(brightness_level_for_step(1), 1);
+        assert_eq!(brightness_level_for_step(20), 24);
+        for step in 1..=20u8 {
+            assert_eq!(brightness_step(brightness_level_for_step(step)), step);
+        }
+        let mut app = mock_app(Vec::new());
+        app.set_active_brightness(brightness_level_for_step(1));
+        app.adjust_active_brightness_step(-1);
+        assert_eq!(app.active_brightness_step(), 1, "1 格不能再减");
+        app.adjust_active_brightness_step(1);
+        assert_eq!(app.active_brightness_step(), 2);
+        app.set_active_brightness(brightness_level_for_step(20));
+        app.adjust_active_brightness_step(1);
+        assert_eq!(app.active_brightness_step(), 20, "20 格不能再加");
+        app.adjust_active_brightness_step(-1);
+        assert_eq!(app.active_brightness_step(), 19);
+        // Day/night remembered separately, in steps.
+        app.state.night_mode = false;
+        app.set_active_brightness(brightness_level_for_step(12));
+        app.toggle_night_mode();
+        app.set_active_brightness(brightness_level_for_step(3));
+        app.toggle_night_mode();
+        assert_eq!(app.active_brightness_step(), 12);
+        app.toggle_night_mode();
+        assert_eq!(app.active_brightness_step(), 3);
+    }
+
+    #[test]
+    fn city_picker_selects_province_and_city() {
+        // Screensaver city lives in library (device) settings, row 1.
+        let mut app = mock_app(Vec::new());
+        app.library_menu = LibraryMenuState::Settings;
+
+        // Tap row 1 ("屏保地点") right side -> opens province picker
         let (_, _, _, _, plus_x0, plus_x1) = app.settings_row_control_bounds();
         assert_eq!(
             app.handle_event(
                 InputEvent::Tap {
                     x: (plus_x0 + plus_x1) / 2,
-                    y: TOP_BAR_H + 24 + 5 * OVERLAY_ROW_H + 50,
+                    y: TOP_BAR_H + 104 + OVERLAY_ROW_H + 50,
                 },
                 None
             ),
-            UpdateResult::Redraw { flashing: false }
+            gc16_full()
         );
-        assert!(matches!(
-            app.screen,
-            Screen::Reader(ReaderSession {
-                menu_state: ReaderMenuState::CityPicker {
-                    province_idx: None,
-                    page: 0
-                },
-                ..
-            })
-        ));
+        assert_eq!(
+            app.library_menu,
+            LibraryMenuState::CityPicker {
+                province_idx: None,
+                page: 0,
+                return_to_settings: true
+            }
+        );
 
         // Tap cell 0 (河北)
         let hebei_rect = app.city_picker_cell_rect(0);
@@ -6945,18 +7691,16 @@ mod tests {
                 },
                 None
             ),
-            UpdateResult::Redraw { flashing: false }
+            gc16_full()
         );
-        assert!(matches!(
-            app.screen,
-            Screen::Reader(ReaderSession {
-                menu_state: ReaderMenuState::CityPicker {
-                    province_idx: Some(0),
-                    page: 0
-                },
-                ..
-            })
-        ));
+        assert_eq!(
+            app.library_menu,
+            LibraryMenuState::CityPicker {
+                province_idx: Some(0),
+                page: 0,
+                return_to_settings: true
+            }
+        );
 
         // Tap cell 2 (石家庄)
         let sjz_rect = app.city_picker_cell_rect(2);
@@ -6975,12 +7719,359 @@ mod tests {
         assert!((picked.1 - 38.04).abs() < 1e-6);
         assert!((picked.2 - 114.51).abs() < 1e-6);
         assert_eq!(app.screensaver_city, "石家庄");
+        assert_eq!(app.library_menu, LibraryMenuState::Settings);
+    }
+
+    #[test]
+    fn top_tap_opens_menus_library_and_reader() {
+        // Library, bar hidden: blank area right of title and the
+        // ··· position both open Quick and show the bar; the left
+        // title area does not; just below the top bar does not.
+        for x in [600, 1100] {
+            let mut app = mock_app(Vec::new());
+            assert!(!app.library_top_bar_visible);
+            assert_eq!(
+                app.handle_event(InputEvent::Tap { x, y: 60 }, None),
+                gc16_full()
+            );
+            assert_eq!(app.library_menu, LibraryMenuState::Quick);
+            assert!(app.library_top_bar_visible);
+        }
+        let mut app = mock_app(Vec::new());
+        assert_eq!(
+            app.handle_event(InputEvent::Tap { x: 120, y: 60 }, None),
+            UpdateResult::None
+        );
+        assert_eq!(app.library_menu, LibraryMenuState::Closed);
+        assert_eq!(
+            app.handle_event(
+                InputEvent::Tap { x: 1100, y: TOP_BAR_H + 10 },
+                None
+            ),
+            UpdateResult::None
+        );
+        assert_eq!(app.library_menu, LibraryMenuState::Closed);
+        // Slow top tap (LongPress) opens it too.
+        app.handle_event(InputEvent::LongPress { x: 600, y: 60 }, None);
+        assert_eq!(app.library_menu, LibraryMenuState::Quick);
+        // Back-button area still goes back one layer.
+        app.handle_event(InputEvent::Tap { x: 160, y: 60 }, None);
+        assert_eq!(app.library_menu, LibraryMenuState::Closed);
+        // Bar visible: ··· still opens the menu.
+        assert!(app.library_top_bar_visible);
+        app.handle_event(InputEvent::Tap { x: 1100, y: 60 }, None);
+        assert_eq!(app.library_menu, LibraryMenuState::Quick);
+
+        // Reader body: only the top-middle strip (middle third,
+        // y < 128) opens TopBar. Top corners, just below the
+        // strip, and the screen center stay inert.
+        let mut app = mock_app(Vec::new());
+        app.screen = Screen::Reader(mock_session());
+        for (x, y) in [(150, 60), (1100, 60), (632, TOP_BAR_H + 10), (632, 900)] {
+            assert_eq!(
+                app.handle_event(InputEvent::Tap { x, y }, None),
+                UpdateResult::None,
+                "tap ({x},{y}) must not open the reader menu"
+            );
+            assert!(matches!(
+                app.screen,
+                Screen::Reader(ReaderSession { menu_state: ReaderMenuState::Closed, .. })
+            ));
+        }
+        app.handle_event(InputEvent::Tap { x: 632, y: 60 }, None);
         assert!(matches!(
             app.screen,
-            Screen::Reader(ReaderSession {
-                menu_state: ReaderMenuState::Settings,
-                ..
-            })
+            Screen::Reader(ReaderSession { menu_state: ReaderMenuState::TopBar, .. })
         ));
+        // Top-middle again closes it.
+        app.handle_event(InputEvent::Tap { x: 632, y: 60 }, None);
+        assert!(matches!(
+            app.screen,
+            Screen::Reader(ReaderSession { menu_state: ReaderMenuState::Closed, .. })
+        ));
+    }
+
+    #[test]
+    fn menu_open_first_frame_brightness_step_not_full() {
+        // Regression: opening the dropdown flashed the brightness
+        // bar full for a frame. Menu open now refreshes only the
+        // panel band with GC16 partial (no full-screen flash), and
+        // the first frame's step must be the real one, not 20.
+        let mut app = mock_app(Vec::new());
+        app.set_active_brightness(brightness_level_for_step(5));
+        assert_eq!(app.active_brightness_step(), 5);
+        assert_eq!(
+            app.handle_event(InputEvent::Tap { x: 600, y: 60 }, None),
+            gc16_full()
+        );
+        assert_eq!(app.library_menu, LibraryMenuState::Quick);
+        assert_eq!(app.active_brightness_step(), 5);
+
+        let mut app = mock_app(Vec::new());
+        app.set_active_brightness(brightness_level_for_step(5));
+        app.screen = Screen::Reader(mock_session());
+        assert_eq!(
+            app.handle_event(InputEvent::Tap { x: 632, y: 60 }, None),
+            gc16_full()
+        );
+        assert_eq!(app.active_brightness_step(), 5);
+    }
+
+    #[test]
+    fn reader_center_tap_inert_top_middle_opens_brightness_second_row() {
+        // Brightness row sits one full row below the title bar.
+        assert_eq!(QUICK_MENU_BRIGHTNESS_ROW, 1);
+        assert!(quick_menu_brightness_row_y() - TOP_BAR_H >= 100);
+
+        let mut app = mock_app(Vec::new());
+        app.set_active_brightness(brightness_level_for_step(10));
+        app.screen = Screen::Reader(mock_session());
+
+        // 1) Screen center (middle half x, 35%..65% y): no reaction.
+        for (x, y) in [(632, 840), (400, 700), (900, 1000)] {
+            assert_eq!(
+                app.handle_event(InputEvent::Tap { x, y }, None),
+                UpdateResult::None
+            );
+        }
+        assert!(matches!(
+            app.screen,
+            Screen::Reader(ReaderSession { menu_state: ReaderMenuState::Closed, .. })
+        ));
+        assert_eq!(app.active_brightness_step(), 10);
+
+        // 2) Top-middle opens the menu; that same touch (x over the
+        // brightness bar) must not adjust brightness.
+        let (bar_x0, bar_x1) = app.brightness_bar_bounds();
+        app.handle_event(
+            InputEvent::Tap { x: (bar_x0 + bar_x1) / 2, y: 60 },
+            None,
+        );
+        assert!(matches!(
+            app.screen,
+            Screen::Reader(ReaderSession { menu_state: ReaderMenuState::TopBar, .. })
+        ));
+        assert_eq!(app.active_brightness_step(), 10);
+
+        // 3) Brightness row (second row): −, +, and the bar itself.
+        let by = quick_menu_brightness_row_y() + 50;
+        app.handle_event(InputEvent::Tap { x: 272, y: by }, None);
+        assert_eq!(app.active_brightness_step(), 9, "minus button");
+        let plus_x = app.width - MENU_SIDE_MARGIN - OVERLAY_BTN_W / 2;
+        app.handle_event(InputEvent::Tap { x: plus_x, y: by }, None);
+        assert_eq!(app.active_brightness_step(), 10, "plus button");
+        app.handle_event(
+            InputEvent::Tap { x: (bar_x0 + bar_x1) / 2, y: by },
+            None,
+        );
+        assert_eq!(app.active_brightness_step(), 11, "bar midpoint cell");
+
+        // First row is night mode now, not brightness: tapping the
+        // bar's x there toggles night (preset to the same step, so
+        // the active step stays 11) instead of adjusting brightness.
+        app.state.night_brightness = brightness_level_for_step(11);
+        app.handle_event(
+            InputEvent::Tap {
+                x: (bar_x0 + bar_x1) / 2,
+                y: quick_menu_row_y(QUICK_MENU_NIGHT_ROW) + 50,
+            },
+            None,
+        );
+        assert_eq!(app.active_brightness_step(), 11);
+        assert!(app.state.night_mode);
+
+        // Library dropdown shares the row order.
+        let mut app = mock_app(Vec::new());
+        app.set_active_brightness(brightness_level_for_step(10));
+        app.library_menu = LibraryMenuState::Quick;
+        app.handle_event(InputEvent::Tap { x: 272, y: by }, None);
+        assert_eq!(app.active_brightness_step(), 9);
+    }
+
+    #[test]
+    fn slow_longpress_acts_as_tap_in_menus_overlay_and_ssh_keyboard() {
+        // Library menu open: LongPress on a row and on back.
+        let mut app = mock_app(Vec::new());
+        app.library_menu = LibraryMenuState::Quick;
+        let sort_before = app.state.library_sort;
+        app.handle_event(
+            InputEvent::LongPress { x: 600, y: TOP_BAR_H + 2 * OVERLAY_ROW_H + 50 },
+            None,
+        );
+        assert_ne!(app.state.library_sort, sort_before);
+        app.handle_event(InputEvent::LongPress { x: 160, y: 60 }, None);
+        assert_eq!(app.library_menu, LibraryMenuState::Closed);
+
+        // Reader overlay: LongPress on a dropdown row, and in TOC.
+        let mut app = mock_app(Vec::new());
+        let mut sess = mock_session();
+        sess.menu_state = ReaderMenuState::TopBar;
+        app.screen = Screen::Reader(sess);
+        app.handle_event(
+            InputEvent::LongPress { x: 600, y: TOP_BAR_H + 2 * OVERLAY_ROW_H + 50 },
+            None,
+        );
+        assert!(matches!(
+            app.screen,
+            Screen::Reader(ReaderSession { menu_state: ReaderMenuState::Settings, .. })
+        ));
+        if let Screen::Reader(ref mut s) = app.screen {
+            s.menu_state = ReaderMenuState::Toc { scroll_px: 0 };
+        }
+        app.handle_event(InputEvent::LongPress { x: 160, y: 60 }, None);
+        assert!(matches!(
+            app.screen,
+            Screen::Reader(ReaderSession { menu_state: ReaderMenuState::Closed, .. })
+        ));
+
+        // SSH password keyboard: LongPress types and cancels.
+        let mut app = mock_app(Vec::new());
+        app.ssh_password_entry = Some(SshPasswordEntry {
+            first: String::new(),
+            current: String::new(),
+            confirming: false,
+            uppercase: false,
+            error: None,
+        });
+        app.handle_event(InputEvent::LongPress { x: 110, y: 554 }, None);
+        assert_eq!(app.ssh_password_entry.as_ref().unwrap().current, "q");
+        app.handle_event(InputEvent::LongPress { x: 120, y: 1042 }, None);
+        assert!(app.ssh_password_entry.is_none());
+    }
+
+    #[test]
+    fn brightness_snap_written_back_and_no_change_skips_save() {
+        // App::new snaps both stored levels (15 -> 16, 9 -> 10).
+        let mut state = AppState::default();
+        state.day_brightness = 15;
+        state.night_brightness = 9;
+        state.night_mode = false;
+        let mut app = App::new(
+            1264, 1680, Vec::new(), state, None,
+            DictEngine::open_default(), AiConfig::default(), AiCache::default(), None,
+        );
+        assert_eq!(app.state.day_brightness, snap_brightness(15));
+        assert_eq!(app.state.night_brightness, snap_brightness(9));
+        assert_eq!(app.frontlight, app.state.day_brightness);
+
+        // toggle_night_mode writes snapped values back too.
+        app.state.day_brightness = 15;
+        app.state.night_brightness = 9;
+        app.toggle_night_mode();
+        assert!(app.state.night_mode);
+        assert_eq!(app.state.day_brightness, snap_brightness(15));
+        assert_eq!(app.state.night_brightness, snap_brightness(9));
+        assert_eq!(app.frontlight, app.state.night_brightness);
+
+        // Display-settings night switch goes through the same path.
+        app.state.day_brightness = 15;
+        app.state.night_brightness = 9;
+        app.library_menu = LibraryMenuState::DisplaySettings;
+        app.handle_event(InputEvent::Tap { x: 1150, y: TOP_BAR_H + 300 }, None);
+        assert!(!app.state.night_mode);
+        assert_eq!(app.state.day_brightness, snap_brightness(15));
+        assert_eq!(app.state.night_brightness, snap_brightness(9));
+        assert_eq!(app.frontlight, app.state.day_brightness);
+
+        // Unchanged brightness: no save_state (file not recreated).
+        let dir = std::env::temp_dir().join(format!("easydu-bright-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("state.json");
+        let mut app = App::new(
+            1264, 1680, Vec::new(), AppState::default(), Some(path.clone()),
+            DictEngine::open_default(), AiConfig::default(), AiCache::default(), None,
+        );
+        app.set_active_brightness(brightness_level_for_step(10));
+        assert!(path.exists(), "changed brightness saves");
+        fs::remove_file(&path).unwrap();
+        app.set_active_brightness(brightness_level_for_step(10));
+        assert!(!path.exists(), "unchanged brightness must not save");
+        app.adjust_active_brightness_step(0);
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn display_step_label_clears_plus_button_and_zero_chapter_guard() {
+        // 28px label above the 72px button: no vertical overlap,
+        // for both the main (btn_y = TOP+114) and night rows.
+        for btn_y in [TOP_BAR_H + 114, TOP_BAR_H + 414] {
+            let label_y = brightness_step_label_y(btn_y);
+            assert!(label_y + 28 <= btn_y, "label {label_y} overlaps button {btn_y}");
+        }
+        assert_eq!(clamp_chapter_idx(0, 0), None);
+        assert_eq!(clamp_chapter_idx(5, 0), None);
+        assert_eq!(clamp_chapter_idx(5, 3), Some(2));
+        assert_eq!(clamp_chapter_idx(1, 3), Some(1));
+    }
+
+    #[test]
+    fn brightness_steps_monotonic_roundtrip_and_restore_snaps() {
+        // Every step maps to a distinct, increasing device level
+        // and back to the same step (no dead/duplicated cells).
+        let mut prev = 0;
+        for step in 1..=BRIGHTNESS_STEPS {
+            let level = brightness_level_for_step(step);
+            assert!(level > prev, "step {step} level {level} not > {prev}");
+            assert_eq!(brightness_step(level), step);
+            prev = level;
+        }
+        assert_eq!(brightness_level_for_step(1), 1);
+        assert_eq!(brightness_level_for_step(20), device::FRONTLIGHT_MAX);
+        assert_eq!(brightness_step(0), 1);
+        assert_eq!(brightness_step(255), 20);
+        // Tap fraction: cell tapped is the step shown, edges clamp.
+        assert_eq!(brightness_step_from_frac(0.0), 1);
+        assert_eq!(brightness_step_from_frac(0.049), 1);
+        assert_eq!(brightness_step_from_frac(0.05), 2);
+        assert_eq!(brightness_step_from_frac(0.999), 20);
+        assert_eq!(brightness_step_from_frac(1.0), 20);
+        assert_eq!(brightness_step_from_frac(-1.0), 1);
+        assert_eq!(brightness_step_from_frac(2.0), 20);
+        // Wake restore snaps 0/unsnapped levels onto the grid.
+        let mut app = mock_app(Vec::new());
+        app.restore_frontlight(0);
+        assert_eq!(app.frontlight, 1);
+        app.restore_frontlight(7);
+        assert_eq!(app.frontlight, snap_brightness(7));
+        assert_eq!(brightness_step(app.frontlight), brightness_step(7));
+    }
+
+    #[test]
+    fn page_cache_key_includes_file_fingerprint() {
+        let app = mock_app(Vec::new());
+        let dir = std::env::temp_dir().join(format!("easydu-pagekey-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("book.epub");
+        fs::write(&path, b"12345").unwrap();
+        let k1 = app.page_cache_key("book", &path);
+        fs::write(&path, b"123456789").unwrap();
+        let k2 = app.page_cache_key("book", &path);
+        assert_ne!(k1, k2, "replaced EPUB must invalidate page counts");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_counts_not_cached_when_chapter_load_fails() {
+        let mut app = mock_app(Vec::new());
+        let mut sess = mock_session();
+        // Chapter 1 cannot load (mock path does not exist).
+        sess.book.spine = vec!["ch1.xhtml".to_string(), "ch2.xhtml".to_string()];
+        app.screen = Screen::Reader(sess);
+        app.ensure_book_page_counts(None);
+        // Cache miss defers the layout (notice first); counts are
+        // not computed synchronously inside the event handler.
+        assert!(app.page_counts_pending());
+        if let Screen::Reader(ref s) = app.screen {
+            assert!(s.book_page_counts.is_none());
+        }
+        app.compute_pending_page_counts(None);
+        assert!(!app.page_counts_pending());
+        assert!(app.page_cache.is_empty(), "failed load must not write pagecache");
+        if let Screen::Reader(ref s) = app.screen {
+            assert_eq!(s.book_page_counts.as_ref().map(|c| c.len()), Some(2));
+        } else {
+            panic!("expected Reader screen");
+        }
     }
 }

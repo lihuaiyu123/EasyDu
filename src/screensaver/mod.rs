@@ -22,7 +22,10 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use weather::{fetch_weather, is_configured, location_key, WeatherFetchResult, WeatherSnapshot};
+use weather::{
+    fetch_weather, is_configured, location_key, AirData, WeatherData, WeatherFetchResult,
+    WeatherSnapshot,
+};
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct ThoughtItem {
@@ -94,8 +97,8 @@ fn atomic_write_json<T: Serialize>(path: &Path, val: &T) {
     }
     if let Ok(json) = serde_json::to_string_pretty(val) {
         let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, json).is_ok() {
-            let _ = fs::rename(&tmp, path);
+        if fs::write(&tmp, json).is_ok() && fs::rename(&tmp, path).is_ok() {
+            crate::state::sync_parent_dir(path);
         }
     }
 }
@@ -278,6 +281,24 @@ impl ThoughtDeck {
     }
 }
 
+/// Yesterday's weather must not pose as today's: only show a
+/// snapshot captured for the current local day.
+fn fresh_weather<'a>(weather: Option<&'a WeatherData>, today: i64) -> Option<&'a WeatherData> {
+    weather.filter(|w| w.day == today)
+}
+
+/// Air readings expire with their local day (and after 36h at most).
+fn fresh_air<'a>(
+    air: Option<&'a AirData>,
+    today: i64,
+    now: i64,
+    utc_offset: i32,
+) -> Option<&'a AirData> {
+    air.filter(|a| {
+        day_at(a.at, utc_offset) == today && a.at <= now + 1800 && now - a.at <= 36 * 3600
+    })
+}
+
 pub struct ScreensaverManager {
     pub config: ScreensaverConfig,
     pub state: ScreensaverState,
@@ -286,6 +307,11 @@ pub struct ScreensaverManager {
     bg_rx: Option<Receiver<(i64, String, WeatherFetchResult)>>,
     pending_alarm_epoch: Option<i64>,
     pending_alarm_day: Option<i64>,
+    /// Weather failure backoff (in-memory): after a failed fetch,
+    /// awake retries wait 30m, 1h, 2h, then 4h instead of either
+    /// hammering the network or giving up until tomorrow.
+    weather_failures: u32,
+    next_weather_retry: Option<Instant>,
 }
 
 impl ScreensaverManager {
@@ -309,6 +335,8 @@ impl ScreensaverManager {
             bg_rx: None,
             pending_alarm_epoch: None,
             pending_alarm_day: None,
+            weather_failures: 0,
+            next_weather_retry: None,
         }
     }
 
@@ -333,9 +361,11 @@ impl ScreensaverManager {
 
         self.state.attempt_day = None;
         self.state.attempt_location = None;
+        self.weather_failures = 0;
+        self.next_weather_retry = None;
         self.save_state();
 
-        if self.config.weather && is_configured(&self.config) {
+        if self.config.enabled && self.config.weather && is_configured(&self.config) {
             let now = now_unix();
             let day = day_at(now, self.config.utc_offset);
             let loc = location_key(&self.config);
@@ -388,6 +418,26 @@ impl ScreensaverManager {
         if let Some(detail) = res.forecast_detail {
             eprintln!("[easydu] weather detail: {detail}");
         }
+        if has_weather {
+            self.weather_failures = 0;
+            self.next_weather_retry = None;
+        } else {
+            // Allow a later awake retry (attempt markers would
+            // otherwise block it all day), but back off first.
+            self.weather_failures = self.weather_failures.saturating_add(1);
+            let backoff_secs = (30 * 60u64)
+                .saturating_mul(1u64 << (self.weather_failures - 1).min(3))
+                .min(4 * 3600);
+            self.next_weather_retry =
+                Some(Instant::now() + Duration::from_secs(backoff_secs));
+            self.state.attempt_day = None;
+            self.state.attempt_location = None;
+            eprintln!(
+                "[easydu] weather fetch failed ({} in a row); awake retry in {}m",
+                self.weather_failures,
+                backoff_secs / 60
+            );
+        }
         self.save_state();
     }
 
@@ -408,7 +458,14 @@ impl ScreensaverManager {
     }
 
     pub fn maybe_start_awake_update(&mut self) {
-        if self.bg_rx.is_some() || !self.config.weather || !is_configured(&self.config) {
+        if !self.config.enabled
+            || self.bg_rx.is_some()
+            || !self.config.weather
+            || !is_configured(&self.config)
+            || self
+                .next_weather_retry
+                .is_some_and(|t| Instant::now() < t)
+        {
             return;
         }
         let now = now_unix();
@@ -451,13 +508,20 @@ impl ScreensaverManager {
         let warning = snap
             .and_then(|s| s.warning.as_ref())
             .filter(|w| w.day == Some(cal.day) && w.expires > now);
+        let weather = fresh_weather(snap.and_then(|s| s.weather.as_ref()), cal.day);
+        let air = fresh_air(
+            snap.and_then(|s| s.air.as_ref()),
+            cal.day,
+            now,
+            self.config.utc_offset,
+        );
         let battery = device::read_battery_percent();
         let model = RenderModel {
             now,
             config: &self.config,
             calendar: &cal,
-            weather: snap.and_then(|s| s.weather.as_ref()),
-            air: snap.and_then(|s| s.air.as_ref()),
+            weather,
+            air,
             warning,
             battery,
             thought,
@@ -470,7 +534,7 @@ impl ScreensaverManager {
     }
 
     fn schedule_daily_alarm(&mut self) {
-        if !self.config.hardware_alarm {
+        if !self.config.enabled || !self.config.hardware_alarm {
             return;
         }
         let now = now_unix();
@@ -487,6 +551,11 @@ impl ScreensaverManager {
         eprintln!("[easydu] RTC wakeup scheduled in {secs}s (target day {day})");
     }
 
+    /// Purely time-based, deliberately NOT gated on `enabled`:
+    /// an alarm armed before the screensaver was disabled must
+    /// still reach `on_rtc_alarm_wake`, which sends the device
+    /// straight back to sleep. Gating here would leave it awake
+    /// with input ignored.
     pub fn is_alarm_due(&self) -> bool {
         let Some(target) = self.pending_alarm_epoch else {
             return false;
@@ -501,6 +570,12 @@ impl ScreensaverManager {
         fonts: &FontSet,
         fb: &mut Framebuffer,
     ) -> Result<(), String> {
+        if !self.config.enabled {
+            // Disabled: draw nothing, fetch nothing, set no RTC.
+            // The e-ink keeps the last reader frame while asleep;
+            // main redraws the reader on wake.
+            return Ok(());
+        }
         self.poll_background_weather();
         let next = self.thoughts.next_thought().clone();
         self.draw_current(canvas, fonts, fb, Some(&next))?;
@@ -516,6 +591,14 @@ impl ScreensaverManager {
         fonts: &FontSet,
         fb: &mut Framebuffer,
     ) {
+        if !self.config.enabled {
+            // Alarm armed before disabling: go straight back to
+            // sleep without drawing/fetching/re-arming.
+            self.pending_alarm_epoch = None;
+            self.pending_alarm_day = None;
+            device::trigger_sleep();
+            return;
+        }
         eprintln!("[easydu] RTC alarm wakeup cycle started");
         device::set_frontlight(0);
         if let Some(day) = self.pending_alarm_day.take() {
@@ -676,11 +759,105 @@ mod tests {
         render_screensaver(&mut canvas, &fonts, &model);
         assert!(canvas.pixels.iter().any(|&p| p < 100));
 
-        let out_path = "/Users/my-mac/.gemini/antigravity-cli/brain/6c7c7988-693b-4b4e-9046-15fad13f7542/scratch/screensaver-preview.png";
-        if let Some(parent) = Path::new(out_path).parent() {
-            let _ = fs::create_dir_all(parent);
+        if std::env::var_os("EASYDU_WRITE_PREVIEW").is_some() {
+            let out_path = std::env::temp_dir().join("easydu-screensaver-preview.png");
+            let img = image::GrayImage::from_raw(1264, 1680, canvas.pixels).unwrap();
+            img.save(&out_path).unwrap();
         }
-        let img = image::GrayImage::from_raw(1264, 1680, canvas.pixels).unwrap();
-        img.save(out_path).unwrap();
+    }
+
+    #[test]
+    fn stale_weather_and_air_are_filtered() {
+        let today = 20_000i64;
+        let now = today * 86_400 + 12 * 3600;
+        let mk_weather = |day: i64| WeatherData {
+            captured: now,
+            day,
+            source: "test".to_string(),
+            ..Default::default()
+        };
+        assert!(fresh_weather(Some(&mk_weather(today)), today).is_some());
+        assert!(fresh_weather(Some(&mk_weather(today - 1)), today).is_none());
+        let mk_air = |at: i64| AirData {
+            value: 42,
+            category: None,
+            standard: "test".to_string(),
+            at,
+            retrieved_at: false,
+            source: "test".to_string(),
+            attributions: Vec::new(),
+        };
+        // utc_offset 0: `now` is midday of `today`.
+        assert!(fresh_air(Some(&mk_air(now - 3600)), today, now, 0).is_some());
+        assert!(fresh_air(Some(&mk_air(now - 86_400)), today, now, 0).is_none());
+        assert!(fresh_air(Some(&mk_air(now + 7200)), today, now, 0).is_none());
+    }
+
+    #[test]
+    fn disabled_screensaver_gates_fetch_and_alarm() {
+        let tmp = std::env::temp_dir().join("easydu_ss_disabled_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let mut config = ScreensaverConfig::default();
+        config.enabled = false;
+        let mut mgr = ScreensaverManager {
+            config,
+            state: ScreensaverState::default(),
+            state_path: tmp.join("state.json"),
+            thoughts: ThoughtDeck::load(&tmp.join("missing.json"), &tmp.join("missing2.json"), tmp.join("hist.json")),
+            bg_rx: None,
+            pending_alarm_epoch: Some(now_unix()),
+            pending_alarm_day: Some(1),
+            weather_failures: 0,
+            next_weather_retry: None,
+        };
+        assert!(!mgr.config.enabled);
+        // Due alarm must still surface so on_rtc_alarm_wake can
+        // send the device back to sleep (disabled branch there).
+        assert!(mgr.is_alarm_due());
+        mgr.maybe_start_awake_update();
+        assert!(mgr.bg_rx.is_none(), "disabled must not fetch");
+        mgr.schedule_daily_alarm();
+        assert_eq!(mgr.pending_alarm_day, Some(1), "disabled must not re-arm RTC");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn weather_failure_backs_off_and_allows_retry() {
+        let tmp = std::env::temp_dir().join("easydu_ss_backoff_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let mut mgr = ScreensaverManager {
+            config: ScreensaverConfig::default(),
+            state: ScreensaverState::default(),
+            state_path: tmp.join("state.json"),
+            thoughts: ThoughtDeck::load(&tmp.join("missing.json"), &tmp.join("missing2.json"), tmp.join("hist.json")),
+            bg_rx: None,
+            pending_alarm_epoch: None,
+            pending_alarm_day: None,
+            weather_failures: 0,
+            next_weather_retry: None,
+        };
+        mgr.state.attempt_day = Some(1);
+        mgr.state.attempt_location = Some("loc".to_string());
+        let fail = || WeatherFetchResult {
+            weather: None,
+            air: None,
+            warning: None,
+            forecast_status: "unavailable".to_string(),
+            forecast_detail: None,
+            air_status: None,
+        };
+        mgr.merge_weather(1, "loc", fail());
+        assert_eq!(mgr.weather_failures, 1);
+        assert!(mgr.next_weather_retry.is_some());
+        // Attempt markers cleared so a retry is possible after backoff.
+        assert_eq!(mgr.state.attempt_day, None);
+        // During backoff no awake fetch starts.
+        mgr.maybe_start_awake_update();
+        assert!(mgr.bg_rx.is_none());
+        mgr.merge_weather(1, "loc", fail());
+        assert_eq!(mgr.weather_failures, 2);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -58,7 +58,42 @@ int easydu_fb_open(int *width, int *height) {
     return 0;
 }
 
-int easydu_fb_draw_y8(const uint8_t *buf, int width, int height, int flashing) {
+/* Refresh modes shared with Rust (display::fbink::RefreshMode):
+ * 0 = AUTO (partial, waveform chosen by FBInk)
+ * 1 = GC16 partial (any-to-any waveform, no black flash; menus)
+ * 2 = GC16 flashing (any-to-any waveform with black flash)
+ * 3 = GL16 partial (from-white waveform; NOT for menus: over dark
+ *     covers/menu text it under-drives pixels and the previous
+ *     frame shows through, confirmed on device even full-screen
+ *     with a wait fence)
+ * 4 = DU partial (1-bit fast; user-local mode set)
+ * 5 = A2 partial (1-bit fastest; user-local mode set)
+ * Modes 1-3 are fenced with fbink_wait_for_complete and logged
+ * to stderr (-> easydu.log) so on-device refreshes can be
+ * read back: mode, region, refresh rc, wait rc. */
+static void log_and_fence(int mode, const char *what, int top_y, int region_h, int rc) {
+    int wait_rc = 0;
+    if (rc >= 0 && mode >= 1 && mode <= 3) {
+        wait_rc = fbink_wait_for_complete(g_fbfd, LAST_MARKER);
+    }
+    if (mode >= 1 && mode <= 3) {
+        fprintf(stderr,
+                "[easydu-fb] refresh %s mode=%d top=%d h=%d rc=%d wait_rc=%d\n",
+                what, mode, top_y, region_h, rc, wait_rc);
+        fflush(stderr);
+    }
+}
+
+static void apply_refresh_mode(FBInkConfig *rcfg, int mode) {
+    rcfg->is_quiet = true;
+    rcfg->is_flashing = (mode == 2);
+    rcfg->wfm_mode = (mode == 1 || mode == 2) ? WFM_GC16
+                     : (mode == 3) ? WFM_GL16
+                     : (mode == 4) ? WFM_DU
+                     : (mode == 5) ? WFM_A2 : WFM_AUTO;
+}
+
+int easydu_fb_draw_y8_mode(const uint8_t *buf, int width, int height, int mode) {
     if (g_fbfd < 0 || !g_fb_ptr || !buf || width <= 0 || height <= 0) {
         return -1;
     }
@@ -87,11 +122,10 @@ int easydu_fb_draw_y8(const uint8_t *buf, int width, int height, int flashing) {
 
     FBInkConfig rcfg;
     memset(&rcfg, 0, sizeof(rcfg));
-    rcfg.is_quiet = true;
-    rcfg.is_flashing = (flashing != 0);
-    rcfg.wfm_mode = (flashing != 0) ? WFM_GC16 : WFM_AUTO;
+    apply_refresh_mode(&rcfg, mode);
 
     int rc = fbink_refresh(g_fbfd, 0, 0, (uint32_t)width, (uint32_t)height, &rcfg);
+    log_and_fence(mode, "full", 0, height, rc);
     if (rc < 0) {
         fprintf(stderr, "[easydu-fb] fbink_refresh failed: %d\n", rc);
         return rc;
@@ -100,8 +134,7 @@ int easydu_fb_draw_y8(const uint8_t *buf, int width, int height, int flashing) {
 }
 
 static int draw_y8_region_with_wfm(const uint8_t *buf, int width, int height,
-                                   int top_y, int region_h, int flashing,
-                                   WFM_MODE_INDEX_T wfm_mode) {
+                                   int top_y, int region_h, int mode) {
     if (g_fbfd < 0 || !g_fb_ptr || !buf || width <= 0 || height <= 0) {
         return -1;
     }
@@ -140,12 +173,11 @@ static int draw_y8_region_with_wfm(const uint8_t *buf, int width, int height,
 
     FBInkConfig rcfg;
     memset(&rcfg, 0, sizeof(rcfg));
-    rcfg.is_quiet = true;
-    rcfg.is_flashing = (flashing != 0);
-    rcfg.wfm_mode = wfm_mode;
+    apply_refresh_mode(&rcfg, mode);
 
     int rc = fbink_refresh(g_fbfd, (uint32_t)top_y, 0,
                            (uint32_t)width, (uint32_t)region_h, &rcfg);
+    log_and_fence(mode, "region", top_y, region_h, rc);
     if (rc < 0) {
         fprintf(stderr, "[easydu-fb] fbink_refresh(region) failed: %d\n", rc);
         return rc;
@@ -153,17 +185,12 @@ static int draw_y8_region_with_wfm(const uint8_t *buf, int width, int height,
     return 0;
 }
 
-int easydu_fb_draw_y8_region(const uint8_t *buf, int width, int height,
-                             int top_y, int region_h, int flashing) {
-    return draw_y8_region_with_wfm(
-        buf, width, height, top_y, region_h, flashing,
-        (flashing != 0) ? WFM_GC16 : WFM_AUTO);
+int easydu_fb_draw_y8_region_mode(const uint8_t *buf, int width, int height,
+                                  int top_y, int region_h, int mode) {
+    return draw_y8_region_with_wfm(buf, width, height, top_y, region_h, mode);
 }
 
-int easydu_fb_draw_y8_region_fast(const uint8_t *buf, int width, int height,
-                                  int top_y, int region_h) {
-    return draw_y8_region_with_wfm(buf, width, height, top_y, region_h, 0, WFM_AUTO);
-}
+
 
 void easydu_fb_close(void) {
     if (g_fbfd >= 0) {

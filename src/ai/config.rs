@@ -61,14 +61,28 @@ impl Default for AiConfig {
 }
 
 impl AiConfig {
+    /// Clamp numeric fields to sane ranges regardless of config file values.
+    pub fn clamped(mut self) -> Self {
+        self.timeout_secs = self.timeout_secs.clamp(5, 120);
+        self.max_tokens = self.max_tokens.clamp(256, 8192);
+        self.temperature = if self.temperature.is_finite() {
+            self.temperature.clamp(0.0, 2.0)
+        } else {
+            default_temperature()
+        };
+        self
+    }
+
     pub fn load(path: &Path) -> Self {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str(&raw).unwrap_or_else(|err| {
-            eprintln!("[easydu-ai] warning: invalid config {}: {err}", path.display());
-            Self::default()
-        })
+        serde_json::from_str::<AiConfig>(&raw)
+            .map(|cfg| cfg.clamped())
+            .unwrap_or_else(|err| {
+                eprintln!("[easydu-ai] warning: invalid config {}: {err}", path.display());
+                Self::default()
+            })
     }
 
     /// Reads API key from local file ONLY. Never prints, logs, or persists the key.
@@ -83,5 +97,49 @@ impl AiConfig {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_numbers_are_clamped_on_load() {
+        let path = std::env::temp_dir().join(format!(
+            "easydu_ai_config_test_{}.json",
+            std::process::id()
+        ));
+        fs::write(
+            &path,
+            r#"{"timeout_secs": 99999, "max_tokens": 1000000, "temperature": 99.0}"#,
+        )
+        .unwrap();
+        let cfg = AiConfig::load(&path);
+        assert_eq!(cfg.timeout_secs, 120);
+        assert_eq!(cfg.max_tokens, 8192);
+        assert_eq!(cfg.temperature, 2.0);
+
+        fs::write(
+            &path,
+            r#"{"timeout_secs": 0, "max_tokens": 1, "temperature": -5.0}"#,
+        )
+        .unwrap();
+        let cfg = AiConfig::load(&path);
+        assert_eq!(cfg.timeout_secs, 5);
+        assert_eq!(cfg.max_tokens, 256);
+        assert_eq!(cfg.temperature, 0.0);
+
+        // In-range values pass through unchanged.
+        fs::write(
+            &path,
+            r#"{"timeout_secs": 25, "max_tokens": 2048, "temperature": 0.2}"#,
+        )
+        .unwrap();
+        let cfg = AiConfig::load(&path);
+        assert_eq!(cfg.timeout_secs, 25);
+        assert_eq!(cfg.max_tokens, 2048);
+        assert_eq!(cfg.temperature, 0.2);
+        let _ = fs::remove_file(&path);
     }
 }

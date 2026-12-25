@@ -1,12 +1,17 @@
-use crate::epub::{extract_cover_bytes, BookEntry};
+use crate::epub::{extract_cover_bytes, BookEntry, CoverExtract};
 use image::imageops::FilterType;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 
 pub const COVER_W: usize = 344;
 pub const COVER_H: usize = 516;
 const COVER_LEN: usize = COVER_W * COVER_H;
+/// Decode limits: covers larger than this fall back to the text cover (None).
+const MAX_COVER_DIM: u32 = 2000;
+const MAX_COVER_ALLOC: u64 = 32 * 1024 * 1024;
+/// In-memory LRU cap (entries, including negative "no cover" entries).
+const MAX_MEM_COVERS: usize = 48;
 
 fn hash_key(key: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -18,7 +23,15 @@ fn hash_key(key: &str) -> String {
 }
 
 fn decode_and_resize_gray(raw: &[u8]) -> Option<Vec<u8>> {
-    let img = image::load_from_memory(raw).ok()?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(raw))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_COVER_DIM);
+    limits.max_image_height = Some(MAX_COVER_DIM);
+    limits.max_alloc = Some(MAX_COVER_ALLOC);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
     let resized = img.resize_to_fill(COVER_W as u32, COVER_H as u32, FilterType::Triangle);
     let gray = resized.to_luma8().into_raw();
     if gray.len() == COVER_LEN {
@@ -28,9 +41,28 @@ fn decode_and_resize_gray(raw: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// Cache identity includes file size + mtime so replacing the
+/// EPUB at the same path invalidates the cached cover.
+fn cache_key(book: &BookEntry) -> String {
+    match fs::metadata(&book.path) {
+        Ok(meta) => {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| format!("{}.{:09}", d.as_secs(), d.subsec_nanos()))
+                .unwrap_or_default();
+            format!("{}|{}|{}", book.key, meta.len(), mtime)
+        }
+        Err(_) => book.key.clone(),
+    }
+}
+
 pub struct CoverCache {
     dir: Option<PathBuf>,
     mem: HashMap<String, Option<Vec<u8>>>,
+    /// LRU order, front = least recently used.
+    order: VecDeque<String>,
 }
 
 impl CoverCache {
@@ -38,20 +70,88 @@ impl CoverCache {
         Self {
             dir,
             mem: HashMap::new(),
+            order: VecDeque::new(),
         }
     }
 
-    pub fn get_or_load(&mut self, book: &BookEntry) -> Option<&[u8]> {
-        let key = &book.key;
-        if !self.mem.contains_key(key) {
-            let loaded = self.load_from_disk_or_epub(book);
-            self.mem.insert(key.clone(), loaded);
+    /// Insert/refresh an entry in the LRU-tracked memory cache.
+    fn mem_insert(&mut self, key: String, value: Option<Vec<u8>>) {
+        if let Some(pos) = self.order.iter().position(|k| k == &key) {
+            self.order.remove(pos);
         }
-        self.mem.get(key).and_then(|opt| opt.as_deref())
+        self.mem.insert(key.clone(), value);
+        self.order.push_back(key);
+        while self.mem.len() > MAX_MEM_COVERS {
+            match self.order.pop_front() {
+                Some(evict) => {
+                    self.mem.remove(&evict);
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// Fast non-blocking lookup: checks memory and disk cache only (never opens EPUB ZIP).
+    pub fn get_cached(&mut self, book: &BookEntry) -> Option<&[u8]> {
+        let key = cache_key(book);
+        if !self.mem.contains_key(&key) {
+            let hash = hash_key(&key);
+            if let Some(ref dir) = self.dir {
+                let y8_path = dir.join(format!("{hash}.y8"));
+                if let Ok(bytes) = fs::read(&y8_path) {
+                    if bytes.len() == COVER_LEN {
+                        self.mem_insert(key.clone(), Some(bytes));
+                    }
+                } else if dir.join(format!("{hash}.none")).exists() {
+                    self.mem_insert(key.clone(), None);
+                }
+            }
+        }
+        self.mem.get(&key).and_then(|opt| opt.as_deref())
+    }
+
+    pub fn is_cached(&self, book: &BookEntry) -> bool {
+        let key = cache_key(book);
+        if self.mem.contains_key(&key) {
+            return true;
+        }
+        if let Some(ref dir) = self.dir {
+            let hash = hash_key(&key);
+            return dir.join(format!("{hash}.y8")).exists()
+                || dir.join(format!("{hash}.none")).exists();
+        }
+        false
+    }
+
+    /// Decode and cache a single uncached cover. Returns true if newly populated with image data.
+    pub fn warm_one(&mut self, book: &BookEntry) -> bool {
+        if self.is_cached(book) {
+            return false;
+        }
+        let loaded = self.load_from_disk_or_epub(book);
+        let has_img = loaded.is_some();
+        self.mem_insert(cache_key(book), loaded);
+        has_img
+    }
+
+    #[allow(dead_code)]
+    pub fn get_or_load(&mut self, book: &BookEntry) -> Option<&[u8]> {
+        let key = cache_key(book);
+        if self.mem.contains_key(&key) {
+            // Refresh recency.
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key.clone());
+        } else {
+            let loaded = self.load_from_disk_or_epub(book);
+            self.mem_insert(key.clone(), loaded);
+        }
+        self.mem.get(&key).and_then(|opt| opt.as_deref())
     }
 
     fn load_from_disk_or_epub(&self, book: &BookEntry) -> Option<Vec<u8>> {
-        let hash = hash_key(&book.key);
+        let hash = hash_key(&cache_key(book));
         if let Some(ref dir) = self.dir {
             let y8_path = dir.join(format!("{hash}.y8"));
             if let Ok(bytes) = fs::read(&y8_path) {
@@ -65,7 +165,11 @@ impl CoverCache {
             }
         }
 
-        let decoded = extract_cover_bytes(&book.path).and_then(|raw| decode_and_resize_gray(&raw));
+        let extract = extract_cover_bytes(&book.path);
+        let decoded = match &extract {
+            CoverExtract::Bytes(raw) => decode_and_resize_gray(raw),
+            _ => None,
+        };
 
         if let Some(ref dir) = self.dir {
             let _ = fs::create_dir_all(dir);
@@ -75,7 +179,9 @@ impl CoverCache {
                 if fs::write(&tmp, gray).is_ok() {
                     let _ = fs::rename(&tmp, target);
                 }
-            } else {
+            } else if extract == CoverExtract::NoCover {
+                // Negative cache only when absence is confirmed;
+                // a failed open/decode may succeed next time.
                 let marker = dir.join(format!("{hash}.none"));
                 let _ = fs::write(marker, b"");
             }
@@ -181,16 +287,110 @@ mod tests {
         let pixels = cache.get_or_load(&b1).expect("should decode cover");
         assert_eq!(pixels.len(), COVER_LEN);
         assert!(pixels.iter().all(|&p| (120..=136).contains(&p)));
-        assert!(cache_dir.join(format!("{}.y8", hash_key("with_cover"))).exists());
+        assert!(cache_dir
+            .join(format!("{}.y8", hash_key(&cache_key(&b1))))
+            .exists());
 
         assert!(cache.get_or_load(&b2).is_none());
-        assert!(cache_dir.join(format!("{}.none", hash_key("no_cover"))).exists());
+        assert!(cache_dir
+            .join(format!("{}.none", hash_key(&cache_key(&b2))))
+            .exists());
 
-        // Reload from disk cache even if epub is removed
-        let _ = fs::remove_file(&epub_with);
+        // Reload from disk cache in a fresh cache instance.
         let mut cache2 = CoverCache::new(Some(cache_dir.clone()));
         assert_eq!(cache2.get_or_load(&b1).map(|p| p.len()), Some(COVER_LEN));
 
+        // Replacing the EPUB (different cover) invalidates via
+        // size/mtime fingerprint: new pixels, not the stale gray.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let dark = make_solid_png(120, 180, 30);
+        write_epub_with_cover(&epub_with, Some(&dark));
+        let mut cache3 = CoverCache::new(Some(cache_dir.clone()));
+        let pixels = cache3.get_or_load(&b1).expect("new cover");
+        assert!(pixels.iter().all(|&p| p < 60), "replaced cover must win");
+
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn negative_cache_only_when_no_cover_confirmed() {
+        let tmp = std::env::temp_dir().join("easydu_cover_neg_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let cache_dir = tmp.join("covers");
+
+        // Unopenable file: no .none marker (absence unconfirmed).
+        let broken = tmp.join("broken.epub");
+        fs::write(&broken, b"not a zip").unwrap();
+        let b = BookEntry {
+            path: broken,
+            key: "broken".to_string(),
+            title: String::new(),
+            author: String::new(),
+        };
+        let mut cache = CoverCache::new(Some(cache_dir.clone()));
+        assert!(cache.get_or_load(&b).is_none());
+        assert!(!cache_dir
+            .join(format!("{}.none", hash_key(&cache_key(&b))))
+            .exists());
+
+        // discovery.jpg is not a cover: confirmed NoCover -> marker.
+        let disc = tmp.join("disc.epub");
+        {
+            let file = fs::File::create(&disc).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            zip.start_file("META-INF/container.xml", opts).unwrap();
+            zip.write_all(br#"<?xml version="1.0"?><container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>"#).unwrap();
+            zip.start_file("content.opf", opts).unwrap();
+            zip.write_all(br#"<?xml version="1.0"?><package><metadata/><manifest><item id="d" href="discovery.jpg" media-type="image/jpeg"/></manifest><spine/></package>"#).unwrap();
+            zip.start_file("discovery.jpg", opts).unwrap();
+            zip.write_all(&make_solid_png(10, 10, 200)).unwrap();
+            zip.finish().unwrap();
+        }
+        let b2 = BookEntry {
+            path: disc,
+            key: "disc".to_string(),
+            title: String::new(),
+            author: String::new(),
+        };
+        assert!(cache.get_or_load(&b2).is_none());
+        assert!(cache_dir
+            .join(format!("{}.none", hash_key(&cache_key(&b2))))
+            .exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn oversized_cover_falls_back_to_none() {
+        // Width beyond the decode limit must be rejected, not decoded.
+        let png = make_solid_png(MAX_COVER_DIM + 1, 10, 128);
+        assert!(decode_and_resize_gray(&png).is_none());
+        let png = make_solid_png(10, MAX_COVER_DIM + 1, 128);
+        assert!(decode_and_resize_gray(&png).is_none());
+        // Within limits still decodes.
+        let png = make_solid_png(100, 150, 128);
+        assert_eq!(decode_and_resize_gray(&png).map(|v| v.len()), Some(COVER_LEN));
+    }
+
+    #[test]
+    fn mem_cache_is_lru_capped() {
+        let mut cache = CoverCache::new(None);
+        let book = |i: usize| BookEntry {
+            path: PathBuf::from(format!("/nonexistent/book{i}.epub")),
+            key: format!("book{i}"),
+            title: String::new(),
+            author: String::new(),
+        };
+        for i in 0..MAX_MEM_COVERS {
+            assert!(cache.get_or_load(&book(i)).is_none());
+        }
+        assert_eq!(cache.mem.len(), MAX_MEM_COVERS);
+        // Touch book0 so book1 becomes least recently used.
+        assert!(cache.get_or_load(&book(0)).is_none());
+        assert!(cache.get_or_load(&book(MAX_MEM_COVERS)).is_none());
+        assert_eq!(cache.mem.len(), MAX_MEM_COVERS);
+        assert!(cache.mem.contains_key("book0"), "recently used kept");
+        assert!(!cache.mem.contains_key("book1"), "LRU evicted");
     }
 }

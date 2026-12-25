@@ -349,7 +349,11 @@ impl FontSet {
         }
         let ellipsis = "…";
         let ellipsis_w = self.measure_text_styled(ellipsis, size, bold);
-        let limit = (max_w - ellipsis_w).max(0.0);
+        if max_w < ellipsis_w {
+            // Even the ellipsis would overflow the budget.
+            return String::new();
+        }
+        let limit = max_w - ellipsis_w;
         let mut out = String::new();
         let mut w = 0.0f32;
         for ch in text.chars() {
@@ -404,10 +408,20 @@ impl Canvas {
     }
 
     pub fn invert_rows(&mut self, y0: i32, y1: i32) {
-        let start = y0.clamp(0, self.height as i32) as usize * self.width;
-        let end = y1.clamp(y0, self.height as i32) as usize * self.width;
-        for pixel in &mut self.pixels[start..end] {
-            *pixel = 255 - *pixel;
+        // Clamp both ends independently into [0, height] (i64 math avoids
+        // overflow); reversed/negative/huge ranges become empty, not panics.
+        let h = self.height as i64;
+        let lo = (y0 as i64).clamp(0, h) as usize;
+        let hi = (y1 as i64).clamp(0, h) as usize;
+        if lo >= hi {
+            return;
+        }
+        let start = lo * self.width;
+        let end = hi * self.width;
+        if let Some(rows) = self.pixels.get_mut(start..end) {
+            for pixel in rows {
+                *pixel = 255 - *pixel;
+            }
         }
     }
 
@@ -436,17 +450,26 @@ impl Canvas {
         if w <= 0 || h <= 0 {
             return;
         }
-        let x0 = x.max(0) as usize;
-        let y0 = y.max(self.clip_y0).max(0) as usize;
-        let x1 = (x + w).min(self.width as i32).max(0) as usize;
-        let y1 = (y + h)
-            .min(self.clip_y1)
-            .min(self.height as i32)
-            .max(y0 as i32) as usize;
+        // i64 math: x + w / y + h cannot overflow, and both corners are
+        // clamped into the canvas (and clip band) before indexing, so
+        // fully off-screen rects are no-ops instead of slice panics.
+        let width = self.width as i64;
+        let height = self.height as i64;
+        let clip_lo = (self.clip_y0 as i64).clamp(0, height);
+        let clip_hi = (self.clip_y1 as i64).clamp(clip_lo, height);
+        let x0 = (x as i64).clamp(0, width) as usize;
+        let x1 = (x as i64 + w as i64).clamp(0, width) as usize;
+        let y0 = (y as i64).clamp(clip_lo, clip_hi) as usize;
+        let y1 = (y as i64 + h as i64).clamp(clip_lo, clip_hi) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         for row in y0..y1 {
             let start = row * self.width + x0;
             let end = row * self.width + x1;
-            self.pixels[start..end].fill(color);
+            if let Some(slice) = self.pixels.get_mut(start..end) {
+                slice.fill(color);
+            }
         }
     }
 
@@ -535,23 +558,32 @@ impl Canvas {
         if src_w <= 0 || src_h <= 0 {
             return;
         }
-        let sw = src_w as usize;
-        let sh = src_h as usize;
-        if src.len() < sw * sh {
+        // i64 math throughout: extreme dst/src dims cannot
+        // overflow, and the clip band is honored like fill_rect.
+        let (sw, sh) = (src_w as i64, src_h as i64);
+        if (src.len() as i64) < sw * sh {
             return;
         }
-        for sy in 0..sh {
-            let dy = dst_y + sy as i32;
-            if dy < 0 || dy >= self.height as i32 {
-                continue;
-            }
-            let src_row_start = sy * sw;
-            let dst_row_start = dy as usize * self.width;
-            for sx in 0..sw {
-                let dx = dst_x + sx as i32;
-                if dx >= 0 && dx < self.width as i32 {
-                    self.pixels[dst_row_start + dx as usize] = src[src_row_start + sx];
-                }
+        let clip_lo = (self.clip_y0 as i64).clamp(0, self.height as i64);
+        let clip_hi = (self.clip_y1 as i64).clamp(clip_lo, self.height as i64);
+        let x0 = (dst_x as i64).clamp(0, self.width as i64);
+        let x1 = (dst_x as i64 + sw).clamp(0, self.width as i64);
+        let y0 = (dst_y as i64).clamp(clip_lo, clip_hi);
+        let y1 = (dst_y as i64 + sh).clamp(clip_lo, clip_hi);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let src_x0 = (x0 - dst_x as i64) as usize;
+        let copy_w = (x1 - x0) as usize;
+        for dy in y0..y1 {
+            let sy = (dy - dst_y as i64) as usize;
+            let src_start = sy * src_w as usize + src_x0;
+            let dst_start = dy as usize * self.width + x0 as usize;
+            if let (Some(dst), Some(src_row)) = (
+                self.pixels.get_mut(dst_start..dst_start + copy_w),
+                src.get(src_start..src_start + copy_w),
+            ) {
+                dst.copy_from_slice(src_row);
             }
         }
     }
@@ -893,4 +925,86 @@ pub fn wrap_rich_spans(
         lines.push(cur_line);
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_rect_clamps_out_of_bounds() {
+        let mut c = Canvas::new(10, 10);
+        // Fully off-screen in every direction, incl. overflow-prone coords.
+        c.fill_rect(20, 0, 5, 5, 0);
+        c.fill_rect(-20, 0, 5, 5, 0);
+        c.fill_rect(0, 20, 5, 5, 0);
+        c.fill_rect(0, -20, 5, 5, 0);
+        c.fill_rect(i32::MAX - 1, i32::MAX - 1, i32::MAX, i32::MAX, 0);
+        c.fill_rect(i32::MIN, i32::MIN, i32::MAX, i32::MAX, 0);
+        c.fill_rect(0, 0, -5, -5, 0);
+        assert!(c.pixels.iter().all(|&p| p == 255));
+
+        // Partial overlap fills only the visible part.
+        c.fill_rect(-5, -5, 10, 10, 0);
+        assert_eq!(c.pixels[0], 0);
+        assert_eq!(c.pixels[4], 0);
+        assert_eq!(c.pixels[5], 255);
+        assert_eq!(c.pixels[4 * 10], 0);
+        assert_eq!(c.pixels[5 * 10], 255);
+
+        // Oversized rect covers the whole canvas.
+        c.fill_rect(-100, -100, 1000, 1000, 7);
+        assert!(c.pixels.iter().all(|&p| p == 7));
+
+        // Clip band is still honored.
+        c.clear(255);
+        c.set_clip_y(2, 4);
+        c.fill_rect(0, 0, 10, 10, 0);
+        assert!(c.pixels[..2 * 10].iter().all(|&p| p == 255));
+        assert!(c.pixels[2 * 10..4 * 10].iter().all(|&p| p == 0));
+        assert!(c.pixels[4 * 10..].iter().all(|&p| p == 255));
+    }
+
+    #[test]
+    fn invert_rows_clamps_out_of_bounds() {
+        let mut c = Canvas::new(4, 4);
+        // Negative, reversed, and huge ranges must not panic.
+        c.invert_rows(-10, -5);
+        c.invert_rows(3, 1);
+        c.invert_rows(100, 200);
+        c.invert_rows(i32::MIN, i32::MIN + 1);
+        assert!(c.pixels.iter().all(|&p| p == 255));
+
+        c.invert_rows(-100, 2);
+        assert!(c.pixels[..2 * 4].iter().all(|&p| p == 0));
+        assert!(c.pixels[2 * 4..].iter().all(|&p| p == 255));
+
+        c.invert_rows(2, i32::MAX);
+        assert!(c.pixels.iter().all(|&p| p == 0));
+    }
+
+    #[test]
+    fn blit_y8_clips_to_canvas_and_clip_band() {
+        let mut c = Canvas::new(10, 10);
+        let src = vec![0u8; 16];
+        // Partially off-screen top-left: only the visible 2x2 lands.
+        c.blit_y8(-2, -2, &src, 4, 4);
+        assert_eq!(c.pixels[0], 0);
+        assert_eq!(c.pixels[1], 0);
+        assert_eq!(c.pixels[2], 255);
+        assert_eq!(c.pixels[10], 0);
+        assert_eq!(c.pixels[20], 255);
+        // Fully off-screen / extreme coords: no panic, no writes.
+        c.blit_y8(i32::MAX - 1, i32::MAX - 1, &src, i32::MAX, i32::MAX);
+        c.blit_y8(i32::MIN, i32::MIN, &src, 4, 4);
+        c.blit_y8(0, 0, &src, -4, 4);
+        c.blit_y8(0, 0, &[0u8; 3], 4, 4);
+        // Clip band is honored.
+        let mut c2 = Canvas::new(10, 10);
+        c2.set_clip_y(3, 5);
+        c2.blit_y8(0, 0, &vec![0u8; 100], 10, 10);
+        assert!(c2.pixels[..3 * 10].iter().all(|&p| p == 255));
+        assert!(c2.pixels[3 * 10..5 * 10].iter().all(|&p| p == 0));
+        assert!(c2.pixels[5 * 10..].iter().all(|&p| p == 255));
+    }
 }

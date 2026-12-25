@@ -26,6 +26,12 @@ cleanup() {
     if [ "${AWESOME_STOPPED}" = "yes" ]; then
         killall -CONT awesome >/dev/null 2>&1 || true
     fi
+    if command -v iptables >/dev/null 2>&1; then
+        for subnet in 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12; do
+            iptables -D INPUT -i wlan0 -s "${subnet}" -p tcp --dport 2223 -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT >/dev/null 2>&1 || true
+        done
+        iptables -D INPUT -i wlan0 -p tcp --dport 2223 -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT >/dev/null 2>&1 || true
+    fi
     if command -v lipc-set-prop >/dev/null 2>&1; then
         lipc-set-prop com.lab126.powerd preventScreenSaver 0 >/dev/null 2>&1 || true
     fi

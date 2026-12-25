@@ -3,7 +3,9 @@ pub mod morph;
 pub mod stardict;
 
 use cleaner::{has_chinese_definition, parse_ecdict_plain, parse_oxford_html, ParsedEntry};
-use morph::{classify_inflection, derivation_candidates, inflection_candidates};
+use morph::{
+    classify_inflection, derivation_candidates, inflection_candidates, DerivationStrength,
+};
 use stardict::{discover_stardicts, StarDict};
 
 const DICT_ROOTS: &[&str] = &["/mnt/us/easydu/dict", "/mnt/us/koreader/data/dict"];
@@ -29,6 +31,104 @@ pub struct DictEngine {
     ecdict: Option<StarDict>,
 }
 
+fn is_combining_mark(c: char) -> bool {
+    matches!(c as u32, 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)
+}
+
+/// Fold Latin diacritics to ASCII (café -> cafe, naïve -> naive),
+/// dropping combining marks. Case is preserved.
+fn fold_diacritics(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    for c in word.chars() {
+        if is_combining_mark(c) {
+            continue;
+        }
+        let lower: String = c.to_lowercase().collect();
+        let folded: Option<&str> = match lower.as_str() {
+            "à" | "á" | "â" | "ã" | "ä" | "å" | "ā" | "ă" | "ą" => Some("a"),
+            "è" | "é" | "ê" | "ë" | "ē" | "ĕ" | "ė" | "ę" | "ě" => Some("e"),
+            "ì" | "í" | "î" | "ï" | "ĩ" | "ī" | "ĭ" | "į" | "ı" => Some("i"),
+            "ò" | "ó" | "ô" | "õ" | "ö" | "ø" | "ō" | "ŏ" | "ő" => Some("o"),
+            "ù" | "ú" | "û" | "ü" | "ũ" | "ū" | "ŭ" | "ů" | "ű" | "ų" => Some("u"),
+            "ý" | "ÿ" | "ŷ" => Some("y"),
+            "ñ" | "ŋ" => Some("n"),
+            "ç" | "ć" | "ĉ" | "ċ" | "č" => Some("c"),
+            "ś" | "ŝ" | "ş" | "š" => Some("s"),
+            "ź" | "ż" | "ž" => Some("z"),
+            "ŕ" | "ř" => Some("r"),
+            "ĺ" | "ľ" | "ł" => Some("l"),
+            "ĝ" | "ğ" => Some("g"),
+            "ĥ" => Some("h"),
+            "ĵ" => Some("j"),
+            "ŵ" => Some("w"),
+            "đ" | "ð" => Some("d"),
+            "þ" => Some("th"),
+            "ß" => Some("ss"),
+            "æ" => Some("ae"),
+            "œ" => Some("oe"),
+            _ => None,
+        };
+        match folded {
+            Some(f) if c.is_uppercase() => out.push_str(&f.to_ascii_uppercase()),
+            Some(f) => out.push_str(f),
+            None => out.push(c),
+        }
+    }
+    out
+}
+
+/// Query forms to try, best first: the word as written (curly
+/// apostrophes normalized), then its diacritic-folded form.
+fn query_variants(raw_word: &str) -> Vec<String> {
+    let trimmed = raw_word.trim_matches(|c: char| !c.is_alphabetic() && !is_combining_mark(c));
+    let normalized: String = trimmed
+        .chars()
+        .map(|c| if c == '\u{2019}' || c == '\u{2018}' { '\'' } else { c })
+        .collect();
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    let mut variants = vec![normalized.clone()];
+    let folded = fold_diacritics(&normalized);
+    if folded != normalized && !folded.is_empty() {
+        variants.push(folded);
+    }
+    // Possessive: teacher's -> teacher. Only as a fallback
+    // variant, so an exact dictionary entry still wins.
+    // (teachers' already trims to teachers, which inflects.)
+    let stripped = if normalized.to_lowercase().ends_with("'s") {
+        Some(normalized[..normalized.len() - 2].to_string())
+    } else {
+        None
+    };
+    if let Some(stripped) = stripped {
+        if stripped.chars().count() >= 2 && !variants.contains(&stripped) {
+            variants.push(stripped);
+        }
+    }
+    variants
+}
+
+/// Relation label for a `.syn` hit: inflection classification
+/// first (studies -> study 的复数 / 三单）, agent nouns for verb
+/// roots (teacher -> teach 的施动者）, comparatives for adjective
+/// roots; `None` when it is a plain derivation (派生自）.
+fn syn_relation_label(query: &str, root_word: &str, root_pos: Option<&str>) -> Option<String> {
+    let label = classify_inflection(query, root_word);
+    if label.starts_with("原型") {
+        return None;
+    }
+    let lower = query.to_ascii_lowercase();
+    let pos = root_pos.unwrap_or("");
+    if (lower.ends_with("er") || lower.ends_with("or")) && pos.contains("v.") {
+        return Some(format!("{root_word} 的施动者"));
+    }
+    if lower.ends_with("er") && pos.contains("adj") {
+        return Some(format!("{root_word} 的比较级"));
+    }
+    Some(label)
+}
+
 impl DictEngine {
     pub fn open_default() -> Self {
         let infos = discover_stardicts(DICT_ROOTS);
@@ -42,10 +142,10 @@ impl DictEngine {
                 info.base_path.to_string_lossy().to_lowercase()
             );
             if oxford.is_none() && (key.contains("牛津") || key.contains("oxford")) {
-                match StarDict::open_eager(info) {
-                    Ok(d) => oxford = Some(d),
-                    Err(err) => eprintln!("[easydu-dict] open oxford failed: {err}"),
-                }
+                // Lazy: idx/syn anchors load on first lookup, not at
+                // startup, so the bookshelf shows sooner.
+                eprintln!("[easydu-dict] registered lazy oxford: {}", info.name);
+                oxford = Some(StarDict::lazy(info));
             } else if ecdict.is_none() && key.contains("ecdict") {
                 eprintln!("[easydu-dict] registered lazy fallback: {}", info.name);
                 ecdict = Some(StarDict::lazy(info));
@@ -56,12 +156,22 @@ impl DictEngine {
     }
 
     pub fn lookup(&mut self, raw_word: &str) -> LookupResult {
-        let query = raw_word
-            .trim_matches(|c: char| !c.is_ascii_alphabetic())
-            .to_string();
-        if query.is_empty() {
+        let variants = query_variants(raw_word);
+        if variants.is_empty() {
             return Self::not_found(raw_word);
         }
+        let mut last = None;
+        for variant in &variants {
+            let result = self.lookup_one(variant.clone());
+            if result.found {
+                return result;
+            }
+            last = Some(result);
+        }
+        last.unwrap_or_else(|| Self::not_found(raw_word))
+    }
+
+    fn lookup_one(&mut self, query: String) -> LookupResult {
 
         // 1. Oxford 9 exact match
         if let Some(ref mut ox) = self.oxford {
@@ -160,7 +270,8 @@ impl DictEngine {
             if let Some(entry) = ox.lookup_syn(&query) {
                 let parsed = parse_oxford_html(&entry.body, &entry.word);
                 if has_chinese_definition(&parsed) {
-                    let label = classify_inflection(&query, &entry.word);
+                    let label = syn_relation_label(&query, &entry.word, parsed.pos_summary.as_deref())
+                        .unwrap_or_else(|| format!("派生自 {}", entry.word));
                     return LookupResult {
                         query,
                         headword: entry.word,
@@ -279,18 +390,34 @@ impl DictEngine {
             if !syn_entry.word.eq_ignore_ascii_case(word) {
                 let parsed = parse_oxford_html(&syn_entry.body, &syn_entry.word);
                 if has_chinese_definition(&parsed) {
-                    let pos_label = parsed
-                        .pos_summary
-                        .as_deref()
-                        .map(|p| format!(" ({p})"))
-                        .unwrap_or_default();
-                    let rel = format!("派生自 {}{}", syn_entry.word, pos_label);
-                    return (
-                        Some(syn_entry.word),
-                        Some(rel),
-                        parsed.pos_summary,
-                        parsed.lines,
-                    );
+                    // Inflection/agent/comparative labels win over a
+                    // generic 派生自； only plain derivations keep
+                    // the root section.
+                    match syn_relation_label(word, &syn_entry.word, parsed.pos_summary.as_deref()) {
+                        Some(label) if label.ends_with("的施动者") => {
+                            return (
+                                Some(syn_entry.word),
+                                Some(label),
+                                parsed.pos_summary,
+                                parsed.lines,
+                            );
+                        }
+                        Some(label) => return (None, Some(label), None, Vec::new()),
+                        None => {
+                            let pos_label = parsed
+                                .pos_summary
+                                .as_deref()
+                                .map(|p| format!(" ({p})"))
+                                .unwrap_or_default();
+                            let rel = format!("派生自 {}{}", syn_entry.word, pos_label);
+                            return (
+                                Some(syn_entry.word),
+                                Some(rel),
+                                parsed.pos_summary,
+                                parsed.lines,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -301,26 +428,47 @@ impl DictEngine {
         ox: &mut StarDict,
         word: &str,
     ) -> (Option<String>, Option<String>, Option<String>, Vec<String>) {
-        for cand in derivation_candidates(word) {
-            if ox.contains_ci(&cand) {
-                if let Some(root_entry) = ox.lookup_exact_ci(&cand) {
-                    let parsed = parse_oxford_html(&root_entry.body, &root_entry.word);
-                    if has_chinese_definition(&parsed) {
-                        let pos_label = parsed
-                            .pos_summary
-                            .as_deref()
-                            .map(|p| format!(" ({p})"))
-                            .unwrap_or_default();
-                        let rel = format!("派生自 {}{}", root_entry.word, pos_label);
-                        return (
-                            Some(root_entry.word),
-                            Some(rel),
-                            parsed.pos_summary,
-                            parsed.lines,
-                        );
-                    }
-                }
+        // Dictionary evidence for weak affixes: a .syn entry
+        // pointing at the candidate, or the candidate's own
+        // `Phr & Deriv:` list naming this word.
+        let syn_root = ox.lookup_syn(word).map(|e| e.word);
+        for (cand, strength) in derivation_candidates(word) {
+            let Some(root_entry) = ox.lookup_exact_ci(&cand) else {
+                continue;
+            };
+            let parsed = parse_oxford_html(&root_entry.body, &root_entry.word);
+            if !has_chinese_definition(&parsed) {
+                continue;
             }
+            let has_evidence = strength == DerivationStrength::Strong
+                || syn_root
+                    .as_deref()
+                    .is_some_and(|r| r.eq_ignore_ascii_case(&root_entry.word))
+                || parsed
+                    .deriv_words
+                    .iter()
+                    .any(|w| w.eq_ignore_ascii_case(word));
+            if !has_evidence {
+                continue;
+            }
+            let lower = word.to_ascii_lowercase();
+            let pos = parsed.pos_summary.as_deref().unwrap_or("");
+            let rel = if (lower.ends_with("er") || lower.ends_with("or")) && pos.contains("v.") {
+                format!("{} 的施动者", root_entry.word)
+            } else {
+                let pos_label = parsed
+                    .pos_summary
+                    .as_deref()
+                    .map(|p| format!(" ({p})"))
+                    .unwrap_or_default();
+                format!("派生自 {}{}", root_entry.word, pos_label)
+            };
+            return (
+                Some(root_entry.word),
+                Some(rel),
+                parsed.pos_summary,
+                parsed.lines,
+            );
         }
         (None, None, None, Vec::new())
     }
@@ -474,6 +622,97 @@ pub(crate) mod tests {
             ecdict: Some(StarDict::lazy(ec_info)),
         };
         (engine, dir)
+    }
+
+    fn make_derivation_engine(tag: &str) -> (DictEngine, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("easydu_test_deriv_{tag}"));
+        let _ = fs::remove_dir_all(&dir);
+        let entry = |word: &str, pos: &str, zh: &str, deriv: &str| {
+            (
+                word.to_string(),
+                format!(
+                    "<span><b>{word}</b></span><span> /x/ <b>{pos}</b></span><div><span>{zh}</span></div>{deriv}"
+                ),
+            )
+        };
+        let owned: Vec<(String, String)> = vec![
+            entry("moth", "n.", "飞蛾", ""),
+            entry("mother", "n.", "母亲", ""),
+            entry("come", "v.", "来", ""),
+            entry("income", "n.", "收入", ""),
+            entry(
+                "teach",
+                "v.",
+                "教；教授",
+                "<div><b>Phr &amp; Deriv:</b><div><span><b>teacher</b></span></div></div>",
+            ),
+            entry("teacher", "n.", "教师", ""),
+            entry("happy", "adj.", "快乐的", ""),
+            entry("unhappy", "adj.", "不快乐的", ""),
+            entry("study", "v.", "学习", ""),
+            entry("studies", "n.", "研究（复数）", ""),
+            entry("cafe", "n.", "咖啡馆", ""),
+            entry("naive", "adj.", "天真的", ""),
+            entry("don't", "v.", "不要（do not 的缩略）", ""),
+        ];
+        let refs: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(w, b)| (w.as_str(), b.as_str()))
+            .collect();
+        // Sorted: cafe, come, don't, happy, income, moth, mother,
+        // naive, studies, study, teach, teacher, unhappy
+        let syns: Vec<(&str, u32)> = vec![("studies", 9)];
+        let ox_info = write_stardict(&dir.join("ox"), "Oxford9", &refs, &syns, "h");
+        let engine = DictEngine {
+            oxford: Some(StarDict::open_eager(ox_info).unwrap()),
+            ecdict: None,
+        };
+        (engine, dir)
+    }
+
+    #[test]
+    fn weak_derivation_needs_dictionary_evidence() {
+        let (mut engine, dir) = make_derivation_engine("weak");
+        // mother != moth + er, income != in + come: no 派生行.
+        let m = engine.lookup("mother");
+        assert!(m.found);
+        assert_eq!(m.root_word, None, "mother must not derive from moth: {:?}", m.relation_label);
+        assert_eq!(m.relation_label, None);
+        let i = engine.lookup("income");
+        assert!(i.found);
+        assert_eq!(i.root_word, None, "income must not derive from come");
+        assert_eq!(i.relation_label, None);
+        // teacher: Phr & Deriv evidence on teach -> 施动者 label.
+        let t = engine.lookup("teacher");
+        assert_eq!(t.root_word.as_deref(), Some("teach"));
+        assert_eq!(t.relation_label.as_deref(), Some("teach 的施动者"));
+        // unhappy: strong un- prefix labels automatically.
+        let u = engine.lookup("unhappy");
+        assert_eq!(u.root_word.as_deref(), Some("happy"));
+        assert!(u.relation_label.as_deref().unwrap().starts_with("派生自 happy"));
+        // studies: syn label is inflection, not 派生自.
+        let st = engine.lookup("studies");
+        assert_eq!(st.relation_label.as_deref(), Some("study 的复数 / 三单"));
+        assert_eq!(st.root_word, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diacritic_and_curly_apostrophe_queries() {
+        let (mut engine, dir) = make_derivation_engine("fold");
+        assert_eq!(engine.lookup("café").headword, "cafe");
+        assert!(engine.lookup("café").found);
+        assert_eq!(engine.lookup("naïve").headword, "naive");
+        assert_eq!(engine.lookup("don’t").headword, "don't");
+        assert!(engine.lookup("don’t").found);
+        // Combining acute accent form also folds.
+        assert_eq!(engine.lookup("cafe\u{301}").headword, "cafe");
+        assert_eq!(query_variants("café"), vec!["café", "cafe"]);
+        assert_eq!(query_variants("don’t"), vec!["don't"]);
+        assert_eq!(query_variants("teacher's"), vec!["teacher's", "teacher"]);
+        assert_eq!(query_variants("teachers'"), vec!["teachers"]);
+        assert_eq!(engine.lookup("teacher's").headword, "teacher");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

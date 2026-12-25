@@ -157,24 +157,43 @@ pub fn day_number(year: i32, month: u32, day: u32) -> Option<i64> {
     Some(days_before_year(year) - days_before_year(1970) + offset as i64 + day as i64 - 1)
 }
 
+/// Parses a fixed-width run of ASCII digits; anything else (signs, spaces,
+/// non-ASCII) is rejected so malformed input cannot panic on slicing.
+fn parse_ascii_digits(bytes: &[u8]) -> Option<i64> {
+    if bytes.is_empty() || !bytes.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut value: i64 = 0;
+    for &b in bytes {
+        value = value.checked_mul(10)?.checked_add((b - b'0') as i64)?;
+    }
+    Some(value)
+}
+
 pub fn from_date(date: &str) -> Option<i64> {
     let b = date.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
         return None;
     }
-    let year: i32 = date[0..4].parse().ok()?;
-    let month: u32 = date[5..7].parse().ok()?;
-    let day: u32 = date[8..10].parse().ok()?;
+    let year = parse_ascii_digits(&b[0..4])? as i32;
+    let month = parse_ascii_digits(&b[5..7])? as u32;
+    let day = parse_ascii_digits(&b[8..10])? as u32;
     day_number(year, month, day)
 }
 
 pub fn from_timestamp(value: &str, fallback_offset_mins: Option<i32>) -> Option<i64> {
-    if value.len() < 16 || value.as_bytes().get(10) != Some(&b'T') || value.as_bytes().get(13) != Some(&b':') {
+    // ASCII-only up front: every fixed-offset slice below is then safe,
+    // and separators/digits are validated byte by byte.
+    if !value.is_ascii() || value.len() < 16 {
+        return None;
+    }
+    let b = value.as_bytes();
+    if b[10] != b'T' || b[13] != b':' {
         return None;
     }
     let day = from_date(&value[0..10])?;
-    let hour: i64 = value[11..13].parse().ok()?;
-    let minute: i64 = value[14..16].parse().ok()?;
+    let hour = parse_ascii_digits(&b[11..13])?;
+    let minute = parse_ascii_digits(&b[14..16])?;
     if hour > 23 || minute > 59 {
         return None;
     }
@@ -184,7 +203,7 @@ pub fn from_timestamp(value: &str, fallback_offset_mins: Option<i32>) -> Option<
         if after_colon.len() < 2 {
             return None;
         }
-        second = after_colon[0..2].parse().ok()?;
+        second = parse_ascii_digits(&after_colon.as_bytes()[0..2])?;
         if second > 59 {
             return None;
         }
@@ -192,6 +211,9 @@ pub fn from_timestamp(value: &str, fallback_offset_mins: Option<i32>) -> Option<
     }
     if let Some(after_dot) = rest.strip_prefix('.') {
         let digits = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
         rest = &after_dot[digits..];
     }
     let offset = if rest == "Z" {
@@ -205,15 +227,16 @@ pub fn from_timestamp(value: &str, fallback_offset_mins: Option<i32>) -> Option<
             _ => return None,
         };
         let tz = &rest[1..];
-        let (hh_s, mm_s) = if tz.len() == 5 && tz.as_bytes()[2] == b':' {
-            (&tz[0..2], &tz[3..5])
+        let tb = tz.as_bytes();
+        let (hh, mm) = if tz.len() == 5 && tb[2] == b':' {
+            (&tb[0..2], &tb[3..5])
         } else if tz.len() == 4 {
-            (&tz[0..2], &tz[2..4])
+            (&tb[0..2], &tb[2..4])
         } else {
             return None;
         };
-        let oh: i32 = hh_s.parse().ok()?;
-        let om: i32 = mm_s.parse().ok()?;
+        let oh = parse_ascii_digits(hh)? as i32;
+        let om = parse_ascii_digits(mm)? as i32;
         if oh > 14 || om > 59 {
             return None;
         }
@@ -453,5 +476,36 @@ mod tests {
         assert!(lunar(from_date("1901-02-19").unwrap()).is_some());
         assert!(lunar(from_date("2099-12-31").unwrap()).is_some());
         assert!(solar_term(from_date("2026-12-22").unwrap(), 2026).is_some());
+    }
+
+    #[test]
+    fn malformed_timestamps_rejected_without_panic() {
+        for bad in [
+            "2026-11-30T06:00:00+08:00 ", // trailing junk
+            "2026/11/30T06:00:00Z",       // wrong date separators
+            "2026-11-30 06:00:00Z",       // space instead of T
+            "2026-11-30T06-00-00Z",       // wrong time separators
+            "2026-11-30T+6:00:00Z",       // signed hour
+            "2026-11-30T06: 0:00Z",       // space in minute
+            "2026-11-30T06:00:0aZ",       // letter in second
+            "2026-11-30T06:00:00.Z",      // empty fraction
+            "2026-11-30T06:00:00+0a:00",  // letter in tz hour
+            "2026-11-30T06:00:00+08;00",  // wrong tz separator
+            "2026-11-30T06:00:00+080",    // short tz
+            "2026-13-30T06:00:00Z",       // month out of range
+            "2026-11-30T24:00:00Z",       // hour out of range
+            "２０２６-11-30T06:00:00Z",   // full-width digits (non-ASCII)
+            "2026-11-3éT06:00:00Z",       // multibyte in date
+            "2026-11-30T06:00:00é",       // multibyte tz
+            "",
+            "2026-11-30",
+        ] {
+            assert_eq!(from_timestamp(bad, Some(480)), None, "should reject {bad:?}");
+        }
+        assert_eq!(from_date("2026-11-3é"), None);
+        assert_eq!(from_date("2026/11/30"), None);
+        // Valid forms still parse.
+        assert!(from_timestamp("2026-11-30T06:00:00.123456+08:00", None).is_some());
+        assert!(from_timestamp("2026-11-30T06:00", Some(480)).is_some());
     }
 }

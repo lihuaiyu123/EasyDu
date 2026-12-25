@@ -1,9 +1,21 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 pub const DEFAULT_STATE_PATH: &str = "/mnt/us/easydu/state.json";
+
+/// fsync the parent directory after an atomic rename so the new
+/// directory entry itself survives power loss (file fsync alone
+/// does not guarantee the rename is durable). Best-effort.
+pub(crate) fn sync_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LayoutSettings {
@@ -36,16 +48,24 @@ impl LayoutSettings {
     pub const MARGIN_STEP: i32 = 16;
 
     pub fn clamped(&self) -> Self {
+        let def = Self::default();
         Self {
-            font_size: self
-                .font_size
-                .clamp(Self::MIN_FONT_SIZE, Self::MAX_FONT_SIZE),
-            line_height: ((self
-                .line_height
-                .clamp(Self::MIN_LINE_HEIGHT, Self::MAX_LINE_HEIGHT)
-                * 100.0)
-                .round())
-                / 100.0,
+            font_size: if self.font_size.is_finite() {
+                self.font_size
+                    .clamp(Self::MIN_FONT_SIZE, Self::MAX_FONT_SIZE)
+            } else {
+                def.font_size
+            },
+            line_height: if self.line_height.is_finite() {
+                ((self
+                    .line_height
+                    .clamp(Self::MIN_LINE_HEIGHT, Self::MAX_LINE_HEIGHT)
+                    * 100.0)
+                    .round())
+                    / 100.0
+            } else {
+                def.line_height
+            },
             side_margin: self.side_margin.clamp(Self::MIN_MARGIN, Self::MAX_MARGIN),
         }
     }
@@ -193,20 +213,52 @@ impl AppState {
 }
 
 impl AppState {
+    /// Clamp every numeric field to its sane range, whatever the
+    /// state file contained.
+    pub fn clamped(mut self) -> Self {
+        self.settings = self.settings.clamped();
+        self.utc_offset_minutes = self.utc_offset_minutes.clamp(-720, 840);
+        if !SLEEP_TIMEOUT_OPTIONS.contains(&self.sleep_timeout_mins) {
+            self.sleep_timeout_mins = default_sleep_timeout();
+        }
+        self.day_brightness = self.day_brightness.min(24);
+        self.night_brightness = self.night_brightness.min(24);
+        for progress in self.books.values_mut() {
+            progress.chapter_idx = progress.chapter_idx.min(1_000_000);
+            progress.para_idx = progress.para_idx.min(10_000_000);
+            progress.percent = progress.percent.min(100);
+        }
+        self
+    }
+
     pub fn load(path: &Path) -> Self {
+        // Refuse absurdly large state files instead of reading
+        // them whole into memory.
+        if fs::metadata(path).map(|m| m.len() > 8 * 1024 * 1024).unwrap_or(false) {
+            eprintln!("[easydu] warning: state {} too large, using defaults", path.display());
+            return Self::default();
+        }
         let Ok(content) = fs::read_to_string(path) else {
             return Self::default();
         };
         match serde_json::from_str::<AppState>(&content) {
-            Ok(mut state) => {
-                state.settings = state.settings.clamped();
-                state
-            }
+            Ok(state) => state.clamped(),
             Err(err) => {
-                eprintln!(
-                    "[easydu] warning: failed to parse state {}: {err}",
-                    path.display()
-                );
+                // Preserve the corrupt file for inspection/recovery before
+                // falling back to defaults (a later save would overwrite it).
+                let bak = PathBuf::from(format!("{}.bak", path.display()));
+                match fs::copy(path, &bak) {
+                    Ok(_) => eprintln!(
+                        "[easydu] warning: failed to parse state {}: {err}; backed up to {}",
+                        path.display(),
+                        bak.display()
+                    ),
+                    Err(copy_err) => eprintln!(
+                        "[easydu] warning: failed to parse state {}: {err}; backup to {} failed: {copy_err}",
+                        path.display(),
+                        bak.display()
+                    ),
+                }
                 Self::default()
             }
         }
@@ -219,8 +271,18 @@ impl AppState {
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("serialize state failed: {e}"))?;
         let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json).map_err(|e| format!("write temp state failed: {e}"))?;
+        {
+            let mut file =
+                fs::File::create(&tmp).map_err(|e| format!("create temp state failed: {e}"))?;
+            file.write_all(json.as_bytes())
+                .map_err(|e| format!("write temp state failed: {e}"))?;
+            // Flush to storage before rename so a power loss cannot leave
+            // an empty/truncated state file behind.
+            file.sync_all()
+                .map_err(|e| format!("sync temp state failed: {e}"))?;
+        }
         fs::rename(&tmp, path).map_err(|e| format!("rename state failed: {e}"))?;
+        sync_parent_dir(path);
         Ok(())
     }
 
@@ -293,5 +355,58 @@ mod tests {
         assert_eq!(state.sleep_timeout_mins, 3);
         assert!(state.adjust_sleep_timeout(-1));
         assert_eq!(state.sleep_timeout_mins, 0);
+    }
+
+    #[test]
+    fn state_fields_clamped_on_load() {
+        let path = std::env::temp_dir().join(format!(
+            "easydu_state_clamp_test_{}.json",
+            std::process::id()
+        ));
+        fs::write(
+            &path,
+            r#"{"settings":{"font_size":999.0,"line_height":0.1,"side_margin":-5},
+                "utc_offset_minutes":99999,"sleep_timeout_mins":777,
+                "day_brightness":250,"night_brightness":99,
+                "books":{"b":{"chapter_idx":99999999,"para_idx":999999999,"percent":250}}}"#,
+        )
+        .unwrap();
+        let loaded = AppState::load(&path);
+        assert_eq!(loaded.settings.font_size, LayoutSettings::MAX_FONT_SIZE);
+        assert_eq!(loaded.settings.line_height, LayoutSettings::MIN_LINE_HEIGHT);
+        assert_eq!(loaded.settings.side_margin, LayoutSettings::MIN_MARGIN);
+        assert_eq!(loaded.utc_offset_minutes, 840);
+        assert_eq!(loaded.sleep_timeout_mins, 5);
+        assert_eq!(loaded.day_brightness, 24);
+        assert_eq!(loaded.night_brightness, 24);
+        let prog = loaded.get_progress("b").unwrap();
+        assert_eq!(prog.percent, 100);
+        assert!(prog.chapter_idx <= 1_000_000);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn corrupt_state_is_backed_up_before_defaults() {
+        let path = std::env::temp_dir().join(format!(
+            "easydu_state_corrupt_test_{}.json",
+            std::process::id()
+        ));
+        let bak = PathBuf::from(format!("{}.bak", path.display()));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&bak);
+        fs::write(&path, "{not json").unwrap();
+
+        let loaded = AppState::load(&path);
+        assert_eq!(loaded.settings, LayoutSettings::default());
+        assert_eq!(fs::read_to_string(&bak).unwrap(), "{not json");
+        // Original is untouched until an explicit save.
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{not json");
+
+        loaded.save(&path).unwrap();
+        assert_eq!(AppState::load(&path).settings, LayoutSettings::default());
+        // Backup of the corrupt original survives the save.
+        assert_eq!(fs::read_to_string(&bak).unwrap(), "{not json");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&bak);
     }
 }

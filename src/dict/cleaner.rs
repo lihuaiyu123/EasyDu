@@ -10,6 +10,9 @@ pub struct ParsedEntry {
     pub main_entry_ref: Option<String>,
     /// Inline HTML after `---->` inside derivative stub entries
     pub main_entry_html: Option<String>,
+    /// Words listed under `Phr & Deriv:` (dictionary evidence that
+    /// a weak-affix derivative really derives from this entry).
+    pub deriv_words: Vec<String>,
 }
 
 pub fn has_cjk(s: &str) -> bool {
@@ -35,7 +38,7 @@ fn decode_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';') {
+        if let Some(semi) = after.find(';').filter(|&semi| semi <= 32) {
             let ent = &after[..semi];
             if let Some(rep) = resolve_ent(ent) {
                 out.push_str(&rep);
@@ -127,8 +130,17 @@ fn strip_html_to_lines(html: &str) -> Vec<String> {
         }
     };
 
+    let mut elements = 0usize;
     loop {
-        match reader.read_event() {
+        let event = reader.read_event();
+        if matches!(event, Ok(Event::Start(_)) | Ok(Event::Empty(_))) {
+            elements += 1;
+            if elements > 200_000 {
+                eprintln!("[easydu-dict] entry HTML element count exceeds cap, truncating");
+                break;
+            }
+        }
+        match event {
             Ok(Event::Start(ref e)) => {
                 let qn = e.name();
                 let name = qn.as_ref().to_ascii_lowercase();
@@ -156,7 +168,8 @@ fn strip_html_to_lines(html: &str) -> Vec<String> {
                 }
             }
             Ok(Event::Eof) => break,
-            Err(_) => {
+            Err(err) => {
+                eprintln!("[easydu-dict] entry HTML parse error: {err}");
                 return fallback_strip_tags(html);
             }
             _ => {}
@@ -457,11 +470,24 @@ pub fn parse_oxford_html(html: &str, headword: &str) -> ParsedEntry {
     let mut pos_summary: Option<String> = None;
     let mut out_lines: Vec<String> = Vec::new();
     let mut example_count: usize = 0;
+    let mut deriv_words: Vec<String> = Vec::new();
+    let mut in_deriv = false;
     let head_lower = headword.to_ascii_lowercase();
 
     for raw in raw_lines {
         if raw.starts_with("Phr & Deriv:") || raw.starts_with("Phr &amp; Deriv:") {
-            break;
+            in_deriv = true;
+            let tail = raw
+                .split_once(':')
+                .map(|(_, t)| t)
+                .unwrap_or("")
+                .to_string();
+            collect_deriv_words(&tail, &mut deriv_words);
+            continue;
+        }
+        if in_deriv {
+            collect_deriv_words(&raw, &mut deriv_words);
+            continue;
         }
         if raw.eq_ignore_ascii_case(&head_lower) {
             continue;
@@ -505,6 +531,19 @@ pub fn parse_oxford_html(html: &str, headword: &str) -> ParsedEntry {
         lines: out_lines,
         main_entry_ref,
         main_entry_html,
+        deriv_words,
+    }
+}
+
+fn collect_deriv_words(text: &str, out: &mut Vec<String>) {
+    for tok in text.split(|c: char| !(c.is_ascii_alphabetic() || c == '-' || c == '\'')) {
+        let tok = tok.trim_matches(|c| c == '-' || c == '\'');
+        if tok.len() >= 2
+            && out.len() < 32
+            && !out.iter().any(|w| w.eq_ignore_ascii_case(tok))
+        {
+            out.push(tok.to_string());
+        }
     }
 }
 
@@ -660,6 +699,7 @@ pub fn parse_ecdict_plain(body: &str) -> ParsedEntry {
         lines: zh_lines,
         main_entry_ref: None,
         main_entry_html: None,
+        deriv_words: Vec::new(),
     }
 }
 

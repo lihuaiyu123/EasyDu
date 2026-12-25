@@ -1,22 +1,70 @@
+/// E-ink refresh waveform selection, shared with the C shim
+/// (`third_party/fbink_shim.c` mode argument).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshMode {
+    /// FBInk AUTO waveform, partial update, no flash.
+    Auto,
+    /// GC16 waveform on the refreshed region only, no black flash.
+    /// Clean grayscale transitions (e.g. menu panels over covers)
+    /// without flashing the whole screen.
+    Gc16Partial,
+    /// GC16 waveform with black flash (full clear of ghosting).
+    Gc16Flash,
+    /// GL16 waveform, partial update, no flash phase. WARNING:
+    /// GL16 is a "from white to any" waveform (FBInk fbink.h);
+    /// over non-white content (covers, menu text) it leaves the
+    /// previous frame showing through, confirmed on device for
+    /// menus. Do not use for menu transitions; GC16 partial is
+    /// the any-to-any no-flash mode. Kept only for possible
+    /// white-background text updates.
+    Gl16Partial,
+    /// DU waveform: fast 1-bit (black/white only) partial update.
+    /// Kept from the user-local refresh-mode set for slider-style
+    /// feedback; grayscale content will posterize, so not for
+    /// menus or covers.
+    #[allow(dead_code)]
+    Du,
+    /// A2 waveform: fastest 1-bit partial update, most ghosting.
+    /// Kept from the user-local refresh-mode set; unused so far.
+    #[allow(dead_code)]
+    A2,
+}
+
+impl RefreshMode {
+    pub fn as_c_mode(self) -> i32 {
+        match self {
+            RefreshMode::Auto => 0,
+            RefreshMode::Gc16Partial => 1,
+            RefreshMode::Gc16Flash => 2,
+            RefreshMode::Gl16Partial => 3,
+            RefreshMode::Du => 4,
+            RefreshMode::A2 => 5,
+        }
+    }
+
+    pub fn from_flashing(flashing: bool) -> Self {
+        if flashing {
+            RefreshMode::Gc16Flash
+        } else {
+            RefreshMode::Auto
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod platform {
+    use super::RefreshMode;
+
     extern "C" {
         fn easydu_fb_open(width: *mut i32, height: *mut i32) -> i32;
-        fn easydu_fb_draw_y8(buf: *const u8, width: i32, height: i32, flashing: i32) -> i32;
-        fn easydu_fb_draw_y8_region(
+        fn easydu_fb_draw_y8_mode(buf: *const u8, width: i32, height: i32, mode: i32) -> i32;
+        fn easydu_fb_draw_y8_region_mode(
             buf: *const u8,
             width: i32,
             height: i32,
             top_y: i32,
             region_h: i32,
-            flashing: i32,
-        ) -> i32;
-        fn easydu_fb_draw_y8_region_fast(
-            buf: *const u8,
-            width: i32,
-            height: i32,
-            top_y: i32,
-            region_h: i32,
+            mode: i32,
         ) -> i32;
         fn easydu_fb_close();
     }
@@ -48,6 +96,34 @@ mod platform {
             self.height
         }
 
+        fn check_len(buf: &[u8], width: usize, height: usize) -> Result<(), String> {
+            if buf.len() != width * height {
+                return Err(format!(
+                    "framebuffer buffer length mismatch: got {}, expected {}",
+                    buf.len(),
+                    width * height
+                ));
+            }
+            Ok(())
+        }
+
+        pub fn draw_y8_mode(
+            &mut self,
+            buf: &[u8],
+            width: usize,
+            height: usize,
+            mode: RefreshMode,
+        ) -> Result<(), String> {
+            Self::check_len(buf, width, height)?;
+            let rc = unsafe {
+                easydu_fb_draw_y8_mode(buf.as_ptr(), width as i32, height as i32, mode.as_c_mode())
+            };
+            if rc != 0 {
+                return Err(format!("easydu_fb_draw_y8_mode failed (rc={rc})"));
+            }
+            Ok(())
+        }
+
         pub fn draw_y8(
             &mut self,
             buf: &[u8],
@@ -55,83 +131,35 @@ mod platform {
             height: usize,
             flashing: bool,
         ) -> Result<(), String> {
-            if buf.len() != width * height {
-                return Err(format!(
-                    "framebuffer buffer length mismatch: got {}, expected {}",
-                    buf.len(),
-                    width * height
-                ));
-            }
-            let rc = unsafe {
-                easydu_fb_draw_y8(buf.as_ptr(), width as i32, height as i32, i32::from(flashing))
-            };
-            if rc != 0 {
-                return Err(format!("easydu_fb_draw_y8 failed (rc={rc})"));
-            }
-            Ok(())
+            self.draw_y8_mode(buf, width, height, RefreshMode::from_flashing(flashing))
         }
 
-        pub fn draw_y8_region(
+        pub fn draw_y8_region_mode(
             &mut self,
             buf: &[u8],
             width: usize,
             height: usize,
             top_y: i32,
             region_h: i32,
-            flashing: bool,
+            mode: RefreshMode,
         ) -> Result<(), String> {
-            if buf.len() != width * height {
-                return Err(format!(
-                    "framebuffer buffer length mismatch: got {}, expected {}",
-                    buf.len(),
-                    width * height
-                ));
-            }
+            Self::check_len(buf, width, height)?;
             let rc = unsafe {
-                easydu_fb_draw_y8_region(
+                easydu_fb_draw_y8_region_mode(
                     buf.as_ptr(),
                     width as i32,
                     height as i32,
                     top_y,
                     region_h,
-                    i32::from(flashing),
+                    mode.as_c_mode(),
                 )
             };
             if rc != 0 {
-                return Err(format!("easydu_fb_draw_y8_region failed (rc={rc})"));
+                return Err(format!("easydu_fb_draw_y8_region_mode failed (rc={rc})"));
             }
             Ok(())
         }
 
-        pub fn draw_y8_region_fast(
-            &mut self,
-            buf: &[u8],
-            width: usize,
-            height: usize,
-            top_y: i32,
-            region_h: i32,
-        ) -> Result<(), String> {
-            if buf.len() != width * height {
-                return Err(format!(
-                    "framebuffer buffer length mismatch: got {}, expected {}",
-                    buf.len(),
-                    width * height
-                ));
-            }
-            let rc = unsafe {
-                easydu_fb_draw_y8_region_fast(
-                    buf.as_ptr(),
-                    width as i32,
-                    height as i32,
-                    top_y,
-                    region_h,
-                )
-            };
-            if rc != 0 {
-                return Err(format!("easydu_fb_draw_y8_region_fast failed (rc={rc})"));
-            }
-            Ok(())
-        }
     }
 
     impl Drop for Framebuffer {
@@ -145,6 +173,8 @@ mod platform {
 
 #[cfg(not(target_os = "linux"))]
 mod platform {
+    use super::RefreshMode;
+
     pub struct Framebuffer {
         width: usize,
         height: usize,
@@ -163,6 +193,16 @@ mod platform {
             self.height
         }
 
+        pub fn draw_y8_mode(
+            &mut self,
+            _buf: &[u8],
+            _width: usize,
+            _height: usize,
+            _mode: RefreshMode,
+        ) -> Result<(), String> {
+            Err("FBInk framebuffer is only available on Linux".to_string())
+        }
+
         pub fn draw_y8(
             &mut self,
             _buf: &[u8],
@@ -173,29 +213,36 @@ mod platform {
             Err("FBInk framebuffer is only available on Linux".to_string())
         }
 
-        pub fn draw_y8_region(
+        pub fn draw_y8_region_mode(
             &mut self,
             _buf: &[u8],
             _width: usize,
             _height: usize,
             _top_y: i32,
             _region_h: i32,
-            _flashing: bool,
+            _mode: RefreshMode,
         ) -> Result<(), String> {
             Err("FBInk framebuffer is only available on Linux".to_string())
         }
 
-        pub fn draw_y8_region_fast(
-            &mut self,
-            _buf: &[u8],
-            _width: usize,
-            _height: usize,
-            _top_y: i32,
-            _region_h: i32,
-        ) -> Result<(), String> {
-            Err("FBInk framebuffer is only available on Linux".to_string())
-        }
     }
 }
 
 pub use platform::Framebuffer;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_mode_c_values_match_shim() {
+        assert_eq!(RefreshMode::Auto.as_c_mode(), 0);
+        assert_eq!(RefreshMode::Gc16Partial.as_c_mode(), 1);
+        assert_eq!(RefreshMode::Gc16Flash.as_c_mode(), 2);
+        assert_eq!(RefreshMode::Gl16Partial.as_c_mode(), 3);
+        assert_eq!(RefreshMode::Du.as_c_mode(), 4);
+        assert_eq!(RefreshMode::A2.as_c_mode(), 5);
+        assert_eq!(RefreshMode::from_flashing(false), RefreshMode::Auto);
+        assert_eq!(RefreshMode::from_flashing(true), RefreshMode::Gc16Flash);
+    }
+}

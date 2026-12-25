@@ -9,6 +9,9 @@ pub struct RenderedLine {
     pub font_size: f32,
     pub line_height: i32,
     pub para_idx: usize,
+    /// Byte offset of this line's text inside its paragraph, so a
+    /// tapped word can be located exactly (repeated words!).
+    pub para_byte_start: usize,
     pub is_heading: bool,
     pub heading_level: u8,
     pub is_last_in_para: bool,
@@ -154,6 +157,20 @@ where
 
         let lines = wrap_paragraph_lines(|s| measure(s, size, is_bold), &para.text, max_w);
         let line_count = lines.len();
+        // Lines partition the paragraph in order; locate each one
+        // sequentially to record its paragraph byte offset.
+        let mut search_from = 0usize;
+        let line_offsets: Vec<usize> = lines
+            .iter()
+            .map(|line| {
+                let off = para.text[search_from..]
+                    .find(line.as_str())
+                    .map(|rel| search_from + rel)
+                    .unwrap_or(search_from);
+                search_from = off + line.len();
+                off
+            })
+            .collect();
         for (idx, line) in lines.into_iter().enumerate() {
             if !cur_lines.is_empty() && cursor_y + size.round() as i32 > max_y {
                 pages.push(Page {
@@ -171,6 +188,7 @@ where
                 font_size: size,
                 line_height: step,
                 para_idx,
+                para_byte_start: line_offsets[idx],
                 is_heading: is_bold,
                 heading_level: level,
                 is_last_in_para: idx + 1 == line_count,
@@ -209,12 +227,18 @@ pub fn page_for_para(pages: &[Page], para_idx: usize) -> usize {
     best
 }
 
+fn is_combining_mark(ch: char) -> bool {
+    matches!(ch as u32, 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)
+}
+
+/// Letters of any script (café, naïve), combining marks, and
+/// word-internal apostrophes/hyphens.
 fn is_word_char(ch: char) -> bool {
-    ch.is_ascii_alphabetic() || ch == '\'' || ch == '-' || ch == '’'
+    ch.is_alphabetic() || is_combining_mark(ch) || ch == '\'' || ch == '-' || ch == '’'
 }
 
 fn strip_word_edges(raw: &str) -> &str {
-    raw.trim_matches(|c: char| !c.is_ascii_alphabetic())
+    raw.trim_matches(|c: char| !c.is_alphabetic() && !is_combining_mark(c))
 }
 
 pub fn hit_test_word(
@@ -249,8 +273,9 @@ where
         .find(|l| tap_y >= l.y - 10 && tap_y <= l.y + l.line_height + 6)?;
 
     let boxes = line_word_boxes_with_measure(line, margin, body_width, &measure);
-    let mut found: Option<(String, i32, i32)> = None;
-    let mut closest: Option<(f32, String, i32, i32)> = None;
+    // (word, x0, x1, paragraph byte offset of the tapped occurrence)
+    let mut found: Option<(String, i32, i32, usize)> = None;
+    let mut closest: Option<(f32, String, i32, i32, usize)> = None;
 
     'outer: for b in boxes {
         let token = &line.text[b.byte_start..b.byte_end];
@@ -282,20 +307,24 @@ where
 
             let clean = strip_word_edges(raw);
             if !clean.is_empty()
-                && clean
-                    .chars()
-                    .all(|c| c.is_ascii_alphabetic() || c == '-' || c == '\'')
+                && clean.chars().all(|c| {
+                    c.is_alphabetic() || is_combining_mark(c) || c == '-' || c == '\'' || c == '’'
+                })
             {
+                let clean_off = raw.len() - raw.trim_start_matches(|c: char| {
+                    !c.is_alphabetic() && !is_combining_mark(c)
+                }).len();
+                let para_off = line.para_byte_start + b.byte_start + byte_start + clean_off;
                 if tap_x >= x0 - 12 && tap_x <= x1 + 12 {
-                    found = Some((clean.to_string(), x0, x1));
+                    found = Some((clean.to_string(), x0, x1, para_off));
                     break 'outer;
                 }
                 let center = (x0 + x1) as f32 * 0.5;
                 let dist = (tap_x as f32 - center).abs();
                 if dist <= 60.0 {
                     match closest {
-                        Some((best_d, _, _, _)) if dist >= best_d => {}
-                        _ => closest = Some((dist, clean.to_string(), x0, x1)),
+                        Some((best_d, _, _, _, _)) if dist >= best_d => {}
+                        _ => closest = Some((dist, clean.to_string(), x0, x1, para_off)),
                     }
                 }
             }
@@ -305,9 +334,10 @@ where
         }
     }
 
-    let (word, x0, x1) = found.or_else(|| closest.map(|(_, w, a, b)| (w, a, b)))?;
+    let (word, x0, x1, para_off) =
+        found.or_else(|| closest.map(|(_, w, a, b, o)| (w, a, b, o)))?;
     let (sentence, excerpt_before, excerpt_after) =
-        extract_word_context(paragraphs, line.para_idx, &word);
+        extract_word_context(paragraphs, line.para_idx, &word, Some(para_off));
 
     Some(WordHit {
         word,
@@ -325,32 +355,132 @@ fn count_words(s: &str) -> usize {
     s.split_whitespace().count()
 }
 
+/// Case-insensitive whole-word search without lowercasing the
+/// whole paragraph (length-changing lowercase like İ would shift
+/// byte offsets and could panic on slicing).
+fn find_word_boundary_ci(text: &str, word: &str) -> Option<usize> {
+    let word_lower: Vec<char> = word.chars().flat_map(|c| c.to_lowercase()).collect();
+    if word_lower.is_empty() {
+        return None;
+    }
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    for start in 0..chars.len() {
+        if start > 0 {
+            let prev = chars[start - 1].1;
+            if prev.is_alphabetic() || is_combining_mark(prev) {
+                continue;
+            }
+        }
+        let mut wi = 0usize;
+        let mut ti = start;
+        while wi < word_lower.len() && ti < chars.len() {
+            let mut matched = true;
+            for lc in chars[ti].1.to_lowercase() {
+                if wi >= word_lower.len() || word_lower[wi] != lc {
+                    matched = false;
+                    break;
+                }
+                wi += 1;
+            }
+            if !matched {
+                break;
+            }
+            ti += 1;
+        }
+        if wi == word_lower.len() {
+            let after_ok = chars
+                .get(ti)
+                .map(|&(_, c)| !c.is_alphabetic() && !is_combining_mark(c))
+                .unwrap_or(true);
+            if after_ok {
+                return Some(chars[start].0);
+            }
+        }
+    }
+    None
+}
+
+/// Sentence-ending punctuation, sparing abbreviations (Mr., Dr.),
+/// initials (J. R. R.), e.g./i.e., and decimals (3.5).
+fn is_sentence_end(text: &str, idx: usize, ch: char) -> bool {
+    if matches!(ch, '!' | '?' | '。' | '！' | '？') {
+        return true;
+    }
+    if ch != '.' {
+        return false;
+    }
+    let before = &text[..idx];
+    let after = &text[idx + 1..];
+    let prev = before.chars().last();
+    let next = after.chars().next();
+    if prev.is_some_and(|c| c.is_ascii_digit()) && next.is_some_and(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let word_before: String = before
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphabetic())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    let lower = word_before.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "mr" | "mrs" | "ms" | "dr" | "st" | "prof" | "sr" | "jr" | "vs" | "fig" | "vol"
+            | "pp" | "ed" | "al" | "etc"
+    ) {
+        return false;
+    }
+    if word_before.chars().count() == 1 {
+        // Initial (J. Smith) or e.g./i.e. component.
+        let before_word = &before[..before.len() - word_before.len()];
+        if before_word.is_empty()
+            || before_word.ends_with(char::is_whitespace)
+            || before_word.ends_with('.')
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn extract_word_context(
     paragraphs: &[Paragraph],
     para_idx: usize,
     word: &str,
+    hint_pos: Option<usize>,
 ) -> (String, String, String) {
     let para_text = paragraphs
         .get(para_idx)
         .map(|p| p.text.as_str())
         .unwrap_or(word);
 
-    let lower_para = para_text.to_lowercase();
-    let lower_word = word.to_lowercase();
-    let match_pos = lower_para.find(&lower_word).unwrap_or(0);
-    let match_end = (match_pos + lower_word.len()).min(para_text.len());
+    // Trust the tapped occurrence offset when it really points at
+    // the word; otherwise fall back to a whole-word search.
+    let hint_ok = hint_pos.is_some_and(|pos| {
+        para_text
+            .get(pos..pos + word.len())
+            .is_some_and(|slice| slice.eq_ignore_ascii_case(word) || slice == word)
+    });
+    let match_pos = if hint_ok {
+        hint_pos.unwrap()
+    } else {
+        find_word_boundary_ci(para_text, word).unwrap_or(0)
+    };
+    let match_end = (match_pos + word.len()).min(para_text.len());
 
     // Find enclosing sentence bounds in paragraph
     let mut sent_start = 0;
     for (idx, ch) in para_text[..match_pos].char_indices().rev() {
-        if matches!(ch, '.' | '!' | '?' | '。' | '！' | '？') {
+        if is_sentence_end(para_text, idx, ch) {
             sent_start = idx + ch.len_utf8();
             break;
         }
     }
     let mut sent_end = para_text.len();
     for (rel, ch) in para_text[match_end..].char_indices() {
-        if matches!(ch, '.' | '!' | '?' | '。' | '！' | '？') {
+        if is_sentence_end(para_text, match_end + rel, ch) {
             sent_end = match_end + rel + ch.len_utf8();
             break;
         }
@@ -821,6 +951,85 @@ mod tests {
         .expect("should hit word");
         assert_eq!(hit.word, "since");
         assert!(hit.sentence.contains("scalable"));
+    }
+
+    fn para(text: &str) -> Paragraph {
+        Paragraph {
+            text: text.to_string(),
+            is_heading: false,
+            heading_level: 0,
+            anchors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn repeated_word_context_uses_tapped_occurrence() {
+        // Second "bank" (river) must not resolve to the first (money).
+        let text = "He kept money in the bank downtown. Later they sat by the bank of the river and watched the water flow past slowly.";
+        let paras = vec![para(text)];
+        let second = text.rfind("bank").unwrap();
+        let (ctx, before, after) = extract_word_context(&paras, 0, "bank", Some(second));
+        assert!(before.contains("sat by the"), "before={before}");
+        assert!(after.contains("of the river"), "after={after}");
+        assert!(ctx.contains("river"));
+        // Whole-word fallback skips "banking".
+        assert_eq!(
+            find_word_boundary_ci("banking bank", "bank"),
+            Some("banking ".len())
+        );
+        // Length-changing lowercase (İ) must not shift offsets/panic.
+        let text2 = "İstanbul is far. The bank there is old.";
+        let pos = text2.rfind("bank").unwrap();
+        let (_, before2, _) = extract_word_context(&[para(text2)], 0, "bank", Some(pos));
+        assert!(before2.contains("The"), "before2={before2}");
+        assert_eq!(find_word_boundary_ci(text2, "bank"), Some(pos));
+    }
+
+    #[test]
+    fn sentence_bounds_spare_abbreviations() {
+        let text = "Mr. Smith met Dr. Lee, e.g. at noon. The bank was closed by then. It reopened later.";
+        let paras = vec![para(text)];
+        let pos = text.find("bank").unwrap();
+        let (_, before, after) = extract_word_context(&paras, 0, "bank", Some(pos));
+        assert_eq!(before, "The");
+        assert!(after.contains("was closed by then"), "after={after}");
+        // Word inside the abbreviation sentence keeps it whole.
+        let pos2 = text.find("noon").unwrap();
+        let (_, before2, _) = extract_word_context(&paras, 0, "noon", Some(pos2));
+        assert!(before2.contains("Mr. Smith"), "before2={before2}");
+        assert!(before2.contains("Dr. Lee"), "before2={before2}");
+    }
+
+    #[test]
+    fn hit_test_keeps_accented_and_apostrophe_words() {
+        let paras = vec![para("At the café she said don’t order the naïve dish today please.")];
+        let settings = LayoutSettings::default();
+        let pages = paginate_chapter_with_measure(&paras, 60, 1200, 1100, &settings, |s, sz| {
+            s.chars().count() as f32 * sz * 0.55
+        });
+        let measure = |s: &str, sz: f32| s.chars().count() as f32 * sz * 0.55;
+        // "At the " = 7 chars, café starts at margin 84 + 7*38*0.55 ≈ 230.
+        let hit = hit_test_word_with_measure(&pages[0], &paras, 260, 75, 84, 1100, measure)
+            .expect("café hit");
+        assert_eq!(hit.word, "café");
+        // don’t further along the line.
+        let line = &pages[0].lines[0];
+        let boxes = line_word_boxes_with_measure(line, 84, 1100, measure);
+        let dont = boxes
+            .iter()
+            .find(|b| &line.text[b.byte_start..b.byte_end] == "don’t")
+            .expect("don’t box");
+        let hit2 = hit_test_word_with_measure(
+            &pages[0],
+            &paras,
+            (dont.x0 + dont.x1) / 2,
+            75,
+            84,
+            1100,
+            measure,
+        )
+        .expect("don’t hit");
+        assert_eq!(hit2.word, "don’t");
     }
 
     #[test]

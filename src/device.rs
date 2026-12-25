@@ -1,4 +1,4 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const FRONTLIGHT_MIN: u8 = 0;
 pub const FRONTLIGHT_MAX: u8 = 24;
@@ -33,13 +33,6 @@ impl LocalDateTime {
             6 => "星期六",
             _ => "",
         }
-    }
-
-    pub fn year_progress_percent(&self) -> f32 {
-        if self.days_in_year == 0 {
-            return 0.0;
-        }
-        ((self.day_of_year as f32 / self.days_in_year as f32) * 100.0).clamp(0.0, 100.0)
     }
 
     pub fn days_remaining(&self) -> u32 {
@@ -107,12 +100,105 @@ pub fn format_hhmm(utc_offset_minutes: i32) -> String {
     format!("{:02}:{:02}", dt.hour, dt.minute)
 }
 
+/// Run a short system command with a hard timeout: a hung lipc /
+/// iptables must never wedge the UI loop. Kills and reaps the
+/// child on timeout. Pipes are drained in chunks on helper
+/// threads; after the child exits we only wait a short grace
+/// period for EOF, so a grandchild that inherited a pipe cannot
+/// block the caller forever (output already received is kept).
+#[cfg(unix)]
+pub(crate) fn run_command_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    let mut child = Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    fn drain<R: Read + Send + 'static>(mut pipe: R) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send(chunk[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        rx
+    }
+    let (Some(out_pipe), Some(err_pipe)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let out_rx = drain(out_pipe);
+    let err_rx = drain(err_pipe);
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    eprintln!("[easydu] command timed out after {timeout:?}: {program} {args:?}");
+                    let _ = child.kill();
+                    break child.wait().ok()?;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    // Collect whatever arrived; EOF (channel disconnect) ends
+    // collection immediately, otherwise give up after the grace
+    // period instead of joining a thread stuck on a pipe held
+    // open by a grandchild.
+    fn collect(rx: mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let grace = std::time::Instant::now() + Duration::from_millis(300);
+        loop {
+            let remain = grace.saturating_duration_since(std::time::Instant::now());
+            if remain.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(remain) {
+                Ok(chunk) => buf.extend_from_slice(&chunk),
+                Err(_) => break,
+            }
+        }
+        buf
+    }
+    Some(std::process::Output {
+        status,
+        stdout: collect(out_rx),
+        stderr: collect(err_rx),
+    })
+}
+
+const LIPC_TIMEOUT: Duration = Duration::from_secs(3);
+
 #[cfg(target_os = "linux")]
 pub fn get_frontlight() -> Option<u8> {
-    let output = std::process::Command::new("lipc-get-prop")
-        .args(["com.lab126.powerd", "flIntensity"])
-        .output()
-        .ok()?;
+    let output = run_command_timeout(
+        "lipc-get-prop",
+        &["com.lab126.powerd", "flIntensity"],
+        LIPC_TIMEOUT,
+    )?;
     if !output.status.success() {
         return None;
     }
@@ -128,14 +214,28 @@ pub fn get_frontlight() -> Option<u8> {
 
 #[cfg(target_os = "linux")]
 pub fn set_frontlight(level: u8) {
+    set_frontlight_logged(level, "unspecified");
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_frontlight_logged(level: u8, reason: &str) {
     let clamped = level.clamp(FRONTLIGHT_MIN, FRONTLIGHT_MAX);
-    let _ = std::process::Command::new("lipc-set-prop")
-        .args(["com.lab126.powerd", "flIntensity", &clamped.to_string()])
-        .output();
+    let old = get_frontlight();
+    eprintln!("[easydu] set_frontlight: {old:?} -> {clamped} (reason={reason})");
+    let _ = run_command_timeout(
+        "lipc-set-prop",
+        &["com.lab126.powerd", "flIntensity", &clamped.to_string()],
+        LIPC_TIMEOUT,
+    );
 }
 
 #[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
 pub fn set_frontlight(_level: u8) {}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn set_frontlight_logged(_level: u8, _reason: &str) {}
 
 #[cfg(target_os = "linux")]
 pub fn read_battery_percent() -> Option<u8> {
@@ -149,10 +249,7 @@ pub fn read_battery_percent() -> Option<u8> {
             }
         }
     }
-    let output = std::process::Command::new("gasgauge-info")
-        .arg("-s")
-        .output()
-        .ok()?;
+    let output = run_command_timeout("gasgauge-info", &["-s"], LIPC_TIMEOUT)?;
     if !output.status.success() {
         return None;
     }
@@ -187,47 +284,69 @@ pub fn spawn_power_monitor() -> std::sync::mpsc::Receiver<PowerEvent> {
 
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut child = match Command::new("lipc-wait-event")
-            .args([
-                "-m",
-                "com.lab126.powerd",
-                "goingToScreenSaver,readyToSuspend,outOfScreenSaver,resuming,wakeupFromSuspend",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(err) => {
-                eprintln!("[easydu] power monitor unavailable: {err}");
-                return;
-            }
-        };
-        let Some(stdout) = child.stdout.take() else {
-            return;
-        };
-        let reader = BufReader::new(stdout);
-        for line in reader.lines().map_while(Result::ok) {
-            let ev = if line.contains("goingToScreenSaver") {
-                Some(PowerEvent::GoingToScreenSaver)
-            } else if line.contains("readyToSuspend") {
-                Some(PowerEvent::ReadyToSuspend)
-            } else if line.contains("outOfScreenSaver") {
-                Some(PowerEvent::OutOfScreenSaver)
-            } else if line.contains("resuming") {
-                Some(PowerEvent::Resuming)
-            } else if line.contains("wakeupFromSuspend") {
-                Some(PowerEvent::WakeupFromSuspend)
-            } else {
-                None
+        // Restart lipc-wait-event if it dies (powerd restart etc.)
+        // with backoff; always reap the child. Stops only when the
+        // receiver is gone.
+        let mut backoff = Duration::from_secs(1);
+        'restart: loop {
+            let mut child = match Command::new("lipc-wait-event")
+                .args([
+                    "-m",
+                    "com.lab126.powerd",
+                    "goingToScreenSaver,readyToSuspend,outOfScreenSaver,resuming,wakeupFromSuspend",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("[easydu] power monitor spawn failed: {err}; retry in {backoff:?}");
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                    continue 'restart;
+                }
             };
-            if let Some(e) = ev {
-                if tx.send(e).is_err() {
-                    break;
+            let Some(stdout) = child.stdout.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+                continue 'restart;
+            };
+            let reader = BufReader::new(stdout);
+            let mut receiver_gone = false;
+            for line in reader.lines().map_while(Result::ok) {
+                backoff = Duration::from_secs(1);
+                let ev = if line.contains("goingToScreenSaver") {
+                    Some(PowerEvent::GoingToScreenSaver)
+                } else if line.contains("readyToSuspend") {
+                    Some(PowerEvent::ReadyToSuspend)
+                } else if line.contains("outOfScreenSaver") {
+                    Some(PowerEvent::OutOfScreenSaver)
+                } else if line.contains("resuming") {
+                    Some(PowerEvent::Resuming)
+                } else if line.contains("wakeupFromSuspend") {
+                    Some(PowerEvent::WakeupFromSuspend)
+                } else {
+                    None
+                };
+                if let Some(e) = ev {
+                    if tx.send(e).is_err() {
+                        receiver_gone = true;
+                        break;
+                    }
                 }
             }
+            let _ = child.kill();
+            let _ = child.wait(); // reap, no zombie
+            if receiver_gone {
+                return;
+            }
+            eprintln!("[easydu] power monitor exited; restarting in {backoff:?}");
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(Duration::from_secs(30));
         }
-        let _ = child.kill();
     });
     rx
 }
@@ -241,10 +360,11 @@ pub fn spawn_power_monitor() -> std::sync::mpsc::Receiver<PowerEvent> {
 
 #[cfg(target_os = "linux")]
 pub fn get_powerd_state() -> Option<String> {
-    let output = std::process::Command::new("lipc-get-prop")
-        .args(["com.lab126.powerd", "state"])
-        .output()
-        .ok()?;
+    let output = run_command_timeout(
+        "lipc-get-prop",
+        &["com.lab126.powerd", "state"],
+        LIPC_TIMEOUT,
+    )?;
     if !output.status.success() {
         return None;
     }
@@ -260,9 +380,11 @@ pub fn get_powerd_state() -> Option<String> {
 #[cfg(target_os = "linux")]
 pub fn set_rtc_wakeup(seconds_from_now: u64) {
     let val = seconds_from_now.to_string();
-    let _ = std::process::Command::new("lipc-set-prop")
-        .args(["com.lab126.powerd", "rtcWakeup", &val])
-        .output();
+    let _ = run_command_timeout(
+        "lipc-set-prop",
+        &["com.lab126.powerd", "rtcWakeup", &val],
+        LIPC_TIMEOUT,
+    );
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -271,10 +393,11 @@ pub fn set_rtc_wakeup(_seconds_from_now: u64) {}
 
 #[cfg(target_os = "linux")]
 pub fn get_wifi_enabled() -> Option<bool> {
-    let output = std::process::Command::new("lipc-get-prop")
-        .args(["com.lab126.wifid", "enable"])
-        .output()
-        .ok()?;
+    let output = run_command_timeout(
+        "lipc-get-prop",
+        &["com.lab126.wifid", "enable"],
+        LIPC_TIMEOUT,
+    )?;
     if !output.status.success() {
         return None;
     }
@@ -294,12 +417,16 @@ pub fn get_wifi_enabled() -> Option<bool> {
 #[cfg(target_os = "linux")]
 pub fn set_wifi_enabled(enable: bool) {
     let val = if enable { "1" } else { "0" };
-    let _ = std::process::Command::new("lipc-set-prop")
-        .args(["com.lab126.wifid", "enable", val])
-        .output();
-    let _ = std::process::Command::new("lipc-set-prop")
-        .args(["com.lab126.cmd", "wirelessEnable", val])
-        .output();
+    let _ = run_command_timeout(
+        "lipc-set-prop",
+        &["com.lab126.wifid", "enable", val],
+        LIPC_TIMEOUT,
+    );
+    let _ = run_command_timeout(
+        "lipc-set-prop",
+        &["com.lab126.cmd", "wirelessEnable", val],
+        LIPC_TIMEOUT,
+    );
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -308,12 +435,13 @@ pub fn set_wifi_enabled(_enable: bool) {}
 
 #[cfg(target_os = "linux")]
 pub fn has_network_route() -> bool {
-    let cm_ok = std::process::Command::new("lipc-get-prop")
-        .args(["com.lab126.wifid", "cmState"])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "CONNECTED")
-        .unwrap_or(false);
+    let cm_ok = run_command_timeout(
+        "lipc-get-prop",
+        &["com.lab126.wifid", "cmState"],
+        LIPC_TIMEOUT,
+    )
+    .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "CONNECTED")
+    .unwrap_or(false);
     if !cm_ok {
         return false;
     }
@@ -366,16 +494,18 @@ pub fn has_network_route() -> bool {
 
 #[cfg(target_os = "linux")]
 pub fn reset_screensaver_timeout() {
-    let output = std::process::Command::new("lipc-set-prop")
-        .args(["-i", "com.lab126.powerd", "touchScreenSaverTimeout", "1"])
-        .output();
+    let output = run_command_timeout(
+        "lipc-set-prop",
+        &["-i", "com.lab126.powerd", "touchScreenSaverTimeout", "1"],
+        LIPC_TIMEOUT,
+    );
     match output {
-        Ok(output) if output.status.success() => {}
-        Ok(output) => eprintln!(
+        Some(output) if output.status.success() => {}
+        Some(output) => eprintln!(
             "[easydu] failed to reset screensaver timeout: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ),
-        Err(err) => eprintln!("[easydu] cannot run lipc-set-prop for screensaver timeout: {err}"),
+        None => eprintln!("[easydu] cannot run lipc-set-prop for screensaver timeout"),
     }
 }
 
@@ -388,9 +518,11 @@ pub fn trigger_sleep() {
     let is_active = get_powerd_state().as_deref() == Some("active");
     if is_active {
         eprintln!("[easydu] requesting native powerd sleep");
-        let _ = std::process::Command::new("lipc-set-prop")
-            .args(["com.lab126.powerd", "powerButton", "1"])
-            .output();
+        let _ = run_command_timeout(
+            "lipc-set-prop",
+            &["com.lab126.powerd", "powerButton", "1"],
+            LIPC_TIMEOUT,
+        );
     }
 }
 
@@ -433,6 +565,30 @@ mod tests {
         assert_eq!(dt.days_in_year, 365);
         assert_eq!(dt.days_remaining(), 8);
         assert_eq!(dt.date_key(), "2026-12-23");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_timeout_kills_hung_child() {
+        let start = std::time::Instant::now();
+        let out = run_command_timeout("sleep", &["5"], Duration::from_millis(150))
+            .expect("output with killed status");
+        assert!(!out.status.success());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let out = run_command_timeout("printf", &["hi"], Duration::from_secs(2)).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "hi");
+        assert!(run_command_timeout("/nonexistent/easydu-nope", &[], Duration::from_secs(1)).is_none());
+        // Grandchild inherits stdout and holds it open after the
+        // child exits: must return promptly, keeping output so far.
+        let start = std::time::Instant::now();
+        let out = run_command_timeout(
+            "sh",
+            &["-c", "sleep 3 & echo hi"],
+            Duration::from_secs(10),
+        )
+        .expect("output despite grandchild pipe");
+        assert!(start.elapsed() < Duration::from_secs(2), "elapsed {:?}", start.elapsed());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hi");
     }
 
     #[test]
