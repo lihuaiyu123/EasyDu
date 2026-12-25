@@ -322,6 +322,7 @@ pub enum ReaderMenuState {
     },
     CityPicker {
         province_idx: Option<usize>,
+        city_idx: Option<usize>,
         page: usize,
     },
 }
@@ -429,6 +430,7 @@ pub enum LibraryMenuState {
     DisplaySettings,
     CityPicker {
         province_idx: Option<usize>,
+        city_idx: Option<usize>,
         page: usize,
         /// True when entered from 设备设置， false from the quick menu;
         /// decides where the back button returns to.
@@ -1252,7 +1254,7 @@ impl App {
                             self.sort_books();
                             self.save_state();
                         }
-                        3 => self.library_menu = LibraryMenuState::CityPicker { province_idx: None, page: 0, return_to_settings: false },
+                        3 => self.library_menu = LibraryMenuState::CityPicker { province_idx: None, city_idx: None, page: 0, return_to_settings: false },
                         4 => { self.ssh_enabled_requested = !self.ssh_enabled_requested; return UpdateResult::SshChanged; }
                         5 => self.library_menu = LibraryMenuState::Settings,
                         6 => { self.save_state(); return UpdateResult::Exit; }
@@ -1261,8 +1263,8 @@ impl App {
                     return UpdateResult::Redraw { flashing: false };
                 }
                 LibraryMenuState::DisplaySettings => return self.handle_display_settings_tap(x, y),
-                LibraryMenuState::CityPicker { province_idx, page, return_to_settings } => {
-                    return self.handle_library_city_picker_tap(x, y, province_idx, page, return_to_settings)
+                LibraryMenuState::CityPicker { province_idx, city_idx, page, return_to_settings } => {
+                    return self.handle_library_city_picker_tap(x, y, province_idx, city_idx, page, return_to_settings)
                 }
                 LibraryMenuState::Settings => return self.handle_library_settings_tap(x, y),
                 LibraryMenuState::Closed => {}
@@ -1363,6 +1365,7 @@ impl App {
             1 => {
                 self.library_menu = LibraryMenuState::CityPicker {
                     province_idx: None,
+                    city_idx: None,
                     page: 0,
                     return_to_settings: true,
                 };
@@ -1402,6 +1405,7 @@ impl App {
         x: i32,
         y: i32,
         province_idx: Option<usize>,
+        city_idx: Option<usize>,
         page: usize,
         return_to_settings: bool,
     ) -> UpdateResult {
@@ -1420,29 +1424,44 @@ impl App {
             if x >= self.width - MENU_SIDE_MARGIN - 260 {
                 self.library_menu = parent;
             } else if province_idx.is_some() && x <= MENU_SIDE_MARGIN + 260 {
+                let (next_p, next_c) = match (province_idx, city_idx) {
+                    (Some(p), Some(_)) if PROVINCES.get(p).is_some_and(|pr| pr.cities.len() > 1) => {
+                        (Some(p), None)
+                    }
+                    _ => (None, None),
+                };
                 self.library_menu = LibraryMenuState::CityPicker {
-                    province_idx: None,
+                    province_idx: next_p,
+                    city_idx: next_c,
                     page: 0,
                     return_to_settings,
                 };
             }
             return UpdateResult::Redraw { flashing: false };
         }
-        let total = province_idx
-            .map(|p| PROVINCES.get(p).map(|pr| pr.cities.len()).unwrap_or(0))
-            .unwrap_or(PROVINCES.len());
+        let total = match (province_idx, city_idx) {
+            (None, _) => PROVINCES.len(),
+            (Some(p), None) => PROVINCES.get(p).map(|pr| pr.cities.len()).unwrap_or(0),
+            (Some(p), Some(c)) => PROVINCES
+                .get(p)
+                .and_then(|pr| pr.cities.get(c))
+                .map(|ct| ct.counties.len())
+                .unwrap_or(0),
+        };
         let total_pages = (total + CITY_PICKER_PER_PAGE - 1) / CITY_PICKER_PER_PAGE;
         let cur_page = page.min(total_pages.saturating_sub(1));
         if y >= panel_bottom - CITY_PICKER_FOOTER_H {
             if x <= MENU_SIDE_MARGIN + 200 && cur_page > 0 {
                 self.library_menu = LibraryMenuState::CityPicker {
                     province_idx,
+                    city_idx,
                     page: cur_page - 1,
                     return_to_settings,
                 };
             } else if x >= self.width - MENU_SIDE_MARGIN - 200 && cur_page + 1 < total_pages {
                 self.library_menu = LibraryMenuState::CityPicker {
                     province_idx,
+                    city_idx,
                     page: cur_page + 1,
                     return_to_settings,
                 };
@@ -1454,21 +1473,51 @@ impl App {
         for local_idx in 0..(end - start) {
             if self.city_picker_cell_rect(local_idx).contains(x, y) {
                 let idx = start + local_idx;
-                if let Some(p) = province_idx {
-                    if let Some(city) = PROVINCES.get(p).and_then(|pr| pr.cities.get(idx)) {
-                        self.screensaver_city = city.name.to_string();
-                        self.pending_screensaver_city =
-                            Some((city.name.to_string(), city.lat, city.lon));
-                        self.library_menu = parent;
-                        return UpdateResult::SetScreensaverCity;
+                match (province_idx, city_idx) {
+                    (None, _) => {
+                        if let Some(pr) = PROVINCES.get(idx) {
+                            let next_c = if pr.cities.len() == 1 { Some(0) } else { None };
+                            self.library_menu = LibraryMenuState::CityPicker {
+                                province_idx: Some(idx),
+                                city_idx: next_c,
+                                page: 0,
+                                return_to_settings,
+                            };
+                            return UpdateResult::Redraw { flashing: false };
+                        }
                     }
-                } else if idx < PROVINCES.len() {
-                    self.library_menu = LibraryMenuState::CityPicker {
-                        province_idx: Some(idx),
-                        page: 0,
-                        return_to_settings,
-                    };
-                    return UpdateResult::Redraw { flashing: false };
+                    (Some(p), None) => {
+                        if let Some(city) = PROVINCES.get(p).and_then(|pr| pr.cities.get(idx)) {
+                            if city.counties.len() == 1 {
+                                let k = &city.counties[0];
+                                self.screensaver_city = k.name.to_string();
+                                self.pending_screensaver_city =
+                                    Some((k.name.to_string(), k.lat, k.lon));
+                                self.library_menu = parent;
+                                return UpdateResult::SetScreensaverCity;
+                            }
+                            self.library_menu = LibraryMenuState::CityPicker {
+                                province_idx: Some(p),
+                                city_idx: Some(idx),
+                                page: 0,
+                                return_to_settings,
+                            };
+                            return UpdateResult::Redraw { flashing: false };
+                        }
+                    }
+                    (Some(p), Some(c)) => {
+                        if let Some(county) = PROVINCES
+                            .get(p)
+                            .and_then(|pr| pr.cities.get(c))
+                            .and_then(|ct| ct.counties.get(idx))
+                        {
+                            self.screensaver_city = county.name.to_string();
+                            self.pending_screensaver_city =
+                                Some((county.name.to_string(), county.lat, county.lon));
+                            self.library_menu = parent;
+                            return UpdateResult::SetScreensaverCity;
+                        }
+                    }
                 }
             }
         }
@@ -2729,8 +2778,18 @@ impl App {
                 ReaderMenuState::Settings => "‹ 菜单",
                 ReaderMenuState::DisplaySettings => "‹ 设置",
                 ReaderMenuState::Toc { .. } => "‹ 阅读",
-                ReaderMenuState::CityPicker { province_idx, .. } => {
-                    if province_idx.is_some() { "‹ 选择省份" } else { "‹ 设置" }
+                ReaderMenuState::CityPicker { province_idx, city_idx, .. } => {
+                    match (province_idx, city_idx) {
+                        (Some(p), Some(_))
+                            if crate::screensaver::cities::PROVINCES
+                                .get(p)
+                                .is_some_and(|pr| pr.cities.len() > 1) =>
+                        {
+                            "‹ 选择城市"
+                        }
+                        (Some(_), _) => "‹ 选择省份",
+                        (None, _) => "‹ 设置",
+                    }
                 }
             },
             Screen::Library { .. } => "‹ 书架",
@@ -2745,13 +2804,18 @@ impl App {
             LibraryMenuState::Quick => Some("‹ 书架"),
             LibraryMenuState::Settings => Some("‹ 菜单"),
             LibraryMenuState::DisplaySettings => Some("‹ 设备设置"),
-            LibraryMenuState::CityPicker { province_idx, return_to_settings, .. } => {
-                if province_idx.is_some() {
-                    Some("‹ 选择省份")
-                } else if return_to_settings {
-                    Some("‹ 设备设置")
-                } else {
-                    Some("‹ 菜单")
+            LibraryMenuState::CityPicker { province_idx, city_idx, return_to_settings, .. } => {
+                match (province_idx, city_idx) {
+                    (Some(p), Some(_))
+                        if crate::screensaver::cities::PROVINCES
+                            .get(p)
+                            .is_some_and(|pr| pr.cities.len() > 1) =>
+                    {
+                        Some("‹ 选择城市")
+                    }
+                    (Some(_), _) => Some("‹ 选择省份"),
+                    (None, _) if return_to_settings => Some("‹ 设备设置"),
+                    (None, _) => Some("‹ 菜单"),
                 }
             }
         }
@@ -2783,13 +2847,28 @@ impl App {
                 self.library_menu = LibraryMenuState::Settings;
                 true
             }
-            LibraryMenuState::CityPicker { province_idx, return_to_settings, .. } => {
-                self.library_menu = if province_idx.is_some() {
-                    LibraryMenuState::CityPicker { province_idx: None, page: 0, return_to_settings }
-                } else if return_to_settings {
-                    LibraryMenuState::Settings
-                } else {
-                    LibraryMenuState::Quick
+            LibraryMenuState::CityPicker { province_idx, city_idx, return_to_settings, .. } => {
+                self.library_menu = match (province_idx, city_idx) {
+                    (Some(p), Some(_))
+                        if crate::screensaver::cities::PROVINCES
+                            .get(p)
+                            .is_some_and(|pr| pr.cities.len() > 1) =>
+                    {
+                        LibraryMenuState::CityPicker {
+                            province_idx: Some(p),
+                            city_idx: None,
+                            page: 0,
+                            return_to_settings,
+                        }
+                    }
+                    (Some(_), _) => LibraryMenuState::CityPicker {
+                        province_idx: None,
+                        city_idx: None,
+                        page: 0,
+                        return_to_settings,
+                    },
+                    (None, _) if return_to_settings => LibraryMenuState::Settings,
+                    (None, _) => LibraryMenuState::Quick,
                 };
                 true
             }
@@ -2944,12 +3023,26 @@ impl App {
                             sess.menu_state = ReaderMenuState::Closed;
                         }
                     }
-                    ReaderMenuState::CityPicker { province_idx, .. } => {
+                    ReaderMenuState::CityPicker { province_idx, city_idx, .. } => {
                         if let Screen::Reader(ref mut sess) = self.screen {
-                            sess.menu_state = if province_idx.is_some() {
-                                ReaderMenuState::CityPicker { province_idx: None, page: 0 }
-                            } else {
-                                ReaderMenuState::Settings
+                            sess.menu_state = match (province_idx, city_idx) {
+                                (Some(p), Some(_))
+                                    if crate::screensaver::cities::PROVINCES
+                                        .get(p)
+                                        .is_some_and(|pr| pr.cities.len() > 1) =>
+                                {
+                                    ReaderMenuState::CityPicker {
+                                        province_idx: Some(p),
+                                        city_idx: None,
+                                        page: 0,
+                                    }
+                                }
+                                (Some(_), _) => ReaderMenuState::CityPicker {
+                                    province_idx: None,
+                                    city_idx: None,
+                                    page: 0,
+                                },
+                                (None, _) => ReaderMenuState::Settings,
                             };
                         }
                     }
@@ -3047,8 +3140,8 @@ impl App {
             ReaderMenuState::Settings => self.handle_reader_settings_tap(x, y, fonts),
             ReaderMenuState::DisplaySettings => self.handle_display_settings_tap(x, y),
             ReaderMenuState::Toc { scroll_px } => self.handle_toc_panel_tap(x, y, scroll_px, fonts),
-            ReaderMenuState::CityPicker { province_idx, page } => {
-                self.handle_city_picker_tap(x, y, province_idx, page)
+            ReaderMenuState::CityPicker { province_idx, city_idx, page } => {
+                self.handle_city_picker_tap(x, y, province_idx, city_idx, page)
             }
         }
     }
@@ -3492,8 +3585,8 @@ impl App {
                 LibraryMenuState::Quick => self.render_library_quick_menu(canvas, fonts),
                 LibraryMenuState::Settings => self.render_library_settings(canvas, fonts),
                 LibraryMenuState::DisplaySettings => self.render_display_settings(canvas, fonts),
-                LibraryMenuState::CityPicker { province_idx, page, .. } => {
-                    self.render_city_picker(canvas, fonts, province_idx, page)
+                LibraryMenuState::CityPicker { province_idx, city_idx, page, .. } => {
+                    self.render_city_picker(canvas, fonts, province_idx, city_idx, page)
                 }
             }
         }
@@ -5037,8 +5130,8 @@ impl App {
             ReaderMenuState::Toc { scroll_px } => {
                 self.render_toc_panel(canvas, fonts, s, scroll_px)
             }
-            ReaderMenuState::CityPicker { province_idx, page } => {
-                self.render_city_picker(canvas, fonts, province_idx, page)
+            ReaderMenuState::CityPicker { province_idx, city_idx, page } => {
+                self.render_city_picker(canvas, fonts, province_idx, city_idx, page)
             }
         }
     }
@@ -5081,6 +5174,7 @@ impl App {
         x: i32,
         y: i32,
         province_idx: Option<usize>,
+        city_idx: Option<usize>,
         page: usize,
     ) -> UpdateResult {
         use crate::screensaver::cities::PROVINCES;
@@ -5103,9 +5197,16 @@ impl App {
                 return UpdateResult::Redraw { flashing: false };
             }
             if province_idx.is_some() && x <= MENU_SIDE_MARGIN + 280 {
+                let (next_p, next_c) = match (province_idx, city_idx) {
+                    (Some(p), Some(_)) if PROVINCES.get(p).is_some_and(|pr| pr.cities.len() > 1) => {
+                        (Some(p), None)
+                    }
+                    _ => (None, None),
+                };
                 if let Screen::Reader(ref mut s) = self.screen {
                     s.menu_state = ReaderMenuState::CityPicker {
-                        province_idx: None,
+                        province_idx: next_p,
+                        city_idx: next_c,
                         page: 0,
                     };
                 }
@@ -5114,9 +5215,14 @@ impl App {
             return UpdateResult::None;
         }
 
-        let total = match province_idx {
-            None => PROVINCES.len(),
-            Some(p) => PROVINCES.get(p).map(|pr| pr.cities.len()).unwrap_or(0),
+        let total = match (province_idx, city_idx) {
+            (None, _) => PROVINCES.len(),
+            (Some(p), None) => PROVINCES.get(p).map(|pr| pr.cities.len()).unwrap_or(0),
+            (Some(p), Some(c)) => PROVINCES
+                .get(p)
+                .and_then(|pr| pr.cities.get(c))
+                .map(|ct| ct.counties.len())
+                .unwrap_or(0),
         };
         let total_pages = (total + CITY_PICKER_PER_PAGE - 1) / CITY_PICKER_PER_PAGE;
         let cur_page = page.min(total_pages.saturating_sub(1));
@@ -5132,6 +5238,7 @@ impl App {
                 if let Screen::Reader(ref mut s) = self.screen {
                     s.menu_state = ReaderMenuState::CityPicker {
                         province_idx,
+                        city_idx,
                         page: cur_page - 1,
                     };
                 }
@@ -5141,6 +5248,7 @@ impl App {
                 if let Screen::Reader(ref mut s) = self.screen {
                     s.menu_state = ReaderMenuState::CityPicker {
                         province_idx,
+                        city_idx,
                         page: cur_page + 1,
                     };
                 }
@@ -5155,23 +5263,51 @@ impl App {
             let rect = self.city_picker_cell_rect(local_idx);
             if rect.contains(x, y) {
                 let abs_idx = start + local_idx;
-                match province_idx {
-                    None => {
-                        if abs_idx < PROVINCES.len() {
+                match (province_idx, city_idx) {
+                    (None, _) => {
+                        if let Some(pr) = PROVINCES.get(abs_idx) {
+                            let next_c = if pr.cities.len() == 1 { Some(0) } else { None };
                             if let Screen::Reader(ref mut s) = self.screen {
                                 s.menu_state = ReaderMenuState::CityPicker {
                                     province_idx: Some(abs_idx),
+                                    city_idx: next_c,
                                     page: 0,
                                 };
                             }
                             return UpdateResult::Redraw { flashing: false };
                         }
                     }
-                    Some(p) => {
+                    (Some(p), None) => {
                         if let Some(city) = PROVINCES.get(p).and_then(|pr| pr.cities.get(abs_idx)) {
-                            self.screensaver_city = city.name.to_string();
+                            if city.counties.len() == 1 {
+                                let k = &city.counties[0];
+                                self.screensaver_city = k.name.to_string();
+                                self.pending_screensaver_city =
+                                    Some((k.name.to_string(), k.lat, k.lon));
+                                if let Screen::Reader(ref mut s) = self.screen {
+                                    s.menu_state = ReaderMenuState::Settings;
+                                }
+                                return UpdateResult::SetScreensaverCity;
+                            }
+                            if let Screen::Reader(ref mut s) = self.screen {
+                                s.menu_state = ReaderMenuState::CityPicker {
+                                    province_idx: Some(p),
+                                    city_idx: Some(abs_idx),
+                                    page: 0,
+                                };
+                            }
+                            return UpdateResult::Redraw { flashing: false };
+                        }
+                    }
+                    (Some(p), Some(c)) => {
+                        if let Some(county) = PROVINCES
+                            .get(p)
+                            .and_then(|pr| pr.cities.get(c))
+                            .and_then(|ct| ct.counties.get(abs_idx))
+                        {
+                            self.screensaver_city = county.name.to_string();
                             self.pending_screensaver_city =
-                                Some((city.name.to_string(), city.lat, city.lon));
+                                Some((county.name.to_string(), county.lat, county.lon));
                             if let Screen::Reader(ref mut s) = self.screen {
                                 s.menu_state = ReaderMenuState::Settings;
                             }
@@ -5190,18 +5326,29 @@ impl App {
         canvas: &mut Canvas,
         fonts: &FontSet,
         province_idx: Option<usize>,
+        city_idx: Option<usize>,
         page: usize,
     ) {
-        use crate::screensaver::cities::{find_province_of_city, PROVINCES};
+        use crate::screensaver::cities::{find_location_path, PROVINCES};
 
         let panel_y = TOP_BAR_H;
         canvas.fill_rect(0, panel_y, self.width, CITY_PICKER_H, COLOR_WHITE);
         canvas.draw_hline(0, panel_y + CITY_PICKER_H - 4, self.width, 4, COLOR_BLACK);
 
         // Header bar
+        let back_set_label = match self.screen {
+            Screen::Reader(_) => "‹ 设置",
+            Screen::Library { .. } => match self.library_menu {
+                LibraryMenuState::CityPicker { return_to_settings: true, .. } => "‹ 设备设置",
+                _ => "‹ 菜单",
+            },
+        };
+        let back_set_w = back_button_width(back_set_label);
+        let back_set_x = self.width - MENU_SIDE_MARGIN - back_set_w;
+
         let header_btn_y = panel_y + (CITY_PICKER_HEADER_H - 58) / 2;
-        match province_idx {
-            None => {
+        match (province_idx, city_idx) {
+            (None, _) => {
                 canvas.draw_text_line_bold(
                     fonts,
                     MENU_SIDE_MARGIN,
@@ -5211,7 +5358,7 @@ impl App {
                     COLOR_BLACK,
                 );
             }
-            Some(p) => {
+            (Some(p), None) => {
                 let back_w = back_button_width("‹ 选择省份");
                 canvas.fill_rect(MENU_SIDE_MARGIN, header_btn_y, back_w, 58, COLOR_SOFT_BG);
                 canvas.draw_rect_border(MENU_SIDE_MARGIN, header_btn_y, back_w, 58, 2, COLOR_BLACK);
@@ -5226,25 +5373,44 @@ impl App {
                     COLOR_BLACK,
                 );
                 let pname = PROVINCES.get(p).map(|pr| pr.name).unwrap_or("");
-                canvas.draw_text_line_bold(
+                let title_x = MENU_SIDE_MARGIN + back_w + 28;
+                let max_title_w = (back_set_x - title_x - 16).max(60) as f32;
+                let title = fonts.truncate_text(pname, 34.0, max_title_w);
+                canvas.draw_text_line_bold(fonts, title_x, panel_y + 26, &title, 34.0, COLOR_BLACK);
+            }
+            (Some(p), Some(c)) => {
+                let single_city = PROVINCES.get(p).is_some_and(|pr| pr.cities.len() == 1);
+                let back_label = if single_city { "‹ 选择省份" } else { "‹ 选择城市" };
+                let back_w = back_button_width(back_label);
+                canvas.fill_rect(MENU_SIDE_MARGIN, header_btn_y, back_w, 58, COLOR_SOFT_BG);
+                canvas.draw_rect_border(MENU_SIDE_MARGIN, header_btn_y, back_w, 58, 2, COLOR_BLACK);
+                canvas.draw_text_centered(
                     fonts,
-                    MENU_SIDE_MARGIN + back_w + 28,
-                    panel_y + 26,
-                    pname,
-                    34.0,
+                    MENU_SIDE_MARGIN,
+                    header_btn_y,
+                    back_w,
+                    58,
+                    back_label,
+                    28.0,
                     COLOR_BLACK,
                 );
+                let pname = PROVINCES.get(p).map(|pr| pr.name).unwrap_or("");
+                let cname = PROVINCES
+                    .get(p)
+                    .and_then(|pr| pr.cities.get(c))
+                    .map(|ct| ct.name)
+                    .unwrap_or("");
+                let raw_title = if pname == cname || cname.is_empty() {
+                    pname.to_string()
+                } else {
+                    format!("{pname} · {cname}")
+                };
+                let title_x = MENU_SIDE_MARGIN + back_w + 28;
+                let max_title_w = (back_set_x - title_x - 16).max(60) as f32;
+                let title = fonts.truncate_text(&raw_title, 34.0, max_title_w);
+                canvas.draw_text_line_bold(fonts, title_x, panel_y + 26, &title, 34.0, COLOR_BLACK);
             }
         }
-        let back_set_label = match self.screen {
-            Screen::Reader(_) => "‹ 设置",
-            Screen::Library { .. } => match self.library_menu {
-                LibraryMenuState::CityPicker { return_to_settings: true, .. } => "‹ 设备设置",
-                _ => "‹ 菜单",
-            },
-        };
-        let back_set_w = back_button_width(back_set_label);
-        let back_set_x = self.width - MENU_SIDE_MARGIN - back_set_w;
         canvas.fill_rect(back_set_x, header_btn_y, back_set_w, 58, COLOR_SOFT_BG);
         canvas.draw_rect_border(back_set_x, header_btn_y, back_set_w, 58, 2, COLOR_BLACK);
         canvas.draw_text_centered(
@@ -5265,10 +5431,15 @@ impl App {
             COLOR_LIGHT_GRAY,
         );
 
-        let cur_prov = find_province_of_city(&self.screensaver_city);
-        let total = match province_idx {
-            None => PROVINCES.len(),
-            Some(p) => PROVINCES.get(p).map(|pr| pr.cities.len()).unwrap_or(0),
+        let cur_path = find_location_path(&self.screensaver_city);
+        let total = match (province_idx, city_idx) {
+            (None, _) => PROVINCES.len(),
+            (Some(p), None) => PROVINCES.get(p).map(|pr| pr.cities.len()).unwrap_or(0),
+            (Some(p), Some(c)) => PROVINCES
+                .get(p)
+                .and_then(|pr| pr.cities.get(c))
+                .map(|ct| ct.counties.len())
+                .unwrap_or(0),
         };
         let total_pages = (total + CITY_PICKER_PER_PAGE - 1) / CITY_PICKER_PER_PAGE;
         let cur_page = page.min(total_pages.saturating_sub(1));
@@ -5278,13 +5449,21 @@ impl App {
         for local_idx in 0..(end - start) {
             let abs_idx = start + local_idx;
             let rect = self.city_picker_cell_rect(local_idx);
-            let (label, selected) = match province_idx {
-                None => (PROVINCES[abs_idx].name, cur_prov == Some(abs_idx)),
-                Some(p) => {
-                    let c = &PROVINCES[p].cities[abs_idx];
-                    (c.name, c.name == self.screensaver_city)
+            let (raw_label, selected) = match (province_idx, city_idx) {
+                (None, _) => (
+                    PROVINCES[abs_idx].name,
+                    cur_path.map(|(pi, _)| pi) == Some(abs_idx),
+                ),
+                (Some(p), None) => (
+                    PROVINCES[p].cities[abs_idx].name,
+                    cur_path == Some((p, abs_idx)),
+                ),
+                (Some(p), Some(c)) => {
+                    let k = &PROVINCES[p].cities[c].counties[abs_idx];
+                    (k.name, k.name == self.screensaver_city)
                 }
             };
+            let label = fonts.truncate_text(raw_label, 30.0, (rect.w - 20).max(40) as f32);
             if selected {
                 canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, COLOR_BLACK);
                 canvas.draw_text_centered_bold(
@@ -5293,8 +5472,8 @@ impl App {
                     rect.y,
                     rect.w,
                     rect.h,
-                    label,
-                    32.0,
+                    &label,
+                    30.0,
                     COLOR_WHITE,
                 );
             } else {
@@ -5306,8 +5485,8 @@ impl App {
                     rect.y,
                     rect.w,
                     rect.h,
-                    label,
-                    32.0,
+                    &label,
+                    30.0,
                     COLOR_BLACK,
                 );
             }
@@ -7455,10 +7634,12 @@ mod tests {
         assert!(matches!(app.screen, Screen::Reader(ReaderSession { menu_state: ReaderMenuState::Settings, .. })));
         set_state(&mut app, ReaderMenuState::Toc { scroll_px: 0 });
         assert_eq!(app.reader_back_label(), "‹ 阅读");
-        set_state(&mut app, ReaderMenuState::CityPicker { province_idx: None, page: 0 });
+        set_state(&mut app, ReaderMenuState::CityPicker { province_idx: None, city_idx: None, page: 0 });
         assert_eq!(app.reader_back_label(), "‹ 设置");
-        set_state(&mut app, ReaderMenuState::CityPicker { province_idx: Some(0), page: 0 });
+        set_state(&mut app, ReaderMenuState::CityPicker { province_idx: Some(0), city_idx: None, page: 0 });
         assert_eq!(app.reader_back_label(), "‹ 选择省份");
+        set_state(&mut app, ReaderMenuState::CityPicker { province_idx: Some(0), city_idx: Some(0), page: 0 });
+        assert_eq!(app.reader_back_label(), "‹ 选择城市");
         // Long labels get a wider button than short ones.
         assert!(back_button_width("‹ 设备设置") > back_button_width("‹ 书架"));
 
@@ -7472,14 +7653,16 @@ mod tests {
         // Back tap from 设备设置 returns to the menu layer.
         app.handle_event(InputEvent::Tap { x: 160, y: 60 }, None);
         assert_eq!(app.library_menu, LibraryMenuState::Quick);
-        app.library_menu = LibraryMenuState::CityPicker { province_idx: None, page: 0, return_to_settings: true };
+        app.library_menu = LibraryMenuState::CityPicker { province_idx: None, city_idx: None, page: 0, return_to_settings: true };
         assert_eq!(app.library_back_label(), Some("‹ 设备设置"));
         app.handle_event(InputEvent::Tap { x: 200, y: 60 }, None);
         assert_eq!(app.library_menu, LibraryMenuState::Settings);
-        app.library_menu = LibraryMenuState::CityPicker { province_idx: None, page: 0, return_to_settings: false };
+        app.library_menu = LibraryMenuState::CityPicker { province_idx: None, city_idx: None, page: 0, return_to_settings: false };
         assert_eq!(app.library_back_label(), Some("‹ 菜单"));
-        app.library_menu = LibraryMenuState::CityPicker { province_idx: Some(0), page: 0, return_to_settings: false };
+        app.library_menu = LibraryMenuState::CityPicker { province_idx: Some(0), city_idx: None, page: 0, return_to_settings: false };
         assert_eq!(app.library_back_label(), Some("‹ 选择省份"));
+        app.library_menu = LibraryMenuState::CityPicker { province_idx: Some(0), city_idx: Some(0), page: 0, return_to_settings: false };
+        assert_eq!(app.library_back_label(), Some("‹ 选择城市"));
     }
 
     #[test]
@@ -7674,6 +7857,7 @@ mod tests {
             app.library_menu,
             LibraryMenuState::CityPicker {
                 province_idx: None,
+                city_idx: None,
                 page: 0,
                 return_to_settings: true
             }
@@ -7695,13 +7879,14 @@ mod tests {
             app.library_menu,
             LibraryMenuState::CityPicker {
                 province_idx: Some(0),
+                city_idx: None,
                 page: 0,
                 return_to_settings: true
             }
         );
 
-        // Tap cell 2 (石家庄)
-        let sjz_rect = app.city_picker_cell_rect(2);
+        // Tap cell 0 (石家庄) -> opens county level
+        let sjz_rect = app.city_picker_cell_rect(0);
         assert_eq!(
             app.handle_event(
                 InputEvent::Tap {
@@ -7710,14 +7895,72 @@ mod tests {
                 },
                 None
             ),
+            gc16_full()
+        );
+        assert_eq!(
+            app.library_menu,
+            LibraryMenuState::CityPicker {
+                province_idx: Some(0),
+                city_idx: Some(0),
+                page: 0,
+                return_to_settings: true
+            }
+        );
+
+        // Tap cell 0 (石家庄市区) -> selects county
+        let county_rect = app.city_picker_cell_rect(0);
+        assert_eq!(
+            app.handle_event(
+                InputEvent::Tap {
+                    x: county_rect.x + county_rect.w / 2,
+                    y: county_rect.y + county_rect.h / 2,
+                },
+                None
+            ),
             UpdateResult::SetScreensaverCity
         );
         let picked = app.take_pending_screensaver_city().expect("pending city");
         assert_eq!(picked.0, "石家庄");
-        assert!((picked.1 - 38.04).abs() < 1e-6);
-        assert!((picked.2 - 114.51).abs() < 1e-6);
+        assert!((picked.1 - 38.05).abs() < 1e-6);
+        assert!((picked.2 - 114.50).abs() < 1e-6);
         assert_eq!(app.screensaver_city, "石家庄");
         assert_eq!(app.library_menu, LibraryMenuState::Settings);
+
+        // Municipality shortcut: 北京 skips level 2 straight to districts,
+        // and back goes directly to province list.
+        app.library_menu = LibraryMenuState::CityPicker {
+            province_idx: None,
+            city_idx: None,
+            page: 0,
+            return_to_settings: true,
+        };
+        let bj_rect = app.city_picker_cell_rect(1);
+        app.handle_event(
+            InputEvent::Tap {
+                x: bj_rect.x + bj_rect.w / 2,
+                y: bj_rect.y + bj_rect.h / 2,
+            },
+            None,
+        );
+        assert_eq!(
+            app.library_menu,
+            LibraryMenuState::CityPicker {
+                province_idx: Some(1),
+                city_idx: Some(0),
+                page: 0,
+                return_to_settings: true,
+            }
+        );
+        app.handle_event(InputEvent::Tap { x: 160, y: 60 }, None);
+        assert_eq!(
+            app.library_menu,
+            LibraryMenuState::CityPicker {
+                province_idx: None,
+                city_idx: None,
+                page: 0,
+                return_to_settings: true,
+            }
+        );
     }
 
     #[test]
