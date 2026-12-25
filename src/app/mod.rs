@@ -1784,7 +1784,7 @@ impl App {
 
     fn action_bar_rect(&self) -> CardRect {
         let x = (self.width - ACTION_BAR_W - 24).max(24);
-        let center_y = (self.height * 62) / 100;
+        let center_y = self.height / 2;
         let max_y = (self.height - READER_FOOTER_H - ACTION_BAR_H - 16).max(24);
         let y = (center_y - ACTION_BAR_H / 2).clamp(24, max_y);
         CardRect {
@@ -7607,7 +7607,7 @@ mod tests {
         let app = mock_app(Vec::new());
         let bar = app.action_bar_rect();
         assert_eq!(bar.x, 1264 - ACTION_BAR_W - 24);
-        assert_eq!(bar.y, (1680 * 62) / 100 - ACTION_BAR_H / 2);
+        assert_eq!(bar.y, 1680 / 2 - ACTION_BAR_H / 2);
         assert_eq!(bar.w, ACTION_BAR_W);
         assert_eq!(bar.h, ACTION_BAR_H);
     }
