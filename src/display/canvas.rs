@@ -108,6 +108,7 @@ pub struct FontSet {
 }
 
 impl FontSet {
+    #[cfg(test)]
     pub fn from_system_paths_with_bold(
         latin_paths: &[&str],
         cjk_paths: &[&str],

@@ -71,10 +71,10 @@ fn snap_brightness(level: u8) -> u8 {
 }
 
 /// Top y of the "x/20 格" label in display settings: above the +/−
-/// buttons (28px text ends 8px before the button top) so the +
+/// buttons (32px text ends 10px before the button top) so the +
 /// button, drawn after the label, never covers it.
 fn brightness_step_label_y(btn_y: i32) -> i32 {
-    btn_y - 36
+    btn_y - 42
 }
 
 /// X coordinate of the boundary before cell `i` (0..=20) of a
@@ -110,7 +110,7 @@ fn render_brightness_bar(
     for i in 0..BRIGHTNESS_STEPS as i32 {
         let cx0 = brightness_cell_boundary(bar_x0, bar_w, i);
         let cx1 = brightness_cell_boundary(bar_x0, bar_w, i + 1);
-        let color = if i < step { COLOR_BLACK } else { COLOR_SOFT_BG };
+        let color = if i < step { COLOR_BLACK } else { COLOR_WHITE };
         canvas.fill_rect(cx0, bar_y, (cx1 - cx0).max(0), bar_h, color);
     }
     for i in 1..BRIGHTNESS_STEPS as i32 {
@@ -149,10 +149,11 @@ const CITY_PICKER_ROWS: usize = 6;
 const CITY_PICKER_PER_PAGE: usize = CITY_PICKER_COLS * CITY_PICKER_ROWS;
 const CITY_PICKER_GAP: i32 = 20;
 const CITY_PICKER_BTN_H: i32 = 88;
-const OVERLAY_ROW_H: i32 = 100;
+const OVERLAY_ROW_H: i32 = 108;
+const BRIGHTNESS_MINUS_X: i32 = 280;
 /// Quick-menu row order (library and reader dropdowns share it):
 /// night mode first, brightness second, so the brightness row
-/// sits a full row (100px) below the title bar and the touch
+/// sits a full row (108px) below the title bar and the touch
 /// that opens the menu at the top can never land on it.
 /// Rendering, tap handling and the refresh band all derive the
 /// brightness row's y from these constants.
@@ -314,6 +315,7 @@ pub enum ReaderMenuState {
     Closed,
     TopBar,
     Settings,
+    #[allow(dead_code)]
     DisplaySettings,
     Toc {
         scroll_px: i32,
@@ -423,6 +425,7 @@ pub enum LibraryMenuState {
     Closed,
     Quick,
     Settings,
+    #[allow(dead_code)]
     DisplaySettings,
     CityPicker {
         province_idx: Option<usize>,
@@ -560,14 +563,10 @@ impl App {
             && y < (self.height * 65) / 100
     }
 
-    /// Reader menu call-up zone: top strip only, middle third
-    /// horizontally, within the top 128px. The old screen-center
-    /// zone is gone; tapping the center does nothing.
-    fn is_reader_menu_tap(&self, x: i32, y: i32) -> bool {
-        y >= 0
-            && y < TOP_BAR_H
-            && x >= self.width / 3
-            && x < (self.width * 2) / 3
+    /// Reader menu call-up zone: full top strip (y < TOP_BAR_H),
+    /// matching Kindle's top-edge dropdown trigger.
+    fn is_reader_menu_tap(&self, _x: i32, y: i32) -> bool {
+        y >= 0 && y < TOP_BAR_H
     }
 
     fn load_page_cache(path: &std::path::Path) -> HashMap<String, Vec<usize>> {
@@ -875,14 +874,14 @@ impl App {
             Screen::Library { .. } => match self.library_menu {
                 LibraryMenuState::Closed => 0,
                 LibraryMenuState::Quick => TOP_BAR_H + 7 * OVERLAY_ROW_H,
-                LibraryMenuState::Settings => TOP_BAR_H + 650,
+                LibraryMenuState::Settings => TOP_BAR_H + 660,
                 LibraryMenuState::DisplaySettings => TOP_BAR_H + 640,
                 LibraryMenuState::CityPicker { .. } => TOP_BAR_H + CITY_PICKER_H,
             },
             Screen::Reader(ref sess) => match sess.menu_state {
                 ReaderMenuState::Closed => 0,
                 ReaderMenuState::TopBar => TOP_BAR_H + 6 * OVERLAY_ROW_H,
-                ReaderMenuState::Settings => TOP_BAR_H + 520,
+                ReaderMenuState::Settings => TOP_BAR_H + 560,
                 ReaderMenuState::DisplaySettings => TOP_BAR_H + 640,
                 ReaderMenuState::Toc { .. } => TOP_BAR_H + self.toc_panel_height(),
                 ReaderMenuState::CityPicker { .. } => TOP_BAR_H + CITY_PICKER_H,
@@ -986,9 +985,10 @@ impl App {
     /// grid (the device may report 0 / an unsnapped level, which
     /// would make the first − tap turn the light ON).
     pub fn restore_frontlight(&mut self, level: u8) {
+        let prev = self.frontlight;
         let level = snap_brightness(level);
         self.frontlight = level;
-        device::set_frontlight_logged(level, "restore-frontlight");
+        device::set_frontlight_logged(level, Some(prev), "restore-frontlight");
     }
 
     pub fn set_ssh_runtime(&mut self, running: bool, message: String) {
@@ -1298,18 +1298,13 @@ impl App {
             | InputEvent::VerticalDrag { .. }
             | InputEvent::VerticalDragEnd => UpdateResult::None,
             InputEvent::Tap { x, y } | InputEvent::LongPress { x, y } => {
-                // Top-bar-height tap right of the title (blank area
-                // and the ··· position) opens the dropdown directly,
-                // even while the top bar is hidden; the left title /
-                // back-button area is excluded. Center tap still
-                // toggles the bar, cover taps below are unaffected.
-                if y >= 0 && y < TOP_BAR_H && x >= self.width / 4 {
+                // Top-bar-height tap anywhere along the top edge opens
+                // the dropdown directly (Kindle-like), even while the
+                // top bar is hidden. Center tap still toggles the bar,
+                // cover taps below are unaffected.
+                if y >= 0 && y < TOP_BAR_H {
                     self.library_top_bar_visible = true;
                     self.library_menu = LibraryMenuState::Quick;
-                    // Menu open: the wrapper converts this to a
-                    // full-screen GC16 partial (any-to-any, no black
-                    // flash). A GL16 band (user-local) ghosted over
-                    // the dark covers and missed the top bar.
                     return UpdateResult::Redraw { flashing: true };
                 }
                 if self.is_library_center_tap(x, y) {
@@ -2654,7 +2649,7 @@ impl App {
         let plus_x1 = self.width - MENU_SIDE_MARGIN;
         let plus_x0 = plus_x1 - OVERLAY_BTN_W;
         let bar_x1 = plus_x0 - 20;
-        let minus_x1 = 220 + OVERLAY_BTN_W;
+        let minus_x1 = BRIGHTNESS_MINUS_X + OVERLAY_BTN_W;
         let bar_x0 = minus_x1 + 20;
         (bar_x0, bar_x1)
     }
@@ -2681,7 +2676,7 @@ impl App {
         let before = self.active_brightness_step();
         let (bar_x0, bar_x1) = self.brightness_bar_bounds();
         let plus_x0 = self.width - MENU_SIDE_MARGIN - OVERLAY_BTN_W;
-        if x >= 220 && x < 220 + OVERLAY_BTN_W {
+        if x >= BRIGHTNESS_MINUS_X && x < BRIGHTNESS_MINUS_X + OVERLAY_BTN_W {
             self.adjust_active_brightness_step(-1);
         } else if x >= plus_x0 && x <= plus_x0 + OVERLAY_BTN_W {
             self.adjust_active_brightness_step(1);
@@ -2697,12 +2692,13 @@ impl App {
         // Write snapped values back, not just to the frontlight.
         self.state.day_brightness = snap_brightness(self.state.day_brightness);
         self.state.night_brightness = snap_brightness(self.state.night_brightness);
+        let prev = self.frontlight;
         self.frontlight = if self.state.night_mode {
             self.state.night_brightness
         } else {
             self.state.day_brightness
         };
-        device::set_frontlight_logged(self.frontlight, "toggle-night-mode");
+        device::set_frontlight_logged(self.frontlight, Some(prev), "toggle-night-mode");
         self.save_state();
     }
 
@@ -3063,7 +3059,7 @@ impl App {
         y: i32,
         fonts: Option<&FontSet>,
     ) -> UpdateResult {
-        if y < TOP_BAR_H + 24 || y > TOP_BAR_H + 500 {
+        if y < TOP_BAR_H + 24 || y > TOP_BAR_H + 540 {
             if let Screen::Reader(ref mut s) = self.screen {
                 s.menu_state = ReaderMenuState::TopBar;
             }
@@ -3124,13 +3120,14 @@ impl App {
         if level == self.frontlight && level == stored {
             return; // No change: skip set_frontlight + save_state.
         }
+        let prev = self.frontlight;
         self.frontlight = level;
         if self.state.night_mode {
             self.state.night_brightness = level;
         } else {
             self.state.day_brightness = level;
         }
-        device::set_frontlight_logged(level, "set-active-brightness");
+        device::set_frontlight_logged(level, Some(prev), "set-active-brightness");
         self.save_state();
     }
 
@@ -3145,7 +3142,7 @@ impl App {
             return UpdateResult::Redraw { flashing: false };
         }
         let (bar_x0, bar_x1) = self.brightness_bar_bounds();
-        let button_left = 220;
+        let button_left = BRIGHTNESS_MINUS_X;
         let button_right = self.width - MENU_SIDE_MARGIN - OVERLAY_BTN_W;
         let row = y - TOP_BAR_H;
         if row >= 100 && row < 190 {
@@ -3541,10 +3538,6 @@ impl App {
             }
             canvas.draw_text_line_bold(fonts, title_x, 46, self.library_current_layer_title(), 42.0, COLOR_BLACK);
             if self.library_top_bar_visible || self.library_menu != LibraryMenuState::Closed {
-                let btn_x = self.width - MENU_SIDE_MARGIN - MENU_TAB_W;
-                let btn_y = (TOP_BAR_H - MENU_BTN_H) / 2;
-                canvas.draw_rect_border(btn_x, btn_y, MENU_TAB_W, MENU_BTN_H, 3, COLOR_BLACK);
-                canvas.draw_text_centered(fonts, btn_x, btn_y, MENU_TAB_W, MENU_BTN_H, "···", 36.0, COLOR_BLACK);
                 canvas.draw_hline(0, TOP_BAR_H - 3, self.width, 3, COLOR_BLACK);
             }
         }
@@ -3735,50 +3728,52 @@ impl App {
 
     fn render_brightness_row(&self, canvas: &mut Canvas, fonts: &FontSet, ry: i32) {
         let (bar_x0, bar_x1) = self.brightness_bar_bounds();
-        let minus_x = 220;
+        let minus_x = BRIGHTNESS_MINUS_X;
         let plus_x = self.width - MENU_SIDE_MARGIN - OVERLAY_BTN_W;
-        canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, ry + 62, "亮度", 32.0, COLOR_BLACK);
+        let btn_y = ry + (OVERLAY_ROW_H - OVERLAY_BTN_H) / 2;
+        canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, ry + 68, "亮度", 38.0, COLOR_BLACK);
         for (bx, label) in [(minus_x, "−"), (plus_x, "+")] {
-            canvas.draw_rect_border(bx, ry + 14, OVERLAY_BTN_W, OVERLAY_BTN_H, 2, COLOR_BLACK);
-            canvas.draw_text_centered(fonts, bx, ry + 14, OVERLAY_BTN_W, OVERLAY_BTN_H, label, 36.0, COLOR_BLACK);
+            canvas.draw_rect_border(bx, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, 2, COLOR_BLACK);
+            canvas.draw_text_centered(fonts, bx, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, label, 42.0, COLOR_BLACK);
         }
         let bar_w = bar_x1 - bar_x0;
         let step = self.active_brightness_step();
-        render_brightness_bar(canvas, bar_x0, ry + 40, bar_w, 20, step, 1);
-        canvas.draw_text_line(fonts, MENU_SIDE_MARGIN + 96, ry + 62, &format!("{step}/{BRIGHTNESS_STEPS}"), 26.0, COLOR_GRAY);
+        render_brightness_bar(canvas, bar_x0, ry + 44, bar_w, 20, step, 1);
+        canvas.draw_text_line(fonts, MENU_SIDE_MARGIN + 104, ry + 66, &format!("{step}/{BRIGHTNESS_STEPS}"), 32.0, COLOR_GRAY);
     }
 
     fn render_night_row(&self, canvas: &mut Canvas, fonts: &FontSet, ry: i32) {
-        let switch_w = 190;
+        let switch_w = 210;
         let switch_x = self.width - MENU_SIDE_MARGIN - switch_w;
-        canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, ry + 62, "夜间模式", 32.0, COLOR_BLACK);
-        canvas.draw_rect_border(switch_x, ry + 14, switch_w, OVERLAY_BTN_H, 2, COLOR_BLACK);
+        let btn_y = ry + (OVERLAY_ROW_H - OVERLAY_BTN_H) / 2;
+        canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, ry + 68, "夜间模式", 38.0, COLOR_BLACK);
+        canvas.draw_rect_border(switch_x, btn_y, switch_w, OVERLAY_BTN_H, 2, COLOR_BLACK);
         canvas.draw_text_centered(
             fonts,
             switch_x,
-            ry + 14,
+            btn_y,
             switch_w,
             OVERLAY_BTN_H,
             if self.state.night_mode { "● 开启" } else { "○ 关闭" },
-            28.0,
+            34.0,
             COLOR_BLACK,
         );
     }
 
     /// Label left, optional current value + chevron right-aligned.
     fn render_menu_link_row(&self, canvas: &mut Canvas, fonts: &FontSet, ry: i32, label: &str, value: Option<&str>) {
-        canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, ry + 62, label, 32.0, COLOR_BLACK);
+        canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, ry + 68, label, 38.0, COLOR_BLACK);
         let right = match value {
             Some(v) => format!("{v}  ›"),
             None => "›".to_string(),
         };
-        let w = fonts.measure_text(&right, 28.0).round() as i32;
-        canvas.draw_text_line(fonts, self.width - MENU_SIDE_MARGIN - w, ry + 62, &right, 28.0, COLOR_DARK);
+        let w = fonts.measure_text(&right, 34.0).round() as i32;
+        canvas.draw_text_line(fonts, self.width - MENU_SIDE_MARGIN - w, ry + 66, &right, 34.0, COLOR_DARK);
     }
 
     fn render_library_quick_menu(&self, canvas: &mut Canvas, fonts: &FontSet) {
         self.render_dropdown_shell(canvas, 7);
-        let switch_w = 190;
+        let switch_w = 210;
         let switch_x = self.width - MENU_SIDE_MARGIN - switch_w;
         for row in 0..7 {
             let ry = quick_menu_row_y(row);
@@ -3797,36 +3792,37 @@ impl App {
                     self.render_menu_link_row(canvas, fonts, ry, "屏保", Some(&city));
                 }
                 4 => {
-                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, ry + 62, "SSH 服务", 32.0, COLOR_BLACK);
-                    let status_x = MENU_SIDE_MARGIN + 196;
+                    let btn_y = ry + (OVERLAY_ROW_H - OVERLAY_BTN_H) / 2;
+                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, ry + 68, "SSH 服务", 38.0, COLOR_BLACK);
+                    let status_x = MENU_SIDE_MARGIN + 220;
                     let status = fonts.truncate_text(
                         &self.ssh_message,
-                        25.0,
+                        30.0,
                         (switch_x - status_x - 20).max(40) as f32,
                     );
                     canvas.draw_text_line(
                         fonts,
                         status_x,
-                        ry + 62,
+                        ry + 66,
                         &status,
-                        25.0,
+                        30.0,
                         if self.ssh_running { COLOR_DARK } else { COLOR_GRAY },
                     );
-                    canvas.draw_rect_border(switch_x, ry + 14, switch_w, OVERLAY_BTN_H, 2, COLOR_BLACK);
+                    canvas.draw_rect_border(switch_x, btn_y, switch_w, OVERLAY_BTN_H, 2, COLOR_BLACK);
                     canvas.draw_text_centered(
                         fonts,
                         switch_x,
-                        ry + 14,
+                        btn_y,
                         switch_w,
                         OVERLAY_BTN_H,
                         if self.ssh_enabled_requested { "关闭" } else { "开启" },
-                        28.0,
+                        34.0,
                         COLOR_BLACK,
                     );
                 }
                 5 => self.render_menu_link_row(canvas, fonts, ry, "设置", None),
                 6 => {
-                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, ry + 62, "退出 EasyDu", 32.0, COLOR_BLACK);
+                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, ry + 68, "退出 EasyDu", 38.0, COLOR_BLACK);
                 }
                 _ => {}
             }
@@ -3835,14 +3831,14 @@ impl App {
 
     fn render_library_settings(&self, canvas: &mut Canvas, fonts: &FontSet) {
         let y = TOP_BAR_H;
-        let h = 650;
+        let h = 660;
         canvas.fill_rect(0, y, self.width, h, COLOR_WHITE);
         canvas.draw_text_line_bold(
             fonts,
             MENU_SIDE_MARGIN,
-            y + 58,
+            y + 62,
             "设备设置",
-            36.0,
+            42.0,
             COLOR_BLACK,
         );
         let left = MENU_SIDE_MARGIN;
@@ -3874,7 +3870,7 @@ impl App {
             (
                 "免密码登录",
                 if self.ssh_settings.allow_passwordless {
-                    "危险 · 开启".to_string()
+                    "本次临时开启".to_string()
                 } else {
                     "关闭".to_string()
                 },
@@ -3882,14 +3878,15 @@ impl App {
         ];
         for (idx, (label, value)) in rows.iter().enumerate() {
             let ry = y + 104 + idx as i32 * OVERLAY_ROW_H;
+            let btn_y = ry + (OVERLAY_ROW_H - OVERLAY_BTN_H) / 2;
             canvas.draw_hline(left, ry, self.width - left * 2, 1, COLOR_LIGHT_GRAY);
-            canvas.draw_text_line(fonts, left, ry + 48, label, 30.0, COLOR_BLACK);
+            canvas.draw_text_line(fonts, left, ry + 54, label, 36.0, COLOR_BLACK);
             if idx == 0 {
                 for (bx, text) in [(minus_x0, "−"), (plus_x0, "+")] {
-                    canvas.fill_rect(bx, ry + 14, OVERLAY_BTN_W, OVERLAY_BTN_H, COLOR_SOFT_BG);
+                    canvas.fill_rect(bx, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, COLOR_SOFT_BG);
                     canvas.draw_rect_border(
                         bx,
-                        ry + 14,
+                        btn_y,
                         OVERLAY_BTN_W,
                         OVERLAY_BTN_H,
                         2,
@@ -3898,22 +3895,22 @@ impl App {
                     canvas.draw_text_centered(
                         fonts,
                         bx,
-                        ry + 14,
+                        btn_y,
                         OVERLAY_BTN_W,
                         OVERLAY_BTN_H,
                         text,
-                        36.0,
+                        42.0,
                         COLOR_BLACK,
                     );
                 }
                 canvas.draw_text_centered(
                     fonts,
                     val_x0,
-                    ry + 14,
+                    btn_y,
                     OVERLAY_VAL_W,
                     OVERLAY_BTN_H,
                     value,
-                    27.0,
+                    33.0,
                     COLOR_DARK,
                 );
             } else {
@@ -3921,23 +3918,23 @@ impl App {
                 canvas.draw_text_centered(
                     fonts,
                     minus_x1,
-                    ry + 14,
+                    btn_y,
                     value_w,
                     OVERLAY_BTN_H,
                     value,
-                    23.0,
+                    28.0,
                     COLOR_DARK,
                 );
                 canvas.fill_rect(
                     plus_x0,
-                    ry + 14,
+                    btn_y,
                     plus_x1 - plus_x0,
                     OVERLAY_BTN_H,
                     COLOR_SOFT_BG,
                 );
                 canvas.draw_rect_border(
                     plus_x0,
-                    ry + 14,
+                    btn_y,
                     plus_x1 - plus_x0,
                     OVERLAY_BTN_H,
                     2,
@@ -3964,11 +3961,11 @@ impl App {
                 canvas.draw_text_centered(
                     fonts,
                     plus_x0,
-                    ry + 14,
+                    btn_y,
                     plus_x1 - plus_x0,
                     OVERLAY_BTN_H,
                     action,
-                    26.0,
+                    32.0,
                     COLOR_BLACK,
                 );
             }
@@ -5057,7 +5054,7 @@ impl App {
                 3 => self.render_menu_link_row(canvas, fonts, ry, "目录", None),
                 4 => self.render_menu_link_row(canvas, fonts, ry, "设置", None),
                 5 => {
-                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, ry + 62, "退出 EasyDu", 32.0, COLOR_BLACK);
+                    canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, ry + 68, "退出 EasyDu", 38.0, COLOR_BLACK);
                 }
                 _ => {}
             }
@@ -5406,13 +5403,13 @@ impl App {
 
     fn render_reader_settings(&self, canvas: &mut Canvas, fonts: &FontSet) {
         let y = TOP_BAR_H;
-        canvas.fill_rect(0, y, self.width, 520, COLOR_WHITE);
+        canvas.fill_rect(0, y, self.width, 560, COLOR_WHITE);
         canvas.draw_text_line_bold(
             fonts,
             MENU_SIDE_MARGIN,
-            y + 58,
+            y + 62,
             "阅读设置",
-            36.0,
+            42.0,
             COLOR_BLACK,
         );
         let (minus_x0, _, val_x0, _, plus_x0, _) = self.settings_row_control_bounds();
@@ -5427,6 +5424,7 @@ impl App {
         ];
         for (idx, (label, value)) in rows.iter().enumerate() {
             let ry = y + 104 + idx as i32 * OVERLAY_ROW_H;
+            let btn_y = ry + (OVERLAY_ROW_H - OVERLAY_BTN_H) / 2;
             canvas.draw_hline(
                 MENU_SIDE_MARGIN,
                 ry,
@@ -5434,20 +5432,19 @@ impl App {
                 1,
                 COLOR_LIGHT_GRAY,
             );
-            canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, ry + 48, label, 30.0, COLOR_BLACK);
+            canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, ry + 54, label, 36.0, COLOR_BLACK);
             if idx == 0 {
                 canvas.draw_text_centered(
                     fonts,
-                    self.width - MENU_SIDE_MARGIN - 190,
-                    ry + 14,
-                    190,
+                    self.width - MENU_SIDE_MARGIN - 210,
+                    btn_y,
+                    210,
                     OVERLAY_BTN_H,
                     value,
-                    26.0,
+                    32.0,
                     COLOR_DARK,
                 );
             } else {
-                let btn_y = ry + 14;
                 for (bx, label) in [(minus_x0, "−"), (plus_x0, "+")] {
                     canvas.fill_rect(bx, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, COLOR_SOFT_BG);
                     canvas.draw_rect_border(
@@ -5465,7 +5462,7 @@ impl App {
                         OVERLAY_BTN_W,
                         OVERLAY_BTN_H,
                         label,
-                        36.0,
+                        42.0,
                         COLOR_BLACK,
                     );
                 }
@@ -5476,7 +5473,7 @@ impl App {
                     OVERLAY_VAL_W,
                     OVERLAY_BTN_H,
                     value,
-                    28.0,
+                    33.0,
                     COLOR_DARK,
                 );
             }
@@ -5490,31 +5487,31 @@ impl App {
         canvas.draw_text_line_bold(
             fonts,
             MENU_SIDE_MARGIN,
-            y + 56,
+            y + 60,
             "亮度与夜间模式",
-            36.0,
+            42.0,
             COLOR_BLACK,
         );
         let (bar_x0, bar_x1) = self.brightness_bar_bounds();
-        let (minus_x0, _minus_x1) = (220, 220 + OVERLAY_BTN_W);
+        let (minus_x0, _minus_x1) = (BRIGHTNESS_MINUS_X, BRIGHTNESS_MINUS_X + OVERLAY_BTN_W);
         let plus_x0 = self.width - MENU_SIDE_MARGIN - OVERLAY_BTN_W;
         let value_y = y + 132;
         let btn_y = value_y - 18;
         canvas.draw_text_line(
             fonts,
             MENU_SIDE_MARGIN,
-            value_y + 30,
+            value_y + 34,
             "屏幕亮度",
-            30.0,
+            36.0,
             COLOR_BLACK,
         );
         let step = self.active_brightness_step();
         canvas.draw_text_line(
             fonts,
-            self.width - MENU_SIDE_MARGIN - 120,
+            self.width - MENU_SIDE_MARGIN - 150,
             brightness_step_label_y(btn_y),
             &format!("{step}/{BRIGHTNESS_STEPS} 格"),
-            28.0,
+            32.0,
             COLOR_DARK,
         );
         for (bx, label) in [(minus_x0, "−"), (plus_x0, "+")] {
@@ -5527,7 +5524,7 @@ impl App {
                 OVERLAY_BTN_W,
                 OVERLAY_BTN_H,
                 label,
-                38.0,
+                42.0,
                 COLOR_BLACK,
             );
         }
@@ -5545,45 +5542,45 @@ impl App {
         canvas.draw_text_line(
             fonts,
             MENU_SIDE_MARGIN,
-            toggle_y + 24,
+            toggle_y + 28,
             "夜间模式",
-            32.0,
+            38.0,
             COLOR_BLACK,
         );
-        let toggle_x = self.width - MENU_SIDE_MARGIN - 220;
-        canvas.fill_rect(toggle_x, toggle_y - 20, 220, 76, COLOR_SOFT_BG);
-        canvas.draw_rect_border(toggle_x, toggle_y - 20, 220, 76, 2, COLOR_BLACK);
+        let toggle_x = self.width - MENU_SIDE_MARGIN - 230;
+        canvas.fill_rect(toggle_x, toggle_y - 20, 230, 76, COLOR_SOFT_BG);
+        canvas.draw_rect_border(toggle_x, toggle_y - 20, 230, 76, 2, COLOR_BLACK);
         canvas.draw_text_centered(
             fonts,
             toggle_x,
             toggle_y - 20,
-            220,
+            230,
             76,
             if self.state.night_mode {
                 "● 开启"
             } else {
                 "○ 关闭"
             },
-            28.0,
+            34.0,
             COLOR_BLACK,
         );
         if self.state.night_mode {
-            let night_label_y = y + 402;
+            let night_label_y = y + 408;
             canvas.draw_text_line(
                 fonts,
                 MENU_SIDE_MARGIN,
                 night_label_y,
                 "夜间亮度",
-                30.0,
+                36.0,
                 COLOR_BLACK,
             );
             let night_step = brightness_step(self.state.night_brightness);
             canvas.draw_text_line(
                 fonts,
-                self.width - MENU_SIDE_MARGIN - 120,
+                self.width - MENU_SIDE_MARGIN - 150,
                 brightness_step_label_y(y + 414),
                 &format!("{night_step}/{BRIGHTNESS_STEPS} 格"),
-                28.0,
+                32.0,
                 COLOR_DARK,
             );
             let night_btn_y = y + 414;
@@ -5604,7 +5601,7 @@ impl App {
                     OVERLAY_BTN_W,
                     OVERLAY_BTN_H,
                     label,
-                    38.0,
+                    42.0,
                     COLOR_BLACK,
                 );
             }
@@ -5626,7 +5623,7 @@ impl App {
             320,
             70,
             "完成",
-            30.0,
+            36.0,
             COLOR_DARK,
         );
     }
@@ -6163,6 +6160,8 @@ mod tests {
                 ..
             })
         ));
+        // With the menu closed, tapping anywhere along the top
+        // strip (y < TOP_BAR_H) reopens the dropdown.
         assert_eq!(
             app.handle_event(
                 InputEvent::Tap {
@@ -6171,10 +6170,6 @@ mod tests {
                 },
                 None
             ),
-            UpdateResult::None
-        );
-        assert_eq!(
-            app.handle_event(InputEvent::Tap { x: 632, y: 60 }, None),
             gc16_full()
         );
         assert!(matches!(
@@ -7610,7 +7605,10 @@ mod tests {
         );
         assert_eq!(
             app.handle_event(
-                InputEvent::Tap { x: 272, y: quick_menu_brightness_row_y() + 50 },
+                InputEvent::Tap {
+                    x: BRIGHTNESS_MINUS_X + OVERLAY_BTN_W / 2,
+                    y: quick_menu_brightness_row_y() + 50,
+                },
                 None
             ),
             UpdateResult::RedrawRegion {
@@ -7724,10 +7722,10 @@ mod tests {
 
     #[test]
     fn top_tap_opens_menus_library_and_reader() {
-        // Library, bar hidden: blank area right of title and the
-        // ··· position both open Quick and show the bar; the left
-        // title area does not; just below the top bar does not.
-        for x in [600, 1100] {
+        // Library, bar hidden: tapping anywhere along the top
+        // strip (y < TOP_BAR_H) opens Quick and shows the bar;
+        // just below the top bar does not.
+        for x in [120, 600, 1100] {
             let mut app = mock_app(Vec::new());
             assert!(!app.library_top_bar_visible);
             assert_eq!(
@@ -7738,11 +7736,6 @@ mod tests {
             assert!(app.library_top_bar_visible);
         }
         let mut app = mock_app(Vec::new());
-        assert_eq!(
-            app.handle_event(InputEvent::Tap { x: 120, y: 60 }, None),
-            UpdateResult::None
-        );
-        assert_eq!(app.library_menu, LibraryMenuState::Closed);
         assert_eq!(
             app.handle_event(
                 InputEvent::Tap { x: 1100, y: TOP_BAR_H + 10 },
@@ -7757,17 +7750,17 @@ mod tests {
         // Back-button area still goes back one layer.
         app.handle_event(InputEvent::Tap { x: 160, y: 60 }, None);
         assert_eq!(app.library_menu, LibraryMenuState::Closed);
-        // Bar visible: ··· still opens the menu.
+        // Bar visible: top strip still opens the menu.
         assert!(app.library_top_bar_visible);
         app.handle_event(InputEvent::Tap { x: 1100, y: 60 }, None);
         assert_eq!(app.library_menu, LibraryMenuState::Quick);
 
-        // Reader body: only the top-middle strip (middle third,
-        // y < 128) opens TopBar. Top corners, just below the
-        // strip, and the screen center stay inert.
+        // Reader body: tapping anywhere along the top strip
+        // (y < TOP_BAR_H) opens TopBar. Below the strip and the
+        // screen center stay inert.
         let mut app = mock_app(Vec::new());
         app.screen = Screen::Reader(mock_session());
-        for (x, y) in [(150, 60), (1100, 60), (632, TOP_BAR_H + 10), (632, 900)] {
+        for (x, y) in [(632, TOP_BAR_H + 10), (632, 900)] {
             assert_eq!(
                 app.handle_event(InputEvent::Tap { x, y }, None),
                 UpdateResult::None,
@@ -7778,6 +7771,17 @@ mod tests {
                 Screen::Reader(ReaderSession { menu_state: ReaderMenuState::Closed, .. })
             ));
         }
+        for x in [150, 632, 1100] {
+            let mut app = mock_app(Vec::new());
+            app.screen = Screen::Reader(mock_session());
+            app.handle_event(InputEvent::Tap { x, y: 60 }, None);
+            assert!(matches!(
+                app.screen,
+                Screen::Reader(ReaderSession { menu_state: ReaderMenuState::TopBar, .. })
+            ));
+        }
+        let mut app = mock_app(Vec::new());
+        app.screen = Screen::Reader(mock_session());
         app.handle_event(InputEvent::Tap { x: 632, y: 60 }, None);
         assert!(matches!(
             app.screen,
@@ -7855,7 +7859,13 @@ mod tests {
 
         // 3) Brightness row (second row): −, +, and the bar itself.
         let by = quick_menu_brightness_row_y() + 50;
-        app.handle_event(InputEvent::Tap { x: 272, y: by }, None);
+        app.handle_event(
+            InputEvent::Tap {
+                x: BRIGHTNESS_MINUS_X + OVERLAY_BTN_W / 2,
+                y: by,
+            },
+            None,
+        );
         assert_eq!(app.active_brightness_step(), 9, "minus button");
         let plus_x = app.width - MENU_SIDE_MARGIN - OVERLAY_BTN_W / 2;
         app.handle_event(InputEvent::Tap { x: plus_x, y: by }, None);
@@ -7884,7 +7894,13 @@ mod tests {
         let mut app = mock_app(Vec::new());
         app.set_active_brightness(brightness_level_for_step(10));
         app.library_menu = LibraryMenuState::Quick;
-        app.handle_event(InputEvent::Tap { x: 272, y: by }, None);
+        app.handle_event(
+            InputEvent::Tap {
+                x: BRIGHTNESS_MINUS_X + OVERLAY_BTN_W / 2,
+                y: by,
+            },
+            None,
+        );
         assert_eq!(app.active_brightness_step(), 9);
     }
 
@@ -7993,11 +8009,11 @@ mod tests {
 
     #[test]
     fn display_step_label_clears_plus_button_and_zero_chapter_guard() {
-        // 28px label above the 72px button: no vertical overlap,
+        // 32px label above the 72px button: no vertical overlap,
         // for both the main (btn_y = TOP+114) and night rows.
         for btn_y in [TOP_BAR_H + 114, TOP_BAR_H + 414] {
             let label_y = brightness_step_label_y(btn_y);
-            assert!(label_y + 28 <= btn_y, "label {label_y} overlaps button {btn_y}");
+            assert!(label_y + 32 <= btn_y, "label {label_y} overlaps button {btn_y}");
         }
         assert_eq!(clamp_chapter_idx(0, 0), None);
         assert_eq!(clamp_chapter_idx(5, 0), None);

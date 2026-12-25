@@ -234,7 +234,7 @@ fn run() -> Result<(), String> {
                         if let Some(level) = saved_frontlight.take() {
                             app.restore_frontlight(level);
                         }
-                                            app.render(&mut canvas, &fonts);
+                        app.render(&mut canvas, &fonts);
                         if draw_failed(
                             fb.draw_y8(&canvas.pixels, width, height, true),
                             &mut consecutive_draw_errors,

@@ -18,10 +18,12 @@ pub struct LocalDateTime {
 }
 
 impl LocalDateTime {
+    #[cfg(test)]
     pub fn date_key(&self) -> String {
         format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
     }
 
+    #[cfg(test)]
     pub fn weekday_zh(&self) -> &'static str {
         match self.weekday {
             0 => "星期日",
@@ -35,6 +37,7 @@ impl LocalDateTime {
         }
     }
 
+    #[cfg(test)]
     pub fn days_remaining(&self) -> u32 {
         self.days_in_year.saturating_sub(self.day_of_year)
     }
@@ -153,7 +156,8 @@ pub(crate) fn run_command_timeout(
                 if std::time::Instant::now() >= deadline {
                     eprintln!("[easydu] command timed out after {timeout:?}: {program} {args:?}");
                     let _ = child.kill();
-                    break child.wait().ok()?;
+                    let _ = child.wait();
+                    return None;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -214,14 +218,13 @@ pub fn get_frontlight() -> Option<u8> {
 
 #[cfg(target_os = "linux")]
 pub fn set_frontlight(level: u8) {
-    set_frontlight_logged(level, "unspecified");
+    set_frontlight_logged(level, None, "unspecified");
 }
 
 #[cfg(target_os = "linux")]
-pub fn set_frontlight_logged(level: u8, reason: &str) {
+pub fn set_frontlight_logged(level: u8, prev: Option<u8>, reason: &str) {
     let clamped = level.clamp(FRONTLIGHT_MIN, FRONTLIGHT_MAX);
-    let old = get_frontlight();
-    eprintln!("[easydu] set_frontlight: {old:?} -> {clamped} (reason={reason})");
+    eprintln!("[easydu] set_frontlight: {prev:?} -> {clamped} (reason={reason})");
     let _ = run_command_timeout(
         "lipc-set-prop",
         &["com.lab126.powerd", "flIntensity", &clamped.to_string()],
@@ -235,7 +238,7 @@ pub fn set_frontlight(_level: u8) {}
 
 #[cfg(not(target_os = "linux"))]
 #[allow(dead_code)]
-pub fn set_frontlight_logged(_level: u8, _reason: &str) {}
+pub fn set_frontlight_logged(_level: u8, _prev: Option<u8>, _reason: &str) {}
 
 #[cfg(target_os = "linux")]
 pub fn read_battery_percent() -> Option<u8> {
@@ -456,29 +459,40 @@ pub fn has_network_route() -> bool {
 
 #[cfg(unix)]
 pub fn local_ipv4() -> Option<std::net::Ipv4Addr> {
+    use std::ffi::CStr;
     use std::ptr;
     let mut head: *mut libc::ifaddrs = ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
         return None;
     }
     let mut current = head;
-    let mut found = None;
+    let mut fallback = None;
+    let mut wlan0_ip = None;
+    let required_flags = libc::IFF_UP | libc::IFF_RUNNING;
     while !current.is_null() {
         let entry = unsafe { &*current };
-        if !entry.ifa_addr.is_null()
+        if (entry.ifa_flags as i32 & required_flags) == required_flags
+            && !entry.ifa_addr.is_null()
             && unsafe { (*entry.ifa_addr).sa_family as i32 } == libc::AF_INET
         {
             let addr = unsafe { &*(entry.ifa_addr as *const libc::sockaddr_in) };
             let ip = std::net::Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
             if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
-                found = Some(ip);
-                break;
+                let is_wlan0 = !entry.ifa_name.is_null()
+                    && unsafe { CStr::from_ptr(entry.ifa_name) }.to_bytes() == b"wlan0";
+                if is_wlan0 {
+                    wlan0_ip = Some(ip);
+                    break;
+                }
+                if fallback.is_none() {
+                    fallback = Some(ip);
+                }
             }
         }
         current = entry.ifa_next;
     }
     unsafe { libc::freeifaddrs(head) };
-    found
+    wlan0_ip.or(fallback)
 }
 
 #[cfg(not(unix))]
@@ -571,9 +585,7 @@ mod tests {
     #[test]
     fn command_timeout_kills_hung_child() {
         let start = std::time::Instant::now();
-        let out = run_command_timeout("sleep", &["5"], Duration::from_millis(150))
-            .expect("output with killed status");
-        assert!(!out.status.success());
+        assert!(run_command_timeout("sleep", &["5"], Duration::from_millis(150)).is_none());
         assert!(start.elapsed() < Duration::from_secs(2));
         let out = run_command_timeout("printf", &["hi"], Duration::from_secs(2)).unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "hi");

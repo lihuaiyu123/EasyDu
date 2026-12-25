@@ -55,7 +55,7 @@ const SHELL_DRAIN_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SshSettings {
-    #[serde(default)]
+    #[serde(skip)]
     pub allow_passwordless: bool,
     #[serde(default)]
     password_salt: Vec<u8>,
@@ -379,11 +379,9 @@ impl SshService {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        if self.firewall_rule_added {
-            match remove_firewall_rule() {
-                Ok(()) => self.firewall_rule_added = false,
-                Err(error) => eprintln!("[easydu] failed to remove its SSH firewall rule: {error}"),
-            }
+        match remove_firewall_rule() {
+            Ok(()) => self.firewall_rule_added = false,
+            Err(error) => eprintln!("[easydu] failed to remove its SSH firewall rule: {error}"),
         }
     }
 }
@@ -689,21 +687,27 @@ impl russh::server::Handler for EasyDuSshSession {
             shell
                 .arg("-c")
                 .arg(command)
-                .stdin(Stdio::null())
+                .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
             match shell.spawn() {
                 Ok(mut child) => {
-                    let (Some(mut stdout), Some(mut stderr)) =
-                        (child.stdout.take(), child.stderr.take())
-                    else {
+                    let (Some(mut child_stdin), Some(mut stdout), Some(mut stderr)) = (
+                        child.stdin.take(),
+                        child.stdout.take(),
+                        child.stderr.take(),
+                    ) else {
                         let _ = handle.exit_status_request(id, 127).await;
                         let _ = handle.eof(id).await;
                         let _ = handle.close(id).await;
-                        drop(channel);
                         return;
                     };
+                    let (mut reader, _writer) = tokio::io::split(channel.into_stream());
+                    let input_task = tokio::spawn(async move {
+                        let _ = tokio::io::copy(&mut reader, &mut child_stdin).await;
+                        drop(child_stdin);
+                    });
                     let mut out_buf = [0u8; 8192];
                     let mut err_buf = [0u8; 8192];
                     let mut stdout_open = true;
@@ -748,6 +752,7 @@ impl russh::server::Handler for EasyDuSshSession {
                             }
                         }
                     };
+                    input_task.abort();
                     let _ = handle.exit_status_request(id, code).await;
                 }
                 Err(error) => {
@@ -759,7 +764,6 @@ impl russh::server::Handler for EasyDuSshSession {
             }
             let _ = handle.eof(id).await;
             let _ = handle.close(id).await;
-            drop(channel);
         });
         Ok(())
     }
@@ -1211,5 +1215,26 @@ impl russh_sftp::server::Handler for RootSftp {
         .await
         .map_err(Self::io_error)?;
         Ok(Self::status(id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allow_passwordless_is_never_persisted() {
+        let cfg = SshSettings {
+            allow_passwordless: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(!json.contains("allow_passwordless"));
+        let roundtrip: SshSettings = serde_json::from_str(&json).unwrap();
+        assert!(!roundtrip.allow_passwordless);
+
+        let from_disk: SshSettings =
+            serde_json::from_str(r#"{"allow_passwordless": true}"#).unwrap();
+        assert!(!from_disk.allow_passwordless);
     }
 }

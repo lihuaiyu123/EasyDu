@@ -17,6 +17,7 @@ pub enum RefreshMode {
     /// menus. Do not use for menu transitions; GC16 partial is
     /// the any-to-any no-flash mode. Kept only for possible
     /// white-background text updates.
+    #[allow(dead_code)]
     Gl16Partial,
     /// DU waveform: fast 1-bit (black/white only) partial update.
     /// Kept from the user-local refresh-mode set for slider-style

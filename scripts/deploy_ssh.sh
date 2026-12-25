@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 
-KINDLE_HOST="${KINDLE_HOST:-192.168.0.101}"
-KINDLE_PORT="${KINDLE_PORT:-2222}"
+KINDLE_HOST="${KINDLE_HOST:-192.168.0.102}"
+KINDLE_PORT="${KINDLE_PORT:-2223}"
 BIN_PATH="target/armv7-unknown-linux-musleabi/release/easydu"
 PKG_TAR="/tmp/easydu_pkg.tar"
 STAGE_DIR="/tmp/easydu_stage"
@@ -31,7 +31,7 @@ COPYFILE_DISABLE=1 tar -cf "${PKG_TAR}" -C "${STAGE_DIR}" easydu documents exten
 echo "Uploading package to Kindle (${KINDLE_HOST}:${KINDLE_PORT})..."
 expect -c "
 set timeout 45
-spawn scp -O -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -o PubkeyAuthentication=no -P ${KINDLE_PORT} ${PKG_TAR} root@${KINDLE_HOST}:${PKG_TAR}
+spawn scp -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -o PubkeyAuthentication=no -P ${KINDLE_PORT} ${PKG_TAR} root@${KINDLE_HOST}:${PKG_TAR}
 expect {
     \"password:\" { send \"\r\"; exp_continue }
     timeout { puts stderr \"ERROR: scp expect timed out\"; exit 124 }

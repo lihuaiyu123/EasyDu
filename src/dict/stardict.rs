@@ -183,6 +183,7 @@ impl StarDict {
         }
     }
 
+    #[cfg(test)]
     pub fn open_eager(info: StarDictInfo) -> Result<Self, String> {
         let mut dict = Self::lazy(info);
         dict.ensure_idx_loaded()?;
