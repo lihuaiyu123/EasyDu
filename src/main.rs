@@ -236,7 +236,12 @@ fn run() -> Result<(), String> {
                         }
                         app.render(&mut canvas, &fonts);
                         if draw_failed(
-                            fb.draw_y8(&canvas.pixels, width, height, true),
+                            fb.draw_y8_mode(
+                                &canvas.pixels,
+                                width,
+                                height,
+                                RefreshMode::Gc16Partial,
+                            ),
                             &mut consecutive_draw_errors,
                         ) {
                             return Err("framebuffer draw failed repeatedly".into());
@@ -379,7 +384,7 @@ fn run() -> Result<(), String> {
                     app.finish_ai_request(req.cache_key, resp);
                     app.render(&mut canvas, &fonts);
                     if draw_failed(
-                        fb.draw_y8(&canvas.pixels, width, height, true),
+                        fb.draw_y8(&canvas.pixels, width, height, false),
                         &mut consecutive_draw_errors,
                     ) {
                         return Err("framebuffer draw failed repeatedly".into());

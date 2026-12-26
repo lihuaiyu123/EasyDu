@@ -1578,7 +1578,9 @@ impl App {
             self.ensure_book_page_counts(fonts);
         }
         self.record_current_progress();
-        UpdateResult::Redraw { flashing: true }
+        UpdateResult::RedrawMode {
+            mode: RefreshMode::Gc16Partial,
+        }
     }
 
     fn layout_paragraphs(&self, paragraphs: &[Paragraph], fonts: Option<&FontSet>) -> Vec<Page> {
@@ -1814,20 +1816,10 @@ impl App {
         }
 
         match event {
-            // A slow tap arrives as LongPress: in the top-middle
-            // menu zone it opens the menu first (same as Tap)
-            // instead of starting a selection; elsewhere LongPress
-            // still starts text selection / word lookup.
-            InputEvent::LongPress { x, y } => {
-                if self.is_reader_menu_tap(x, y) {
-                    if let Screen::Reader(ref mut s) = self.screen {
-                        s.menu_state = ReaderMenuState::TopBar;
-                    }
-                    UpdateResult::Redraw { flashing: true }
-                } else {
-                    self.handle_start_selection(x, y, fonts)
-                }
-            }
+            // LongPress anywhere (including top lines of text) starts
+            // word lookup / sentence selection. Only Tap on the top
+            // strip opens the dropdown menu.
+            InputEvent::LongPress { x, y } => self.handle_start_selection(x, y, fonts),
             InputEvent::HoldMove { .. }
             | InputEvent::HoldEnd { .. }
             | InputEvent::VerticalDrag { .. }
@@ -2132,13 +2124,13 @@ impl App {
                     if let Screen::Reader(ref mut s) = self.screen {
                         s.selection = None;
                     }
-                    UpdateResult::Redraw { flashing: true }
+                    UpdateResult::Redraw { flashing: false }
                 }
                 InputEvent::KeyPrevPage | InputEvent::KeyNextPage => {
                     if let Screen::Reader(ref mut s) = self.screen {
                         s.selection = None;
                     }
-                    UpdateResult::Redraw { flashing: true }
+                    UpdateResult::Redraw { flashing: false }
                 }
                 _ => UpdateResult::None,
             },
@@ -2242,7 +2234,7 @@ impl App {
                             if let Screen::Reader(ref mut s) = self.screen {
                                 s.selection = None;
                             }
-                            return UpdateResult::Redraw { flashing: true };
+                            return UpdateResult::Redraw { flashing: false };
                         }
                         let footer_y = rect.y + rect.h - CARD_FOOTER_H;
                         if y >= footer_y {
@@ -2252,7 +2244,7 @@ impl App {
                                 if let Screen::Reader(ref mut s) = self.screen {
                                     s.selection = None;
                                 }
-                                return UpdateResult::Redraw { flashing: true };
+                                return UpdateResult::Redraw { flashing: false };
                             }
                             if x >= left_x0 && x <= left_x1 {
                                 let other = match kind {
@@ -2481,7 +2473,7 @@ impl App {
                     if let Screen::Reader(ref mut s) = self.screen {
                         s.word_card = None;
                     }
-                    return UpdateResult::Redraw { flashing: true };
+                    return UpdateResult::Redraw { flashing: false };
                 }
 
                 // Top-right [ × ] close button
@@ -2489,7 +2481,7 @@ impl App {
                     if let Screen::Reader(ref mut s) = self.screen {
                         s.word_card = None;
                     }
-                    return UpdateResult::Redraw { flashing: true };
+                    return UpdateResult::Redraw { flashing: false };
                 }
 
                 // Footer buttons
@@ -2500,7 +2492,7 @@ impl App {
                         if let Screen::Reader(ref mut s) = self.screen {
                             s.word_card = None;
                         }
-                        return UpdateResult::Redraw { flashing: true };
+                        return UpdateResult::Redraw { flashing: false };
                     }
 
                     if x >= left_x0 && x <= left_x1 {
@@ -2534,7 +2526,7 @@ impl App {
                                     c.drag_state = None;
                                 }
                             }
-                            return UpdateResult::Redraw { flashing: true };
+                            return UpdateResult::Redraw { flashing: false };
                         }
                     }
                     return UpdateResult::None;
@@ -3006,7 +2998,9 @@ impl App {
                         self.sort_books();
                         self.screen = Screen::Library { page_idx: 0 };
                         self.turns_since_full_refresh = 0;
-                        return UpdateResult::Redraw { flashing: true };
+                        return UpdateResult::RedrawMode {
+                            mode: RefreshMode::Gc16Partial,
+                        };
                     }
                     ReaderMenuState::Settings => {
                         if let Screen::Reader(ref mut sess) = self.screen {
@@ -3413,7 +3407,9 @@ impl App {
                     }
                     self.record_current_progress();
                     self.turns_since_full_refresh = 0;
-                    return UpdateResult::Redraw { flashing: true };
+                    return UpdateResult::RedrawMode {
+                        mode: RefreshMode::Gc16Partial,
+                    };
                 }
                 let loaded = match self.screen {
                     Screen::Reader(ref s) => s.book.load_chapter(ch_idx),
@@ -3435,7 +3431,9 @@ impl App {
                     self.error_banner = None;
                     self.record_current_progress();
                     self.turns_since_full_refresh = 0;
-                    UpdateResult::Redraw { flashing: true }
+                    UpdateResult::RedrawMode {
+                        mode: RefreshMode::Gc16Partial,
+                    }
                 } else {
                     self.error_banner = Some("章节读取失败，无法跳转".to_string());
                     UpdateResult::Redraw { flashing: false }
@@ -3509,8 +3507,13 @@ impl App {
                         s.page_idx = last;
                     }
                     self.record_current_progress();
-                    let flashing = self.next_turn_flashing();
-                    UpdateResult::Redraw { flashing }
+                    if self.next_turn_flashing() {
+                        UpdateResult::RedrawMode {
+                            mode: RefreshMode::Gc16Partial,
+                        }
+                    } else {
+                        UpdateResult::Redraw { flashing: false }
+                    }
                 }
                 Err(err) => {
                     eprintln!("[easydu] prev chapter load failed: {err}");
@@ -3521,8 +3524,13 @@ impl App {
         } else {
             self.error_banner = None;
             self.record_current_progress();
-            let flashing = self.next_turn_flashing();
-            UpdateResult::Redraw { flashing }
+            if self.next_turn_flashing() {
+                UpdateResult::RedrawMode {
+                    mode: RefreshMode::Gc16Partial,
+                }
+            } else {
+                UpdateResult::Redraw { flashing: false }
+            }
         }
     }
 
@@ -3557,8 +3565,13 @@ impl App {
                     }
                     self.error_banner = None;
                     self.record_current_progress();
-                    let flashing = self.next_turn_flashing();
-                    UpdateResult::Redraw { flashing }
+                    if self.next_turn_flashing() {
+                        UpdateResult::RedrawMode {
+                            mode: RefreshMode::Gc16Partial,
+                        }
+                    } else {
+                        UpdateResult::Redraw { flashing: false }
+                    }
                 }
                 Err(err) => {
                     eprintln!("[easydu] next chapter load failed: {err}");
@@ -3568,8 +3581,13 @@ impl App {
             }
         } else {
             self.record_current_progress();
-            let flashing = self.next_turn_flashing();
-            UpdateResult::Redraw { flashing }
+            if self.next_turn_flashing() {
+                UpdateResult::RedrawMode {
+                    mode: RefreshMode::Gc16Partial,
+                }
+            } else {
+                UpdateResult::Redraw { flashing: false }
+            }
         }
     }
 
@@ -6448,7 +6466,7 @@ mod tests {
         app.handle_event(InputEvent::Tap { x: 632, y: 60 }, None);
         assert_eq!(
             app.handle_event(InputEvent::Tap { x: 160, y: 60 }, None),
-            UpdateResult::Redraw { flashing: true }
+            gc16_full()
         );
         assert!(matches!(app.screen, Screen::Library { page_idx: 0 }));
     }
@@ -6647,7 +6665,7 @@ mod tests {
         // Tap outside closes card
         assert_eq!(
             app.handle_event(InputEvent::Tap { x: 10, y: 10 }, None),
-            UpdateResult::Redraw { flashing: true }
+            UpdateResult::Redraw { flashing: false }
         );
         if let Screen::Reader(ref s) = app.screen {
             assert!(s.word_card.is_none());
@@ -6858,7 +6876,7 @@ mod tests {
                 },
                 None
             ),
-            UpdateResult::Redraw { flashing: true }
+            UpdateResult::Redraw { flashing: false }
         );
         if let Screen::Reader(ref s) = app.screen {
             assert!(s.selection.is_none());
@@ -6879,7 +6897,7 @@ mod tests {
         );
         assert_eq!(
             app.handle_event(InputEvent::Tap { x: 50, y: 1500 }, None),
-            UpdateResult::Redraw { flashing: true }
+            UpdateResult::Redraw { flashing: false }
         );
         if let Screen::Reader(ref s) = app.screen {
             assert!(s.selection.is_none());
@@ -7080,7 +7098,7 @@ mod tests {
                 },
                 None
             ),
-            UpdateResult::Redraw { flashing: true }
+            gc16_full()
         );
         if let Screen::Reader(ref s) = app.screen {
             assert_eq!(s.menu_state, ReaderMenuState::Closed);
@@ -7761,12 +7779,12 @@ mod tests {
             "closing the menu: full-screen GC16 partial"
         );
 
-        // Reader: LongPress top-middle opens menu; brightness
+        // Reader: Tap top strip opens menu; brightness
         // at the limit and dead-zone taps redraw nothing.
         let mut app = mock_app(Vec::new());
         app.screen = Screen::Reader(mock_session());
         assert_eq!(
-            app.handle_event(InputEvent::LongPress { x: 632, y: 60 }, None),
+            app.handle_event(InputEvent::Tap { x: 632, y: 60 }, None),
             gc16_full()
         );
         app.set_active_brightness(brightness_level_for_step(20));
@@ -8332,5 +8350,81 @@ mod tests {
         } else {
             panic!("expected Reader screen");
         }
+    }
+
+    #[test]
+    fn reader_top_longpress_does_not_open_menu_and_card_close_avoids_flash() {
+        let mut app = mock_app(Vec::new());
+        app.screen = Screen::Reader(mock_session());
+
+        // LongPress at the top line (y < TOP_BAR_H) must NOT open the menu.
+        app.handle_event(InputEvent::LongPress { x: 400, y: 70 }, None);
+        assert!(matches!(
+            app.screen,
+            Screen::Reader(ReaderSession {
+                menu_state: ReaderMenuState::Closed,
+                selection: Some(_),
+                ..
+            })
+        ));
+
+        // Tap at the same top strip (when not selecting) still opens the dropdown menu.
+        let mut app = mock_app(Vec::new());
+        app.screen = Screen::Reader(mock_session());
+        assert_eq!(
+            app.handle_event(InputEvent::Tap { x: 400, y: 70 }, None),
+            gc16_full()
+        );
+        assert!(matches!(
+            app.screen,
+            Screen::Reader(ReaderSession {
+                menu_state: ReaderMenuState::TopBar,
+                ..
+            })
+        ));
+
+        // Closing the word card uses non-flashing Gc16Partial.
+        let mut app = mock_app(Vec::new());
+        let mut sess = mock_session();
+        sess.word_card = Some(WordCard {
+            hit: WordHit {
+                word: "hello".to_string(),
+                line_y: 200,
+                line_height: 58,
+                x0: 100,
+                x1: 200,
+                sentence: "hello world".to_string(),
+                excerpt_before: String::new(),
+                excerpt_after: "world".to_string(),
+            },
+            dict: LookupResult {
+                query: "hello".to_string(),
+                headword: "hello".to_string(),
+                source_name: String::new(),
+                relation_label: None,
+                root_word: None,
+                root_pos: None,
+                root_lines: Vec::new(),
+                phonetic: None,
+                lines: Vec::new(),
+                found: false,
+            },
+            mode: CardMode::LocalDict,
+            local_scroll: 0,
+            local_max_scroll: 0,
+            ai_text: None,
+            ai_error: None,
+            ai_cached: false,
+            ai_scroll: 0,
+            ai_max_scroll: 0,
+            ai_body_top: 0,
+            ai_body_h: 0,
+            drag_state: None,
+        });
+        app.screen = Screen::Reader(sess);
+        assert_eq!(
+            app.handle_event(InputEvent::Tap { x: 10, y: 10 }, None),
+            UpdateResult::Redraw { flashing: false }
+        );
     }
 }
