@@ -5739,7 +5739,6 @@ pub fn find_location_path(name: &str) -> Option<(usize, usize)> {
     None
 }
 
-#[allow(dead_code)]
 pub fn find_location_path_near(name: &str, lat: f64, lon: f64) -> Option<(usize, usize)> {
     let mut best: Option<((usize, usize), f64)> = None;
     for (pi, p) in PROVINCES.iter().enumerate() {

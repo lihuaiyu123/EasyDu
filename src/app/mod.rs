@@ -27,7 +27,7 @@ const COLOR_DARK: u8 = 44;
 const COLOR_GRAY: u8 = 115;
 const COLOR_LIGHT_GRAY: u8 = 205;
 const COLOR_SOFT_BG: u8 = 238;
-const COLOR_WORD_HL: u8 = 228;
+const COLOR_WORD_HL: u8 = 218;
 
 const TOP_BAR_H: i32 = 128;
 const LIB_FOOTER_H: i32 = 96;
@@ -377,6 +377,7 @@ struct SshPasswordEntry {
 }
 
 pub struct AiRequest {
+    pub request_id: u64,
     pub kind: AiRequestKind,
     pub cache_key: String,
     pub word: String,
@@ -414,7 +415,11 @@ pub struct App {
     page_cache_path: Option<PathBuf>,
     turns_since_full_refresh: u32,
     pub screensaver_city: String,
+    pub screensaver_lat: f64,
+    pub screensaver_lon: f64,
     pending_screensaver_city: Option<(String, f64, f64)>,
+    next_ai_request_id: u64,
+    active_ai_request_id: Option<u64>,
     pub ssh_settings: SshSettings,
     pub ssh_enabled_requested: bool,
     pub ssh_running: bool,
@@ -518,7 +523,11 @@ impl App {
             page_cache_path,
             turns_since_full_refresh: 0,
             screensaver_city: "蔚县".to_string(),
+            screensaver_lat: 39.84,
+            screensaver_lon: 114.57,
             pending_screensaver_city: None,
+            next_ai_request_id: 1,
+            active_ai_request_id: None,
             ssh_settings: SshSettings::load(),
             ssh_enabled_requested: false,
             ssh_running: false,
@@ -744,21 +753,48 @@ impl App {
         Some((cur.min(total), total))
     }
 
-    pub fn pending_ai_request(&self) -> Option<AiRequest> {
+    pub fn cancel_active_ai_request(&mut self) {
+        self.active_ai_request_id = None;
+    }
+
+    pub fn pending_ai_request(&mut self) -> Option<AiRequest> {
         let Screen::Reader(ref s) = self.screen else {
             return None;
+        };
+        let mut build = |kind: AiRequestKind,
+                         cache_key: String,
+                         word: String,
+                         title: String,
+                         author: String,
+                         context: String| {
+            let request_id = self.next_ai_request_id;
+            self.next_ai_request_id = self.next_ai_request_id.wrapping_add(1).max(1);
+            self.active_ai_request_id = Some(request_id);
+            AiRequest {
+                request_id,
+                kind,
+                cache_key,
+                word,
+                title,
+                author,
+                context,
+            }
         };
         if let Some(ref card) = s.word_card {
             if card.mode == CardMode::AiLoading {
                 let cache_key = AiCache::make_key(&s.book.key, &card.hit.word, &card.hit.sentence);
-                return Some(AiRequest {
-                    kind: AiRequestKind::WordExplain,
+                let word = card.hit.word.clone();
+                let title = s.book.title.clone();
+                let author = s.book.author.clone();
+                let context = card.hit.sentence.clone();
+                return Some(build(
+                    AiRequestKind::WordExplain,
                     cache_key,
-                    word: card.hit.word.clone(),
-                    title: s.book.title.clone(),
-                    author: s.book.author.clone(),
-                    context: card.hit.sentence.clone(),
-                });
+                    word,
+                    title,
+                    author,
+                    context,
+                ));
             }
         }
         if let Some(ref sel) = s.selection {
@@ -772,20 +808,22 @@ impl App {
                     }
                 };
                 let cache_key = AiCache::make_key(&s.book.key, tag, &sel.selected_text);
-                return Some(AiRequest {
-                    kind: req_kind,
-                    cache_key,
-                    word: sel.selected_text.clone(),
-                    title: s.book.title.clone(),
-                    author: s.book.author.clone(),
-                    context: sel.context.clone(),
-                });
+                let word = sel.selected_text.clone();
+                let title = s.book.title.clone();
+                let author = s.book.author.clone();
+                let context = sel.context.clone();
+                return Some(build(req_kind, cache_key, word, title, author, context));
             }
         }
         None
     }
 
-    pub fn finish_ai_request(&mut self, cache_key: String, result: Result<String, String>) {
+    pub fn finish_ai_request(
+        &mut self,
+        request_id: u64,
+        cache_key: String,
+        result: Result<String, String>,
+    ) -> bool {
         if let Ok(ref text) = result {
             self.ai_cache.insert(cache_key, text.clone());
             if let Some(ref path) = self.ai_cache_path {
@@ -794,6 +832,10 @@ impl App {
                 }
             }
         }
+        if self.active_ai_request_id != Some(request_id) {
+            return false;
+        }
+        self.active_ai_request_id = None;
         if let Screen::Reader(ref mut s) = self.screen {
             if let Some(ref mut card) = s.word_card {
                 if card.mode == CardMode::AiLoading {
@@ -812,7 +854,7 @@ impl App {
                             card.ai_error = Some(err);
                         }
                     }
-                    return;
+                    return true;
                 }
             }
             if let Some(ref mut sel) = s.selection {
@@ -849,9 +891,11 @@ impl App {
                             }
                         }
                     }
+                    return true;
                 }
             }
         }
+        false
     }
 
     pub fn handle_event(&mut self, event: InputEvent, fonts: Option<&FontSet>) -> UpdateResult {
@@ -884,7 +928,7 @@ impl App {
             Screen::Reader(ref sess) => match sess.menu_state {
                 ReaderMenuState::Closed => 0,
                 ReaderMenuState::TopBar => TOP_BAR_H + 6 * OVERLAY_ROW_H,
-                ReaderMenuState::Settings => TOP_BAR_H + 560,
+                ReaderMenuState::Settings => TOP_BAR_H + 560 + OVERLAY_ROW_H,
                 ReaderMenuState::DisplaySettings => TOP_BAR_H + 640,
                 ReaderMenuState::Toc { .. } => TOP_BAR_H + self.toc_panel_height(),
                 ReaderMenuState::CityPicker { .. } => TOP_BAR_H + CITY_PICKER_H,
@@ -1520,6 +1564,8 @@ impl App {
                             if city.counties.len() == 1 {
                                 let k = &city.counties[0];
                                 self.screensaver_city = k.name.to_string();
+                                self.screensaver_lat = k.lat;
+                                self.screensaver_lon = k.lon;
                                 self.pending_screensaver_city =
                                     Some((k.name.to_string(), k.lat, k.lon));
                                 self.library_menu = parent;
@@ -1541,6 +1587,8 @@ impl App {
                             .and_then(|ct| ct.counties.get(idx))
                         {
                             self.screensaver_city = county.name.to_string();
+                            self.screensaver_lat = county.lat;
+                            self.screensaver_lon = county.lon;
                             self.pending_screensaver_city =
                                 Some((county.name.to_string(), county.lat, county.lon));
                             self.library_menu = parent;
@@ -1665,8 +1713,15 @@ impl App {
         self.state.sleep_timeout_mins
     }
 
+    #[allow(dead_code)]
     pub fn set_screensaver_city_label(&mut self, city: impl Into<String>) {
         self.screensaver_city = city.into();
+    }
+
+    pub fn set_screensaver_location(&mut self, city: impl Into<String>, lat: f64, lon: f64) {
+        self.screensaver_city = city.into();
+        self.screensaver_lat = lat;
+        self.screensaver_lon = lon;
     }
 
     pub fn take_pending_screensaver_city(&mut self) -> Option<(String, f64, f64)> {
@@ -1858,8 +1913,22 @@ impl App {
             | InputEvent::HoldEnd { .. }
             | InputEvent::VerticalDrag { .. }
             | InputEvent::VerticalDragEnd => UpdateResult::None,
-            InputEvent::KeyPrevPage | InputEvent::SwipeRight => self.reader_prev_page(fonts),
-            InputEvent::KeyNextPage | InputEvent::SwipeLeft => self.reader_next_page(fonts),
+            InputEvent::KeyPrevPage => {
+                if self.state.swap_page_keys {
+                    self.reader_next_page(fonts)
+                } else {
+                    self.reader_prev_page(fonts)
+                }
+            }
+            InputEvent::KeyNextPage => {
+                if self.state.swap_page_keys {
+                    self.reader_prev_page(fonts)
+                } else {
+                    self.reader_next_page(fonts)
+                }
+            }
+            InputEvent::SwipeRight => self.reader_prev_page(fonts),
+            InputEvent::SwipeLeft => self.reader_next_page(fonts),
             InputEvent::SwipeUp | InputEvent::SwipeDown => UpdateResult::None,
             InputEvent::Tap { x, y } => {
                 if y >= self.height - READER_FOOTER_H && x >= self.width / 2 {
@@ -1923,7 +1992,7 @@ impl App {
         UpdateResult::RedrawRegion {
             top_y: band.0,
             height: band.1,
-            mode: RefreshMode::Auto,
+            mode: RefreshMode::Gc16Partial,
         }
     }
 
@@ -2208,7 +2277,32 @@ impl App {
                 }
                 _ => UpdateResult::None,
             },
-            SelectionPhase::Loading(_) => UpdateResult::None,
+            SelectionPhase::Loading(_) => match event {
+                InputEvent::KeyPrevPage => {
+                    self.cancel_active_ai_request();
+                    if let Screen::Reader(ref mut s) = self.screen {
+                        s.selection = None;
+                    }
+                    UpdateResult::Redraw { flashing: false }
+                }
+                InputEvent::Tap { x, y } | InputEvent::LongPress { x, y } => {
+                    let rect = self.full_card_rect();
+                    let footer_y = rect.y + rect.h - CARD_FOOTER_H;
+                    let (_, _, close_x0, close_x1) = card_footer_button_bounds(&rect);
+                    let close_hit = !rect.contains(x, y)
+                        || (y < rect.y + 112 && x >= rect.x + rect.w - 130)
+                        || (y >= footer_y && x >= close_x0 && x <= close_x1);
+                    if close_hit {
+                        self.cancel_active_ai_request();
+                        if let Screen::Reader(ref mut s) = self.screen {
+                            s.selection = None;
+                        }
+                        return UpdateResult::Redraw { flashing: false };
+                    }
+                    UpdateResult::None
+                }
+                _ => UpdateResult::None,
+            },
             SelectionPhase::ResultCard(kind) => {
                 let rect = self.full_card_rect();
                 let body_bottom = rect.y + rect.h - CARD_FOOTER_H - 16;
@@ -2391,7 +2485,9 @@ impl App {
                 drag_state: None,
             });
         }
-        UpdateResult::Redraw { flashing: false }
+        UpdateResult::RedrawMode {
+            mode: RefreshMode::Gc16Partial,
+        }
     }
 
     fn handle_word_card(&mut self, event: InputEvent) -> UpdateResult {
@@ -2458,6 +2554,13 @@ impl App {
                 UpdateResult::None
             }
             InputEvent::SwipeDown | InputEvent::KeyPrevPage => {
+                if mode == CardMode::AiLoading && matches!(event, InputEvent::KeyPrevPage) {
+                    self.cancel_active_ai_request();
+                    if let Screen::Reader(ref mut s) = self.screen {
+                        s.word_card = None;
+                    }
+                    return UpdateResult::Redraw { flashing: false };
+                }
                 if let Screen::Reader(ref mut s) = self.screen {
                     if let Some(ref mut c) = s.word_card {
                         match c.mode {
@@ -2544,6 +2647,7 @@ impl App {
             InputEvent::Tap { x, y } | InputEvent::LongPress { x, y } => {
                 // Tap outside card closes it
                 if !rect.contains(x, y) {
+                    self.cancel_active_ai_request();
                     if let Screen::Reader(ref mut s) = self.screen {
                         s.word_card = None;
                     }
@@ -2552,6 +2656,7 @@ impl App {
 
                 // Top-right [ × ] close button
                 if y < rect.y + 112 && x >= rect.x + rect.w - 130 {
+                    self.cancel_active_ai_request();
                     if let Screen::Reader(ref mut s) = self.screen {
                         s.word_card = None;
                     }
@@ -2563,6 +2668,7 @@ impl App {
                 if y >= footer_y {
                     let (left_x0, left_x1, close_x0, close_x1) = card_footer_button_bounds(&rect);
                     if x >= close_x0 && x <= close_x1 {
+                        self.cancel_active_ai_request();
                         if let Screen::Reader(ref mut s) = self.screen {
                             s.word_card = None;
                         }
@@ -3066,6 +3172,7 @@ impl App {
                 };
                 match state {
                     ReaderMenuState::Closed | ReaderMenuState::TopBar => {
+                        self.cancel_active_ai_request();
                         self.record_current_progress();
                         self.sort_books();
                         self.screen = Screen::Library { page_idx: 0 };
@@ -3204,7 +3311,7 @@ impl App {
         y: i32,
         fonts: Option<&FontSet>,
     ) -> UpdateResult {
-        if y < TOP_BAR_H + 24 || y > TOP_BAR_H + 540 {
+        if y < TOP_BAR_H + 24 || y > TOP_BAR_H + 540 + OVERLAY_ROW_H {
             if let Screen::Reader(ref mut s) = self.screen {
                 s.menu_state = ReaderMenuState::TopBar;
             }
@@ -3216,6 +3323,14 @@ impl App {
                 if let Screen::Reader(ref mut s) = self.screen {
                     s.menu_state = ReaderMenuState::DisplaySettings;
                 }
+                return UpdateResult::Redraw { flashing: false };
+            }
+            return UpdateResult::None;
+        }
+        if row == 4 {
+            if x > self.width / 2 {
+                self.state.swap_page_keys = !self.state.swap_page_keys;
+                self.save_state();
                 return UpdateResult::Redraw { flashing: false };
             }
             return UpdateResult::None;
@@ -5374,6 +5489,8 @@ impl App {
                             if city.counties.len() == 1 {
                                 let k = &city.counties[0];
                                 self.screensaver_city = k.name.to_string();
+                                self.screensaver_lat = k.lat;
+                                self.screensaver_lon = k.lon;
                                 self.pending_screensaver_city =
                                     Some((k.name.to_string(), k.lat, k.lon));
                                 if let Screen::Reader(ref mut s) = self.screen {
@@ -5398,6 +5515,8 @@ impl App {
                             .and_then(|ct| ct.counties.get(abs_idx))
                         {
                             self.screensaver_city = county.name.to_string();
+                            self.screensaver_lat = county.lat;
+                            self.screensaver_lon = county.lon;
                             self.pending_screensaver_city =
                                 Some((county.name.to_string(), county.lat, county.lon));
                             if let Screen::Reader(ref mut s) = self.screen {
@@ -5421,7 +5540,7 @@ impl App {
         city_idx: Option<usize>,
         page: usize,
     ) {
-        use crate::screensaver::cities::{find_location_path, PROVINCES};
+        use crate::screensaver::cities::{find_location_path_near, PROVINCES};
 
         let panel_y = TOP_BAR_H;
         canvas.fill_rect(0, panel_y, self.width, CITY_PICKER_H, COLOR_WHITE);
@@ -5523,7 +5642,8 @@ impl App {
             COLOR_LIGHT_GRAY,
         );
 
-        let cur_path = find_location_path(&self.screensaver_city);
+        let cur_path =
+            find_location_path_near(&self.screensaver_city, self.screensaver_lat, self.screensaver_lon);
         let total = match (province_idx, city_idx) {
             (None, _) => PROVINCES.len(),
             (Some(p), None) => PROVINCES.get(p).map(|pr| pr.cities.len()).unwrap_or(0),
@@ -5674,7 +5794,7 @@ impl App {
 
     fn render_reader_settings(&self, canvas: &mut Canvas, fonts: &FontSet) {
         let y = TOP_BAR_H;
-        canvas.fill_rect(0, y, self.width, 560, COLOR_WHITE);
+        canvas.fill_rect(0, y, self.width, 560 + OVERLAY_ROW_H, COLOR_WHITE);
         canvas.draw_text_line_bold(
             fonts,
             MENU_SIDE_MARGIN,
@@ -5692,6 +5812,14 @@ impl App {
             ),
             ("行距", format!("{:.2}", self.state.settings.line_height)),
             ("页边距", format!("{}", self.state.settings.side_margin)),
+            (
+                "翻页键对调",
+                if self.state.swap_page_keys {
+                    "开启".to_string()
+                } else {
+                    "关闭".to_string()
+                },
+            ),
         ];
         for (idx, (label, value)) in rows.iter().enumerate() {
             let ry = y + 104 + idx as i32 * OVERLAY_ROW_H;
@@ -5715,6 +5843,22 @@ impl App {
                     32.0,
                     COLOR_DARK,
                 );
+            } else if idx == 4 {
+                let bw = 180;
+                let bx = self.width - MENU_SIDE_MARGIN - bw;
+                let bg = if self.state.swap_page_keys {
+                    COLOR_BLACK
+                } else {
+                    COLOR_SOFT_BG
+                };
+                let fg = if self.state.swap_page_keys {
+                    COLOR_WHITE
+                } else {
+                    COLOR_BLACK
+                };
+                canvas.fill_rect(bx, btn_y, bw, OVERLAY_BTN_H, bg);
+                canvas.draw_rect_border(bx, btn_y, bw, OVERLAY_BTN_H, 2, COLOR_BLACK);
+                canvas.draw_text_centered(fonts, bx, btn_y, bw, OVERLAY_BTN_H, value, 32.0, fg);
             } else {
                 for (bx, label) in [(minus_x0, "−"), (plus_x0, "+")] {
                     canvas.fill_rect(bx, btn_y, OVERLAY_BTN_W, OVERLAY_BTN_H, COLOR_SOFT_BG);
@@ -8573,6 +8717,102 @@ mod tests {
             assert!(s.selection.is_none(), "dragging state must clear on escape");
         } else {
             panic!("expected Reader screen");
+        }
+    }
+
+    #[test]
+    fn async_ai_cancel_and_stale_response_guard() {
+        let mut app = mock_app(Vec::new());
+        let mut sess = mock_session();
+        let pos = TextPos {
+            page_idx: 0,
+            line_idx: 0,
+            word_idx: 0,
+        };
+        sess.selection = Some(TextSelection {
+            anchor: pos,
+            end: pos,
+            anchor_xy: (100, 100),
+            phase: SelectionPhase::Loading(PassageAiKind::Translate),
+            selected_text: "hello world".to_string(),
+            context: "hello world context".to_string(),
+            scroll_y_px: 0,
+            allow_corner_scroll: false,
+            was_in_corner: false,
+            translate_text: None,
+            translate_error: None,
+            translate_cached: false,
+            explain_text: None,
+            explain_error: None,
+            explain_cached: false,
+            scroll: 0,
+            max_scroll: 0,
+            body_top: 0,
+            body_h: 0,
+            drag_state: None,
+        });
+        app.screen = Screen::Reader(sess);
+        let req = app.pending_ai_request().expect("pending request");
+        assert!(req.request_id > 0);
+
+        // Cancel via KeyPrevPage while loading.
+        let res = app.handle_event(InputEvent::KeyPrevPage, None);
+        assert_eq!(res, UpdateResult::Redraw { flashing: false });
+        if let Screen::Reader(ref s) = app.screen {
+            assert!(s.selection.is_none());
+        } else {
+            panic!("expected Reader screen");
+        }
+
+        // Stale response must NOT reopen UI, but still caches Ok text.
+        let applied = app.finish_ai_request(
+            req.request_id,
+            req.cache_key.clone(),
+            Ok("你好世界".into()),
+        );
+        assert!(!applied, "stale response must not apply to UI");
+        assert_eq!(app.ai_cache.get(&req.cache_key), Some("你好世界"));
+    }
+
+    #[test]
+    fn swap_page_keys_toggles_in_settings_and_swaps_reader_keys_only() {
+        let mut app = mock_app(Vec::new());
+        let mut sess = mock_session();
+        let page0 = sess.pages[0].clone();
+        sess.pages = vec![page0.clone(), page0.clone(), page0];
+        sess.menu_state = ReaderMenuState::Settings;
+        app.screen = Screen::Reader(sess);
+
+        // Toggle row 4 (swap_page_keys) on via right side tap.
+        let row4_y = TOP_BAR_H + 104 + 4 * OVERLAY_ROW_H + 40;
+        let res = app.handle_event(InputEvent::Tap { x: 1100, y: row4_y }, None);
+        assert_eq!(res, UpdateResult::Redraw { flashing: false });
+        assert!(app.state.swap_page_keys);
+
+        // Close settings menu.
+        if let Screen::Reader(ref mut s) = app.screen {
+            s.menu_state = ReaderMenuState::Closed;
+            s.page_idx = 1;
+        }
+
+        // KeyPrevPage advances page when swapped; KeyNextPage goes back.
+        let _ = app.handle_event(InputEvent::KeyPrevPage, None);
+        if let Screen::Reader(ref s) = app.screen {
+            assert_eq!(s.page_idx, 2);
+        }
+        let _ = app.handle_event(InputEvent::KeyNextPage, None);
+        if let Screen::Reader(ref s) = app.screen {
+            assert_eq!(s.page_idx, 1);
+        }
+
+        // Swipes stay natural (SwipeLeft -> next, SwipeRight -> prev).
+        let _ = app.handle_event(InputEvent::SwipeLeft, None);
+        if let Screen::Reader(ref s) = app.screen {
+            assert_eq!(s.page_idx, 2);
+        }
+        let _ = app.handle_event(InputEvent::SwipeRight, None);
+        if let Screen::Reader(ref s) = app.screen {
+            assert_eq!(s.page_idx, 1);
         }
     }
 }

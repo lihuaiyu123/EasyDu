@@ -365,6 +365,10 @@ impl ScreensaverManager {
         &self.config.city
     }
 
+    pub fn current_coords(&self) -> (f64, f64) {
+        (self.config.latitude, self.config.longitude)
+    }
+
     pub fn set_city(&mut self, city: String, latitude: f64, longitude: f64) {
         self.config.city = city;
         self.config.latitude = latitude;

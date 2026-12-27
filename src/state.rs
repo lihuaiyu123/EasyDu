@@ -180,6 +180,8 @@ pub struct AppState {
     #[serde(default)]
     pub night_mode: bool,
     #[serde(default)]
+    pub swap_page_keys: bool,
+    #[serde(default)]
     pub books: HashMap<String, BookProgress>,
 }
 
@@ -194,6 +196,7 @@ impl Default for AppState {
             day_brightness: default_day_brightness(),
             night_brightness: default_night_brightness(),
             night_mode: false,
+            swap_page_keys: false,
             books: HashMap::new(),
         }
     }

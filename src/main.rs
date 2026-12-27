@@ -140,7 +140,8 @@ fn run() -> Result<(), String> {
     );
 
     let mut screensaver = ScreensaverManager::load_default();
-    app.set_screensaver_city_label(screensaver.current_city());
+    let (ss_lat, ss_lon) = screensaver.current_coords();
+    app.set_screensaver_location(screensaver.current_city(), ss_lat, ss_lon);
 
     let power_rx = device::spawn_power_monitor();
     let mut last_weather_check = Instant::now();
@@ -150,6 +151,7 @@ fn run() -> Result<(), String> {
     let mut saved_frontlight: Option<u8> = None;
     let mut sleep_triggered_at: Option<Instant> = None;
     let mut ssh_service: Option<SshService> = None;
+    let mut ai_rx: Option<std::sync::mpsc::Receiver<(u64, String, Result<String, String>)>> = None;
 
     log_stage("app+screensaver-load");
     // Initial bookshelf draw: GC16 partial clears the native UI
@@ -170,7 +172,12 @@ fn run() -> Result<(), String> {
         // M11: a transient input error (e.g. EINTR, a device hiccup) is
         // logged and treated as "no event this round" so power/screensaver
         // handling still runs; only repeated consecutive failures exit.
-        let ev_opt = match input.next_event_timeout(Duration::from_millis(500)) {
+        let poll_timeout = if ai_rx.is_some() {
+            Duration::from_millis(120)
+        } else {
+            Duration::from_millis(500)
+        };
+        let ev_opt = match input.next_event_timeout(poll_timeout) {
             Ok(ev) => {
                 consecutive_input_errors = 0;
                 ev
@@ -192,6 +199,26 @@ fn run() -> Result<(), String> {
             }
         };
         screensaver.poll_background_weather();
+        if let Some(ref rx) = ai_rx {
+            match rx.try_recv() {
+                Ok((req_id, cache_key, resp)) => {
+                    ai_rx = None;
+                    if app.finish_ai_request(req_id, cache_key, resp) && !in_screensaver {
+                        app.render(&mut canvas, &fonts);
+                        if draw_failed(
+                            fb.draw_y8(&canvas.pixels, width, height, false),
+                            &mut consecutive_draw_errors,
+                        ) {
+                            return Err("framebuffer draw failed repeatedly".into());
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    ai_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         // Periodic awake weather check: enables the failure
         // backoff retry (and the daily update if the app was
         // already running before update time). Cheap when not due.
@@ -398,37 +425,35 @@ fn run() -> Result<(), String> {
                 }
 
                 if let Some(req) = app.pending_ai_request() {
-                    let resp = match req.kind {
-                        AiRequestKind::WordExplain => query_deepseek(
-                            &app.ai_config,
-                            &req.word,
-                            &req.title,
-                            &req.author,
-                            &req.context,
-                        ),
-                        AiRequestKind::PassageTranslate => query_deepseek_passage_translate(
-                            &app.ai_config,
-                            &req.word,
-                            &req.title,
-                            &req.author,
-                            &req.context,
-                        ),
-                        AiRequestKind::PassageExplain => query_deepseek_passage_explain(
-                            &app.ai_config,
-                            &req.word,
-                            &req.title,
-                            &req.author,
-                            &req.context,
-                        ),
-                    };
-                    app.finish_ai_request(req.cache_key, resp);
-                    app.render(&mut canvas, &fonts);
-                    if draw_failed(
-                        fb.draw_y8(&canvas.pixels, width, height, false),
-                        &mut consecutive_draw_errors,
-                    ) {
-                        return Err("framebuffer draw failed repeatedly".into());
-                    }
+                    let ai_config = app.ai_config.clone();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    ai_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        let resp = match req.kind {
+                            AiRequestKind::WordExplain => query_deepseek(
+                                &ai_config,
+                                &req.word,
+                                &req.title,
+                                &req.author,
+                                &req.context,
+                            ),
+                            AiRequestKind::PassageTranslate => query_deepseek_passage_translate(
+                                &ai_config,
+                                &req.word,
+                                &req.title,
+                                &req.author,
+                                &req.context,
+                            ),
+                            AiRequestKind::PassageExplain => query_deepseek_passage_explain(
+                                &ai_config,
+                                &req.word,
+                                &req.title,
+                                &req.author,
+                                &req.context,
+                            ),
+                        };
+                        let _ = tx.send((req.request_id, req.cache_key, resp));
+                    });
                 }
             }
             UpdateResult::SetScreensaverCity => {
