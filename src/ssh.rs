@@ -676,12 +676,11 @@ impl russh::server::Handler for EasyDuSshSession {
         // handler (and thus every other channel request on this
         // connection) for the whole SFTP session, and channel_eof
         // could never be processed to reclaim the channel.
-        let handle = session.handle();
+        // `russh_sftp::server::run` spawns internally and returns immediately,
+        // so closing the channel here would tear down SFTP before the client
+        // can send its first request. Closing happens in `channel_eof`.
         tokio::spawn(async move {
             russh_sftp::server::run(channel.into_stream(), RootSftp::default()).await;
-            let _ = handle.exit_status_request(id, 0).await;
-            let _ = handle.eof(id).await;
-            let _ = handle.close(id).await;
         });
         Ok(())
     }
@@ -904,9 +903,12 @@ impl russh::server::Handler for EasyDuSshSession {
     async fn channel_eof(
         &mut self,
         id: ChannelId,
-        _session: &mut Session,
+        session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.sftp_channels.remove(&id);
+        if self.sftp_channels.remove(&id) {
+            session.exit_status_request(id, 0)?;
+            session.close(id)?;
+        }
         Ok(())
     }
 

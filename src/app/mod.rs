@@ -4254,20 +4254,12 @@ impl App {
 
         if let Screen::Reader(ref s) = self.screen {
             if let Some(ref card) = s.word_card {
-                let h = card.hit.line_height;
-                canvas.fill_rect(
-                    card.hit.x0 - 6,
-                    card.hit.line_y - 2,
-                    (card.hit.x1 - card.hit.x0) + 12,
-                    h,
-                    COLOR_WORD_HL,
-                );
                 canvas.fill_rect(
                     card.hit.x0 - 4,
-                    card.hit.line_y + h - 8,
+                    card.hit.line_y - 2,
                     (card.hit.x1 - card.hit.x0) + 8,
-                    4,
-                    COLOR_BLACK,
+                    card.hit.line_height,
+                    COLOR_WORD_HL,
                 );
             }
 

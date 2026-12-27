@@ -52,7 +52,7 @@ cleanup() {
 
 trap cleanup EXIT INT TERM HUP
 
-mkdir -p "${EASYDU_DIR}"
+mkdir -p "${EASYDU_DIR}" "${EASYDU_DIR}/dict" /mnt/us/documents/books
 
 # Rotate log if > 1 MiB to keep storage bounded.
 if [ -f "${LOG_FILE}" ]; then

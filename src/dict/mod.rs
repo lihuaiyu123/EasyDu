@@ -8,7 +8,7 @@ use morph::{
 };
 use stardict::{discover_stardicts, StarDict};
 
-const DICT_ROOTS: &[&str] = &["/mnt/us/easydu/dict", "/mnt/us/koreader/data/dict"];
+const DICT_ROOTS: &[&str] = &["/mnt/us/easydu/dict"];
 
 #[derive(Debug, Clone)]
 pub struct LookupResult {

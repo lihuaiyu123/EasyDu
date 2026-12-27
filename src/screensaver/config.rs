@@ -4,12 +4,8 @@ use std::fs;
 use std::path::Path;
 
 pub const DEFAULT_CONFIG_PATH: &str = "/mnt/us/easydu/screensaver-config.json";
-pub const FALLBACK_KOREADER_CONFIG_PATH: &str =
-    "/mnt/us/koreader/settings/calendarsleep/config.json";
 pub const DEFAULT_STATE_PATH: &str = "/mnt/us/easydu/screensaver-state.json";
 pub const DEFAULT_THOUGHT_LIB_PATH: &str = "/mnt/us/easydu/thoughts.json";
-pub const FALLBACK_THOUGHT_LIB_PATH: &str =
-    "/mnt/us/koreader/plugins/calendarsleep.koplugin/library/phase1.json";
 pub const DEFAULT_THOUGHT_HISTORY_PATH: &str = "/mnt/us/easydu/thought-history.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -192,11 +188,6 @@ impl ScreensaverConfig {
         let primary = Path::new(DEFAULT_CONFIG_PATH);
         if let Some(cfg) = Self::load_from_path(primary) {
             eprintln!("[easydu] loaded screensaver config from {DEFAULT_CONFIG_PATH}");
-            return cfg;
-        }
-        let fallback = Path::new(FALLBACK_KOREADER_CONFIG_PATH);
-        if let Some(cfg) = Self::load_from_path(fallback) {
-            eprintln!("[easydu] loaded screensaver config from {FALLBACK_KOREADER_CONFIG_PATH}");
             return cfg;
         }
         eprintln!("[easydu] using default screensaver config");

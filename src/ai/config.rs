@@ -4,7 +4,6 @@ use std::path::Path;
 
 pub const DEFAULT_CONFIG_PATH: &str = "/mnt/us/easydu/config.json";
 pub const DEFAULT_KEY_PATH: &str = "/mnt/us/easydu/deepseek-api-key.txt";
-pub const FALLBACK_KEY_PATH: &str = "/mnt/us/koreader/settings/deepseek-api-key.txt";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiConfig {
@@ -106,15 +105,13 @@ impl AiConfig {
 
     /// Reads API key from local file ONLY. Never prints, logs, or persists the key.
     pub fn read_api_key(&self) -> Option<String> {
-        let candidates = [self.api_key_file.as_str(), FALLBACK_KEY_PATH];
-        for path in candidates {
-            if let Some(raw) = read_text_limited(Path::new(path), MAX_KEY_FILE_BYTES) {
-                if let Some(line) = raw.lines().map(str::trim).find(|l| !l.is_empty()) {
-                    if line.bytes().all(|b| b.is_ascii_graphic()) {
-                        return Some(line.to_string());
-                    }
-                    eprintln!("[easydu-ai] warning: key file contains invalid characters");
+        let path = Path::new(self.api_key_file.as_str());
+        if let Some(raw) = read_text_limited(path, MAX_KEY_FILE_BYTES) {
+            if let Some(line) = raw.lines().map(str::trim).find(|l| !l.is_empty()) {
+                if line.bytes().all(|b| b.is_ascii_graphic()) {
+                    return Some(line.to_string());
                 }
+                eprintln!("[easydu-ai] warning: key file contains invalid characters");
             }
         }
         None

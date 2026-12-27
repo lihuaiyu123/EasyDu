@@ -10,7 +10,7 @@ use crate::display::fbink::Framebuffer;
 use calendar::{day_at, day_info, next_alarm, update_at};
 use config::{
     ScreensaverConfig, DEFAULT_CONFIG_PATH, DEFAULT_STATE_PATH, DEFAULT_THOUGHT_HISTORY_PATH,
-    DEFAULT_THOUGHT_LIB_PATH, FALLBACK_THOUGHT_LIB_PATH,
+    DEFAULT_THOUGHT_LIB_PATH,
 };
 use render::{render_screensaver, RenderModel};
 use serde::{Deserialize, Serialize};
@@ -154,28 +154,24 @@ fn fallback_thoughts() -> Vec<ThoughtItem> {
     ]
 }
 
-fn load_thought_library(primary: &Path, fallback: &Path) -> Vec<ThoughtItem> {
-    for path in [primary, fallback] {
-        let Ok(raw) = fs::read_to_string(path) else {
-            continue;
-        };
-        if raw.len() > 2 * 1024 * 1024 {
-            continue;
-        }
-        if let Ok(lib) = serde_json::from_str::<ThoughtLibraryFile>(&raw) {
-            let mut seen = HashSet::new();
-            let items: Vec<ThoughtItem> = lib
-                .items
-                .into_iter()
-                .filter(|it| !it.id.is_empty() && !it.zh.is_empty() && seen.insert(it.id.clone()))
-                .collect();
-            if !items.is_empty() {
-                eprintln!(
-                    "[easydu] loaded {} thought(s) from {}",
-                    items.len(),
-                    path.display()
-                );
-                return items;
+fn load_thought_library(path: &Path) -> Vec<ThoughtItem> {
+    if let Ok(raw) = fs::read_to_string(path) {
+        if raw.len() <= 2 * 1024 * 1024 {
+            if let Ok(lib) = serde_json::from_str::<ThoughtLibraryFile>(&raw) {
+                let mut seen = HashSet::new();
+                let items: Vec<ThoughtItem> = lib
+                    .items
+                    .into_iter()
+                    .filter(|it| !it.id.is_empty() && !it.zh.is_empty() && seen.insert(it.id.clone()))
+                    .collect();
+                if !items.is_empty() {
+                    eprintln!(
+                        "[easydu] loaded {} thought(s) from {}",
+                        items.len(),
+                        path.display()
+                    );
+                    return items;
+                }
             }
         }
     }
@@ -221,8 +217,8 @@ pub struct ThoughtDeck {
 }
 
 impl ThoughtDeck {
-    pub fn load(primary_lib: &Path, fallback_lib: &Path, history_path: PathBuf) -> Self {
-        let items = load_thought_library(primary_lib, fallback_lib);
+    pub fn load(lib_path: &Path, history_path: PathBuf) -> Self {
+        let items = load_thought_library(lib_path);
         let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
         let valid: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
         let raw_hist: ThoughtHistory = fs::read_to_string(&history_path)
@@ -346,7 +342,6 @@ impl ScreensaverManager {
             .unwrap_or_default();
         let thoughts = ThoughtDeck::load(
             Path::new(DEFAULT_THOUGHT_LIB_PATH),
-            Path::new(FALLBACK_THOUGHT_LIB_PATH),
             PathBuf::from(DEFAULT_THOUGHT_HISTORY_PATH),
         );
         Self {
@@ -739,7 +734,7 @@ mod tests {
         let hist = tmp.join("history.json");
         let missing = tmp.join("missing.json");
 
-        let mut deck = ThoughtDeck::load(&missing, &missing, hist);
+        let mut deck = ThoughtDeck::load(&missing, hist);
         let t1 = deck.next_thought().id.clone();
         let t2 = deck.next_thought().id.clone();
         let t3 = deck.next_thought().id.clone();
@@ -862,7 +857,7 @@ mod tests {
             config,
             state: ScreensaverState::default(),
             state_path: tmp.join("state.json"),
-            thoughts: ThoughtDeck::load(&tmp.join("missing.json"), &tmp.join("missing2.json"), tmp.join("hist.json")),
+            thoughts: ThoughtDeck::load(&tmp.join("missing.json"), tmp.join("hist.json")),
             bg_rx: None,
             pending_alarm_epoch: Some(now_unix()),
             pending_alarm_day: Some(1),
@@ -889,7 +884,7 @@ mod tests {
             config: ScreensaverConfig::default(),
             state: ScreensaverState::default(),
             state_path: tmp.join("state.json"),
-            thoughts: ThoughtDeck::load(&tmp.join("missing.json"), &tmp.join("missing2.json"), tmp.join("hist.json")),
+            thoughts: ThoughtDeck::load(&tmp.join("missing.json"), tmp.join("hist.json")),
             bg_rx: None,
             pending_alarm_epoch: None,
             pending_alarm_day: None,
