@@ -27,7 +27,7 @@ const COLOR_DARK: u8 = 44;
 const COLOR_GRAY: u8 = 115;
 const COLOR_LIGHT_GRAY: u8 = 205;
 const COLOR_SOFT_BG: u8 = 238;
-const COLOR_WORD_HL: u8 = 218;
+const COLOR_WORD_HL: u8 = 228;
 
 const TOP_BAR_H: i32 = 128;
 const LIB_FOOTER_H: i32 = 96;
@@ -338,6 +338,7 @@ pub struct ReaderSession {
     pub toc_expanded: HashSet<usize>,
     pub toc_pending_scroll_px: Option<i32>,
     pub book_page_counts: Option<Vec<usize>>,
+    pub jump_back: Option<(usize, usize)>,
     pub word_card: Option<WordCard>,
     pub selection: Option<TextSelection>,
 }
@@ -420,6 +421,7 @@ pub struct App {
     pending_screensaver_city: Option<(String, f64, f64)>,
     next_ai_request_id: u64,
     active_ai_request_id: Option<u64>,
+    cached_battery: Option<(Option<u8>, std::time::Instant)>,
     pub ssh_settings: SshSettings,
     pub ssh_enabled_requested: bool,
     pub ssh_running: bool,
@@ -528,6 +530,7 @@ impl App {
             pending_screensaver_city: None,
             next_ai_request_id: 1,
             active_ai_request_id: None,
+            cached_battery: None,
             ssh_settings: SshSettings::load(),
             ssh_enabled_requested: false,
             ssh_running: false,
@@ -928,7 +931,7 @@ impl App {
             Screen::Reader(ref sess) => match sess.menu_state {
                 ReaderMenuState::Closed => 0,
                 ReaderMenuState::TopBar => TOP_BAR_H + 6 * OVERLAY_ROW_H,
-                ReaderMenuState::Settings => TOP_BAR_H + 560 + OVERLAY_ROW_H,
+                ReaderMenuState::Settings => TOP_BAR_H + 560 + 2 * OVERLAY_ROW_H,
                 ReaderMenuState::DisplaySettings => TOP_BAR_H + 640,
                 ReaderMenuState::Toc { .. } => TOP_BAR_H + self.toc_panel_height(),
                 ReaderMenuState::CityPicker { .. } => TOP_BAR_H + CITY_PICKER_H,
@@ -1648,6 +1651,7 @@ impl App {
             toc_expanded: HashSet::new(),
             toc_pending_scroll_px: None,
             book_page_counts: None,
+            jump_back: None,
             word_card: None,
             selection: None,
         });
@@ -1992,7 +1996,7 @@ impl App {
         UpdateResult::RedrawRegion {
             top_y: band.0,
             height: band.1,
-            mode: RefreshMode::Gc16Partial,
+            mode: RefreshMode::Auto,
         }
     }
 
@@ -2485,9 +2489,7 @@ impl App {
                 drag_state: None,
             });
         }
-        UpdateResult::RedrawMode {
-            mode: RefreshMode::Gc16Partial,
-        }
+        UpdateResult::Redraw { flashing: false }
     }
 
     fn handle_word_card(&mut self, event: InputEvent) -> UpdateResult {
@@ -3162,6 +3164,13 @@ impl App {
         if y < TOP_BAR_H {
             let ((back_x0, back_x1), (toc_x0, toc_x1), (set_x0, set_x1)) =
                 self.top_bar_button_bounds();
+            let (jump_x0, jump_x1) = self.reader_jump_back_bounds();
+            if matches!(self.screen, Screen::Reader(ref s) if s.jump_back.is_some())
+                && x >= jump_x0 - 8
+                && x <= jump_x1 + 8
+            {
+                return self.jump_back_to_saved_position(fonts);
+            }
             if x >= back_x0 - 16 && x <= back_x1 + 16 {
                 // Back goes up exactly one layer, matching the label:
                 // 设置→菜单， 亮度页/屏保地点→设置， 目录→阅读正文，
@@ -3311,7 +3320,7 @@ impl App {
         y: i32,
         fonts: Option<&FontSet>,
     ) -> UpdateResult {
-        if y < TOP_BAR_H + 24 || y > TOP_BAR_H + 540 + OVERLAY_ROW_H {
+        if y < TOP_BAR_H + 24 || y > TOP_BAR_H + 540 + 2 * OVERLAY_ROW_H {
             if let Screen::Reader(ref mut s) = self.screen {
                 s.menu_state = ReaderMenuState::TopBar;
             }
@@ -3330,6 +3339,14 @@ impl App {
         if row == 4 {
             if x > self.width / 2 {
                 self.state.swap_page_keys = !self.state.swap_page_keys;
+                self.save_state();
+                return UpdateResult::Redraw { flashing: false };
+            }
+            return UpdateResult::None;
+        }
+        if row == 5 {
+            if x > self.width / 2 {
+                self.state.show_footer_status = !self.state.show_footer_status;
                 self.save_state();
                 return UpdateResult::Redraw { flashing: false };
             }
@@ -3565,24 +3582,33 @@ impl App {
                 chapter_idx: ch_idx,
                 anchor,
             } => {
-                let same_chapter = matches!(
-                    self.screen,
-                    Screen::Reader(ref s) if s.chapter_idx == ch_idx
-                );
+                let (same_chapter, prev_pos) = match self.screen {
+                    Screen::Reader(ref s) => {
+                        let para_idx = s
+                            .pages
+                            .get(s.page_idx)
+                            .and_then(|p| p.lines.first())
+                            .map(|l| l.para_idx)
+                            .unwrap_or(0);
+                        (s.chapter_idx == ch_idx, (s.chapter_idx, para_idx))
+                    }
+                    _ => return UpdateResult::None,
+                };
                 if same_chapter {
                     if let Screen::Reader(ref mut s) = self.screen {
                         let target_page = anchor
                             .as_deref()
                             .and_then(|a| Self::find_anchor_page(&s.paragraphs, &s.pages, a))
                             .unwrap_or(0);
+                        if target_page != s.page_idx {
+                            s.jump_back = Some(prev_pos);
+                        }
                         s.page_idx = target_page;
                         s.menu_state = ReaderMenuState::Closed;
                     }
                     self.record_current_progress();
                     self.turns_since_full_refresh = 0;
-                    return UpdateResult::RedrawMode {
-                        mode: RefreshMode::Gc16Partial,
-                    };
+                    return UpdateResult::Redraw { flashing: false };
                 }
                 let loaded = match self.screen {
                     Screen::Reader(ref s) => s.book.load_chapter(ch_idx),
@@ -3595,6 +3621,7 @@ impl App {
                         .and_then(|a| Self::find_anchor_page(&paras, &pages, a))
                         .unwrap_or(0);
                     if let Screen::Reader(ref mut s) = self.screen {
+                        s.jump_back = Some(prev_pos);
                         s.chapter_idx = ch_idx;
                         s.paragraphs = paras;
                         s.pages = pages;
@@ -3604,15 +3631,78 @@ impl App {
                     self.error_banner = None;
                     self.record_current_progress();
                     self.turns_since_full_refresh = 0;
-                    UpdateResult::RedrawMode {
-                        mode: RefreshMode::Gc16Partial,
-                    }
+                    UpdateResult::Redraw { flashing: false }
                 } else {
                     self.error_banner = Some("章节读取失败，无法跳转".to_string());
                     UpdateResult::Redraw { flashing: false }
                 }
             }
         }
+    }
+
+    fn reader_jump_back_bounds(&self) -> (i32, i32) {
+        let (_, (toc_x0, _), _) = self.top_bar_button_bounds();
+        let x1 = toc_x0 - 20;
+        let x0 = x1 - 210;
+        (x0, x1)
+    }
+
+    fn jump_back_to_saved_position(&mut self, fonts: Option<&FontSet>) -> UpdateResult {
+        let saved = match self.screen {
+            Screen::Reader(ref mut s) => s.jump_back.take(),
+            _ => None,
+        };
+        let Some((target_ch, target_para)) = saved else {
+            return UpdateResult::None;
+        };
+        let same_chapter = matches!(
+            self.screen,
+            Screen::Reader(ref s) if s.chapter_idx == target_ch
+        );
+        if same_chapter {
+            if let Screen::Reader(ref mut s) = self.screen {
+                s.page_idx = page_for_para(&s.pages, target_para);
+                s.menu_state = ReaderMenuState::Closed;
+            }
+            self.error_banner = None;
+            self.record_current_progress();
+            self.turns_since_full_refresh = 0;
+            return UpdateResult::Redraw { flashing: false };
+        }
+        let loaded = match self.screen {
+            Screen::Reader(ref s) => s.book.load_chapter(target_ch),
+            _ => return UpdateResult::None,
+        };
+        if let Ok(paras) = loaded {
+            let pages = self.layout_paragraphs(&paras, fonts);
+            let target_page = page_for_para(&pages, target_para);
+            if let Screen::Reader(ref mut s) = self.screen {
+                s.chapter_idx = target_ch;
+                s.paragraphs = paras;
+                s.pages = pages;
+                s.page_idx = target_page;
+                s.menu_state = ReaderMenuState::Closed;
+            }
+            self.error_banner = None;
+            self.record_current_progress();
+            self.turns_since_full_refresh = 0;
+            UpdateResult::Redraw { flashing: false }
+        } else {
+            self.error_banner = Some("章节读取失败，无法返回原位".to_string());
+            UpdateResult::Redraw { flashing: false }
+        }
+    }
+
+    fn battery_percent_cached(&mut self) -> Option<u8> {
+        let now = std::time::Instant::now();
+        if let Some((pct, at)) = self.cached_battery {
+            if now.duration_since(at) < std::time::Duration::from_secs(60) {
+                return pct;
+            }
+        }
+        let pct = device::read_battery_percent();
+        self.cached_battery = Some((pct, now));
+        pct
     }
 
     fn reflow_current_chapter(&mut self, fonts: Option<&FontSet>) {
@@ -4282,11 +4372,12 @@ impl App {
                 }
             }
             if let Some(x0) = span_x0 {
+                let hl_h = (line.font_size.round() as i32 + 6).min(line.line_height);
                 canvas.fill_rect(
                     x0 - 4,
-                    line.y - 2,
+                    line.y + 1,
                     (span_x1 - x0) + 8,
-                    line.line_height,
+                    hl_h,
                     COLOR_WORD_HL,
                 );
             }
@@ -4367,13 +4458,25 @@ impl App {
         let margin = self.state.settings.side_margin;
         let body_w = self.width - margin * 2;
 
+        let footer_status_prefix = if self.state.show_footer_status {
+            let time_str = device::format_hhmm(self.state.utc_offset_minutes);
+            match self.battery_percent_cached() {
+                Some(pct) => Some(format!("{time_str} · {pct}%")),
+                None => Some(time_str),
+            }
+        } else {
+            None
+        };
+
         if let Screen::Reader(ref s) = self.screen {
             if let Some(ref card) = s.word_card {
+                let hl_h =
+                    (self.state.settings.font_size.round() as i32 + 6).min(card.hit.line_height);
                 canvas.fill_rect(
                     card.hit.x0 - 4,
-                    card.hit.line_y - 2,
+                    card.hit.line_y + 1,
                     (card.hit.x1 - card.hit.x0) + 8,
-                    card.hit.line_height,
+                    hl_h,
                     COLOR_WORD_HL,
                 );
             }
@@ -4410,7 +4513,7 @@ impl App {
 
             let footer_y = self.height - READER_FOOTER_H;
             canvas.draw_hline(margin, footer_y, body_w, 1, COLOR_LIGHT_GRAY);
-            let right_label = match self.state.progress_mode {
+            let progress_label = match self.state.progress_mode {
                 ProgressMode::ChapterPage => {
                     format!("本章 {}/{}", s.page_idx + 1, s.pages.len().max(1))
                 }
@@ -4436,6 +4539,10 @@ impl App {
                     };
                     format!("{pct}%")
                 }
+            };
+            let right_label = match footer_status_prefix {
+                Some(ref prefix) => format!("{prefix}   {progress_label}"),
+                None => progress_label,
             };
             let right_font_sz = 28.0;
             let right_w = fonts.measure_text(&right_label, right_font_sz).round() as i32;
@@ -5316,7 +5423,26 @@ impl App {
 
         let time_str = device::format_hhmm(self.state.utc_offset_minutes);
         let time_x = back_x1 + 16;
-        let time_w = (toc_x0 - 16 - time_x).max(80);
+        let time_right = if s.jump_back.is_some() {
+            let (jump_x0, jump_x1) = self.reader_jump_back_bounds();
+            let jw = jump_x1 - jump_x0;
+            canvas.fill_rect(jump_x0, btn_y, jw, MENU_BTN_H, COLOR_SOFT_BG);
+            canvas.draw_rect_border(jump_x0, btn_y, jw, MENU_BTN_H, 2, COLOR_BLACK);
+            canvas.draw_text_centered(
+                fonts,
+                jump_x0,
+                btn_y,
+                jw,
+                MENU_BTN_H,
+                "‹ 返回原位",
+                28.0,
+                COLOR_BLACK,
+            );
+            jump_x0
+        } else {
+            toc_x0
+        };
+        let time_w = (time_right - 16 - time_x).max(80);
         canvas.draw_text_centered_bold(
             fonts,
             time_x,
@@ -5794,7 +5920,7 @@ impl App {
 
     fn render_reader_settings(&self, canvas: &mut Canvas, fonts: &FontSet) {
         let y = TOP_BAR_H;
-        canvas.fill_rect(0, y, self.width, 560 + OVERLAY_ROW_H, COLOR_WHITE);
+        canvas.fill_rect(0, y, self.width, 560 + 2 * OVERLAY_ROW_H, COLOR_WHITE);
         canvas.draw_text_line_bold(
             fonts,
             MENU_SIDE_MARGIN,
@@ -5815,6 +5941,14 @@ impl App {
             (
                 "翻页键对调",
                 if self.state.swap_page_keys {
+                    "开启".to_string()
+                } else {
+                    "关闭".to_string()
+                },
+            ),
+            (
+                "底栏时间电量",
+                if self.state.show_footer_status {
                     "开启".to_string()
                 } else {
                     "关闭".to_string()
@@ -5843,19 +5977,16 @@ impl App {
                     32.0,
                     COLOR_DARK,
                 );
-            } else if idx == 4 {
+            } else if idx == 4 || idx == 5 {
+                let on = if idx == 4 {
+                    self.state.swap_page_keys
+                } else {
+                    self.state.show_footer_status
+                };
                 let bw = 180;
                 let bx = self.width - MENU_SIDE_MARGIN - bw;
-                let bg = if self.state.swap_page_keys {
-                    COLOR_BLACK
-                } else {
-                    COLOR_SOFT_BG
-                };
-                let fg = if self.state.swap_page_keys {
-                    COLOR_WHITE
-                } else {
-                    COLOR_BLACK
-                };
+                let bg = if on { COLOR_BLACK } else { COLOR_SOFT_BG };
+                let fg = if on { COLOR_WHITE } else { COLOR_BLACK };
                 canvas.fill_rect(bx, btn_y, bw, OVERLAY_BTN_H, bg);
                 canvas.draw_rect_border(bx, btn_y, bw, OVERLAY_BTN_H, 2, COLOR_BLACK);
                 canvas.draw_text_centered(fonts, bx, btn_y, bw, OVERLAY_BTN_H, value, 32.0, fg);
@@ -6244,6 +6375,7 @@ mod tests {
             toc_expanded: HashSet::new(),
             toc_pending_scroll_px: None,
             book_page_counts: None,
+            jump_back: None,
             word_card: None,
             selection: None,
         }
@@ -7317,7 +7449,7 @@ mod tests {
                 },
                 None
             ),
-            gc16_full()
+            UpdateResult::Redraw { flashing: false }
         );
         if let Screen::Reader(ref s) = app.screen {
             assert_eq!(s.menu_state, ReaderMenuState::Closed);
@@ -8814,5 +8946,48 @@ mod tests {
         if let Screen::Reader(ref s) = app.screen {
             assert_eq!(s.page_idx, 1);
         }
+    }
+
+    #[test]
+    fn jump_back_restores_saved_position_and_clears() {
+        let mut app = mock_app(Vec::new());
+        let mut sess = mock_session();
+        let page0 = sess.pages[0].clone();
+        sess.pages = vec![page0.clone(), page0.clone(), page0];
+        sess.page_idx = 2;
+        sess.jump_back = Some((0, 0));
+        sess.menu_state = ReaderMenuState::TopBar;
+        app.screen = Screen::Reader(sess);
+
+        let (jx0, jx1) = app.reader_jump_back_bounds();
+        let res = app.handle_event(
+            InputEvent::Tap {
+                x: (jx0 + jx1) / 2,
+                y: TOP_BAR_H / 2,
+            },
+            None,
+        );
+        assert_eq!(res, UpdateResult::Redraw { flashing: false });
+        if let Screen::Reader(ref s) = app.screen {
+            assert_eq!(s.page_idx, 0);
+            assert!(s.jump_back.is_none());
+            assert_eq!(s.menu_state, ReaderMenuState::Closed);
+        } else {
+            panic!("expected Reader screen");
+        }
+    }
+
+    #[test]
+    fn footer_status_toggle_in_reader_settings() {
+        let mut app = mock_app(Vec::new());
+        let mut sess = mock_session();
+        sess.menu_state = ReaderMenuState::Settings;
+        app.screen = Screen::Reader(sess);
+        assert!(!app.state.show_footer_status);
+
+        let row5_y = TOP_BAR_H + 104 + 5 * OVERLAY_ROW_H + 40;
+        let res = app.handle_event(InputEvent::Tap { x: 1100, y: row5_y }, None);
+        assert_eq!(res, UpdateResult::Redraw { flashing: false });
+        assert!(app.state.show_footer_status);
     }
 }

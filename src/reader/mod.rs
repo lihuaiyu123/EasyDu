@@ -293,6 +293,21 @@ where
         let token = &line.text[b.byte_start..b.byte_end];
         let mut cursor_x = b.x0 as f32;
         let chars: Vec<(usize, char)> = token.char_indices().collect();
+        let word_runs = {
+            let mut runs = 0usize;
+            let mut in_run = false;
+            for &(_, ch) in &chars {
+                if is_word_char(ch) {
+                    if !in_run {
+                        runs += 1;
+                        in_run = true;
+                    }
+                } else {
+                    in_run = false;
+                }
+            }
+            runs
+        };
         let mut i = 0;
 
         while i < chars.len() {
@@ -314,8 +329,16 @@ where
             };
             let raw = &token[byte_start..byte_end];
             let seg_w = measure(raw, line.font_size);
-            let x0 = cursor_x.round() as i32;
-            let x1 = (cursor_x + seg_w).round() as i32;
+            let x0 = if word_runs == 1 {
+                b.x0
+            } else {
+                cursor_x.round() as i32
+            };
+            let x1 = if word_runs == 1 {
+                b.x1
+            } else {
+                (cursor_x + seg_w).round() as i32
+            };
 
             let clean = strip_word_edges(raw);
             if !clean.is_empty()

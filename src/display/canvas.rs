@@ -100,6 +100,17 @@ impl MmapFont {
     }
 }
 
+const MAX_GLYPH_CACHE_ENTRIES: usize = 2048;
+
+struct CachedGlyph {
+    offset_x: i32,
+    offset_y: i32,
+    width: u16,
+    height: u16,
+    advance: f32,
+    alpha: Vec<u8>,
+}
+
 pub struct FontSet {
     latin: MmapFont,
     cjk: Option<MmapFont>,
@@ -107,6 +118,7 @@ pub struct FontSet {
     cjk_bold: Option<MmapFont>,
     latin_italic: Option<MmapFont>,
     advance_cache: RefCell<HashMap<(char, u16, u8), f32>>,
+    glyph_cache: RefCell<HashMap<(char, u16, u8), CachedGlyph>>,
 }
 
 impl FontSet {
@@ -162,6 +174,7 @@ impl FontSet {
             cjk_bold,
             latin_italic,
             advance_cache: RefCell::new(HashMap::new()),
+            glyph_cache: RefCell::new(HashMap::new()),
         })
     }
 
@@ -717,26 +730,69 @@ impl Canvas {
         style: u8,
     ) -> i32 {
         let scale = PxScale::from(size);
+        let size_key = (size * 10.0).round() as u16;
         let (ascent, _) = fonts.line_metrics(size);
-        let baseline = y as f32 + ascent;
+        let baseline_i = (y as f32 + ascent).round() as i32;
         let mut cursor_x = x as f32;
 
         for ch in text.chars() {
-            let (font, gid) = fonts.pick_font_ref_mode(ch, style);
-            let scaled = font.as_scaled(scale);
-            let glyph = gid.with_scale_and_position(scale, point(cursor_x, baseline));
-            if let Some(outlined) = font.outline_glyph(glyph) {
-                let bounds = outlined.px_bounds();
-                let ox = bounds.min.x.floor() as i32;
-                let oy = bounds.min.y.floor() as i32;
-                outlined.draw(|gx, gy, cov| {
-                    let alpha = (cov.clamp(0.0, 1.0) * 255.0).round() as u8;
-                    if alpha > 0 {
-                        self.blend_pixel(ox + gx as i32, oy + gy as i32, color, alpha);
+            let key = (ch, size_key, style);
+            if !fonts.glyph_cache.borrow().contains_key(&key) {
+                let (font, gid) = fonts.pick_font_ref_mode(ch, style);
+                let advance = font.as_scaled(scale).h_advance(gid);
+                let glyph = gid.with_scale_and_position(scale, point(0.0, 0.0));
+                let entry = if let Some(outlined) = font.outline_glyph(glyph) {
+                    let bounds = outlined.px_bounds();
+                    let w = bounds.width().ceil().max(0.0) as usize;
+                    let h = bounds.height().ceil().max(0.0) as usize;
+                    let mut alpha = vec![0u8; w * h];
+                    outlined.draw(|gx, gy, cov| {
+                        let idx = gy as usize * w + gx as usize;
+                        if idx < alpha.len() {
+                            alpha[idx] = (cov.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        }
+                    });
+                    CachedGlyph {
+                        offset_x: bounds.min.x.floor() as i32,
+                        offset_y: bounds.min.y.floor() as i32,
+                        width: w as u16,
+                        height: h as u16,
+                        advance,
+                        alpha,
                     }
-                });
+                } else {
+                    CachedGlyph {
+                        offset_x: 0,
+                        offset_y: 0,
+                        width: 0,
+                        height: 0,
+                        advance,
+                        alpha: Vec::new(),
+                    }
+                };
+                let mut cache = fonts.glyph_cache.borrow_mut();
+                if cache.len() >= MAX_GLYPH_CACHE_ENTRIES {
+                    cache.clear();
+                }
+                cache.insert(key, entry);
             }
-            cursor_x += scaled.h_advance(gid);
+            let cache = fonts.glyph_cache.borrow();
+            if let Some(g) = cache.get(&key) {
+                let dst_x0 = cursor_x.round() as i32 + g.offset_x;
+                let dst_y0 = baseline_i + g.offset_y;
+                let w = g.width as usize;
+                let h = g.height as usize;
+                for gy in 0..h {
+                    let row_off = gy * w;
+                    for gx in 0..w {
+                        let a = g.alpha[row_off + gx];
+                        if a > 0 {
+                            self.blend_pixel(dst_x0 + gx as i32, dst_y0 + gy as i32, color, a);
+                        }
+                    }
+                }
+                cursor_x += g.advance;
+            }
         }
 
         cursor_x.round() as i32
@@ -1040,5 +1096,23 @@ mod tests {
         assert!(c2.pixels[..3 * 10].iter().all(|&p| p == 255));
         assert!(c2.pixels[3 * 10..5 * 10].iter().all(|&p| p == 0));
         assert!(c2.pixels[5 * 10..].iter().all(|&p| p == 255));
+    }
+
+    #[test]
+    fn glyph_cache_populates_and_renders_identically() {
+        let latin = &["/System/Library/Fonts/Supplemental/Georgia.ttf"];
+        let Ok(fonts) = FontSet::from_system_paths_full(latin, &[], &[], &[], &[]) else {
+            return;
+        };
+        assert!(fonts.glyph_cache.borrow().is_empty());
+
+        let mut c1 = Canvas::new(400, 100);
+        let end1 = c1.draw_text_line(&fonts, 10, 20, "Hello EasyDu", 32.0, 0);
+        assert!(!fonts.glyph_cache.borrow().is_empty());
+
+        let mut c2 = Canvas::new(400, 100);
+        let end2 = c2.draw_text_line(&fonts, 10, 20, "Hello EasyDu", 32.0, 0);
+        assert_eq!(end1, end2);
+        assert_eq!(c1.pixels, c2.pixels);
     }
 }

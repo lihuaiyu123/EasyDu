@@ -242,26 +242,43 @@ pub fn set_frontlight_logged(_level: u8, _prev: Option<u8>, _reason: &str) {}
 
 #[cfg(target_os = "linux")]
 pub fn read_battery_percent() -> Option<u8> {
+    if let Some(output) = run_command_timeout(
+        "lipc-get-prop",
+        &["com.lab126.powerd", "battLevel"],
+        LIPC_TIMEOUT,
+    ) {
+        if output.status.success() {
+            let s = String::from_utf8_lossy(&output.stdout);
+            if let Ok(val) = s.trim().trim_end_matches('%').parse::<u8>() {
+                return Some(val.min(100));
+            }
+        }
+    }
+    if let Some(output) = run_command_timeout("gasgauge-info", &["-s"], LIPC_TIMEOUT) {
+        if output.status.success() {
+            let s = String::from_utf8_lossy(&output.stdout);
+            if let Ok(val) = s.trim().trim_end_matches('%').parse::<u8>() {
+                return Some(val.min(100));
+            }
+        }
+    }
     if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
         for entry in entries.flatten() {
-            let cap_path = entry.path().join("capacity");
-            if let Ok(raw) = std::fs::read_to_string(&cap_path) {
+            let path = entry.path();
+            let is_battery = std::fs::read_to_string(path.join("type"))
+                .map(|t| t.trim().eq_ignore_ascii_case("Battery"))
+                .unwrap_or(false);
+            if !is_battery {
+                continue;
+            }
+            if let Ok(raw) = std::fs::read_to_string(path.join("capacity")) {
                 if let Ok(val) = raw.trim().parse::<u8>() {
                     return Some(val.min(100));
                 }
             }
         }
     }
-    let output = run_command_timeout("gasgauge-info", &["-s"], LIPC_TIMEOUT)?;
-    if !output.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&output.stdout);
-    s.trim()
-        .trim_end_matches('%')
-        .parse::<u8>()
-        .ok()
-        .map(|v| v.min(100))
+    None
 }
 
 #[cfg(not(target_os = "linux"))]
