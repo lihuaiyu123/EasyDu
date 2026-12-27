@@ -9,9 +9,14 @@ static unsigned char *g_fb_ptr = NULL;
 static size_t g_fb_size = 0;
 static FBInkState g_state;
 
+void easydu_fb_close(void);
+
 int easydu_fb_open(int *width, int *height) {
     if (!width || !height) {
         return -1;
+    }
+    if (g_fbfd >= 0) {
+        easydu_fb_close();
     }
     FBInkConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -99,10 +104,10 @@ int easydu_fb_draw_y8_mode(const uint8_t *buf, int width, int height, int mode) 
     }
 
     uint32_t stride = g_state.scanline_stride;
-    if ((uint32_t)width > stride) {
+    if (stride == 0 || (uint32_t)width > stride) {
         return -2;
     }
-    if ((size_t)height * (size_t)stride > g_fb_size) {
+    if ((size_t)height > g_fb_size / (size_t)stride) {
         return -3;
     }
 
@@ -139,18 +144,24 @@ static int draw_y8_region_with_wfm(const uint8_t *buf, int width, int height,
         return -1;
     }
     uint32_t stride = g_state.scanline_stride;
-    if ((uint32_t)width > stride || (size_t)height * (size_t)stride > g_fb_size) {
+    if (stride == 0 || (uint32_t)width > stride || (size_t)height > g_fb_size / (size_t)stride) {
         return -2;
     }
 
+    if (region_h <= 0) {
+        return 0;
+    }
     if (top_y < 0) {
+        if (region_h <= -top_y) {
+            return 0;
+        }
         region_h += top_y;
         top_y = 0;
     }
     if (top_y >= height || region_h <= 0) {
         return 0;
     }
-    if (top_y + region_h > height) {
+    if (region_h > height - top_y) {
         region_h = height - top_y;
     }
 

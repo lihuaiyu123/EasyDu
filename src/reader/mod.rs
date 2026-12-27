@@ -163,12 +163,13 @@ where
         let line_offsets: Vec<usize> = lines
             .iter()
             .map(|line| {
-                let off = para.text[search_from..]
-                    .find(line.as_str())
-                    .map(|rel| search_from + rel)
-                    .unwrap_or(search_from);
-                search_from = off + line.len();
-                off
+                if let Some(rel) = para.text.get(search_from..).and_then(|s| s.find(line.as_str())) {
+                    let off = search_from + rel;
+                    search_from = off + line.len();
+                    off
+                } else {
+                    search_from
+                }
             })
             .collect();
         for (idx, line) in lines.into_iter().enumerate() {
@@ -216,9 +217,15 @@ where
 }
 
 pub fn page_for_para(pages: &[Page], para_idx: usize) -> usize {
+    if let Some(idx) = pages
+        .iter()
+        .position(|p| p.lines.iter().any(|l| l.para_idx == para_idx))
+    {
+        return idx;
+    }
     let mut best = 0;
     for (idx, page) in pages.iter().enumerate() {
-        if page.first_para_idx <= para_idx {
+        if page.first_para_idx < para_idx {
             best = idx;
         } else {
             break;
@@ -250,8 +257,13 @@ pub fn hit_test_word(
     body_width: i32,
     fonts: &FontSet,
 ) -> Option<WordHit> {
+    let line = page
+        .lines
+        .iter()
+        .find(|l| tap_y >= l.y - 10 && tap_y <= l.y + l.line_height + 6)?;
+    let bold = line.is_heading;
     hit_test_word_with_measure(page, paragraphs, tap_x, tap_y, margin, body_width, |s, sz| {
-        fonts.measure_text(s, sz)
+        fonts.measure_text_styled(s, sz, bold)
     })
 }
 
@@ -358,7 +370,7 @@ fn count_words(s: &str) -> usize {
 /// Case-insensitive whole-word search without lowercasing the
 /// whole paragraph (length-changing lowercase like İ would shift
 /// byte offsets and could panic on slicing).
-fn find_word_boundary_ci(text: &str, word: &str) -> Option<usize> {
+fn find_word_boundary_ci(text: &str, word: &str) -> Option<(usize, usize)> {
     let word_lower: Vec<char> = word.chars().flat_map(|c| c.to_lowercase()).collect();
     if word_lower.is_empty() {
         return None;
@@ -393,7 +405,8 @@ fn find_word_boundary_ci(text: &str, word: &str) -> Option<usize> {
                 .map(|&(_, c)| !c.is_alphabetic() && !is_combining_mark(c))
                 .unwrap_or(true);
             if after_ok {
-                return Some(chars[start].0);
+                let end_byte = chars.get(ti).map(|&(b, _)| b).unwrap_or(text.len());
+                return Some((chars[start].0, end_byte));
             }
         }
     }
@@ -460,15 +473,17 @@ fn extract_word_context(
     // the word; otherwise fall back to a whole-word search.
     let hint_ok = hint_pos.is_some_and(|pos| {
         para_text
-            .get(pos..pos + word.len())
+            .get(pos..pos.saturating_add(word.len()))
             .is_some_and(|slice| slice.eq_ignore_ascii_case(word) || slice == word)
     });
-    let match_pos = if hint_ok {
-        hint_pos.unwrap()
+    let (match_pos, match_end) = if hint_ok {
+        let p = hint_pos.unwrap();
+        (p, p + word.len())
+    } else if let Some((s, e)) = find_word_boundary_ci(para_text, word) {
+        (s, e)
     } else {
-        find_word_boundary_ci(para_text, word).unwrap_or(0)
+        (0, 0)
     };
-    let match_end = (match_pos + word.len()).min(para_text.len());
 
     // Find enclosing sentence bounds in paragraph
     let mut sent_start = 0;
@@ -729,8 +744,21 @@ pub fn hit_test_visible_pos(
     body_width: i32,
     fonts: &FontSet,
 ) -> Option<TextPos> {
+    if lines.is_empty() {
+        return None;
+    }
+    let picked = lines
+        .iter()
+        .find(|vl| y >= vl.line.y - 10 && y <= vl.line.y + vl.line.line_height + 6)
+        .unwrap_or_else(|| {
+            lines
+                .iter()
+                .min_by_key(|vl| (y - (vl.line.y + vl.line.line_height / 2)).abs())
+                .unwrap()
+        });
+    let bold = picked.line.is_heading;
     hit_test_visible_pos_with_measure(lines, x, y, margin, body_width, |s, sz| {
-        fonts.measure_text(s, sz)
+        fonts.measure_text_styled(s, sz, bold)
     })
 }
 
@@ -753,11 +781,10 @@ where
         .iter()
         .find(|vl| y >= vl.line.y - 10 && y <= vl.line.y + vl.line.line_height + 6)
         .unwrap_or_else(|| {
-            if y < lines[0].line.y {
-                &lines[0]
-            } else {
-                lines.last().unwrap()
-            }
+            lines
+                .iter()
+                .min_by_key(|vl| (y - (vl.line.y + vl.line.line_height / 2)).abs())
+                .unwrap()
         });
 
     let boxes = line_word_boxes_with_measure(&picked.line, margin, body_width, measure);
@@ -769,11 +796,18 @@ where
         .iter()
         .find(|b| x >= b.x0 - 8 && x <= b.x1 + 8)
         .unwrap_or_else(|| {
-            if x < boxes[0].x0 {
-                &boxes[0]
-            } else {
-                boxes.last().unwrap()
-            }
+            boxes
+                .iter()
+                .min_by_key(|b| {
+                    if x < b.x0 {
+                        b.x0 - x
+                    } else if x > b.x1 {
+                        x - b.x1
+                    } else {
+                        0
+                    }
+                })
+                .unwrap()
         });
 
     Some(TextPos {
@@ -975,14 +1009,14 @@ mod tests {
         // Whole-word fallback skips "banking".
         assert_eq!(
             find_word_boundary_ci("banking bank", "bank"),
-            Some("banking ".len())
+            Some(("banking ".len(), "banking bank".len()))
         );
         // Length-changing lowercase (İ) must not shift offsets/panic.
         let text2 = "İstanbul is far. The bank there is old.";
         let pos = text2.rfind("bank").unwrap();
         let (_, before2, _) = extract_word_context(&[para(text2)], 0, "bank", Some(pos));
         assert!(before2.contains("The"), "before2={before2}");
-        assert_eq!(find_word_boundary_ci(text2, "bank"), Some(pos));
+        assert_eq!(find_word_boundary_ci(text2, "bank"), Some((pos, pos + 4)));
     }
 
     #[test]
@@ -1119,5 +1153,80 @@ mod tests {
         );
         assert!(cross.contains("Alpha"));
         assert!(cross.contains('\n'));
+    }
+
+    #[test]
+    fn review_regression_context_and_hit_test() {
+        // CJK paragraph with unmatched English word must not panic on UTF-8 slice.
+        let paras = vec![para("这是一段中文测试内容。")];
+        let (ctx, _, _) = extract_word_context(&paras, 0, "unmatched", None);
+        assert!(!ctx.is_empty());
+
+        // Paragraph gap hit test should pick nearest line, not last line.
+        let lines = vec![
+            VisibleLine {
+                page_idx: 0,
+                line_idx: 0,
+                line: RenderedLine {
+                    y: 100,
+                    text: "first line".to_string(),
+                    font_size: 38.0,
+                    line_height: 46,
+                    para_idx: 0,
+                    para_byte_start: 0,
+                    is_heading: false,
+                    heading_level: 0,
+                    is_last_in_para: true,
+                },
+            },
+            VisibleLine {
+                page_idx: 0,
+                line_idx: 1,
+                line: RenderedLine {
+                    y: 180,
+                    text: "second line".to_string(),
+                    font_size: 38.0,
+                    line_height: 46,
+                    para_idx: 1,
+                    para_byte_start: 0,
+                    is_heading: false,
+                    heading_level: 0,
+                    is_last_in_para: true,
+                },
+            },
+            VisibleLine {
+                page_idx: 0,
+                line_idx: 2,
+                line: RenderedLine {
+                    y: 500,
+                    text: "third line".to_string(),
+                    font_size: 38.0,
+                    line_height: 46,
+                    para_idx: 2,
+                    para_byte_start: 0,
+                    is_heading: false,
+                    heading_level: 0,
+                    is_last_in_para: true,
+                },
+            },
+        ];
+        let pos = hit_test_visible_pos_with_measure(&lines, 120, 160, 84, 1100, |s, sz| {
+            s.chars().count() as f32 * sz * 0.55
+        })
+        .expect("should pick nearest line");
+        assert_eq!(pos.line_idx, 0);
+
+        // page_for_para returns the FIRST page containing a multi-page paragraph.
+        let pages = vec![
+            Page {
+                first_para_idx: 0,
+                lines: vec![lines[0].line.clone()],
+            },
+            Page {
+                first_para_idx: 0,
+                lines: vec![lines[0].line.clone()],
+            },
+        ];
+        assert_eq!(page_for_para(&pages, 0), 0);
     }
 }

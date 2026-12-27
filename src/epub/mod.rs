@@ -393,13 +393,18 @@ fn read_zip_text_limited(
 
     // Fallback: case-insensitive / backslash-normalized match.
     let needle = candidates[1].replace('\\', "/").to_lowercase();
-    for i in 0..archive.len() {
+    let matched_idx = archive.file_names().enumerate().find_map(|(i, name)| {
+        let name_norm = name.replace('\\', "/").to_lowercase();
+        if name_norm == needle {
+            Some(i)
+        } else {
+            None
+        }
+    });
+    if let Some(i) = matched_idx {
         if let Ok(mut entry) = archive.by_index(i) {
-            let name_norm = entry.name().replace('\\', "/").to_lowercase();
-            if name_norm == needle {
-                let name = entry.name().to_string();
-                return read_entry_text_limited(&mut entry, &name, limit);
-            }
+            let name = entry.name().to_string();
+            return read_entry_text_limited(&mut entry, &name, limit);
         }
     }
 
@@ -834,17 +839,33 @@ fn parse_ncx_toc(xml: &str, base_dir: &str, spine: &[String]) -> Vec<TocItem> {
                             }
                         }
                     }
-                    if let (Some(label), Some(src)) = (label_stack.last(), src_val) {
-                        let resolved = resolve_relative_path(base_dir, &src);
-                        if let Some(ch_idx) = find_spine_index(spine, &resolved) {
+                    if let Some(src) = src_val {
+                        let emitted = if let Some(label) = label_stack.last() {
                             let title = clean_toc_title(label);
                             if !title.is_empty() {
-                                items.push(TocItem {
-                                    title,
-                                    chapter_idx: ch_idx,
-                                    level: nav_depth.saturating_sub(1).min(255) as u8,
-                                    anchor: extract_fragment(&src),
-                                });
+                                let resolved = resolve_relative_path(base_dir, &src);
+                                if let Some(ch_idx) = find_spine_index(spine, &resolved) {
+                                    items.push(TocItem {
+                                        title,
+                                        chapter_idx: ch_idx,
+                                        level: nav_depth.saturating_sub(1).min(255) as u8,
+                                        anchor: extract_fragment(&src),
+                                    });
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !emitted {
+                            if let Some(slot) = href_stack.last_mut() {
+                                if slot.is_none() {
+                                    *slot = Some(src);
+                                }
                             }
                         }
                     }
@@ -866,6 +887,24 @@ fn parse_ncx_toc(xml: &str, base_dir: &str, spine: &[String]) -> Vec<TocItem> {
                 } else if lname == b"navlabel" {
                     in_nav_label = false;
                 } else if lname == b"navpoint" && nav_depth > 0 {
+                    // Also handle <content> appearing before <navLabel>
+                    if let (Some(label), Some(Some(src))) = (
+                        label_stack.last().cloned(),
+                        href_stack.last().cloned(),
+                    ) {
+                        let resolved = resolve_relative_path(base_dir, &src);
+                        if let Some(ch_idx) = find_spine_index(spine, &resolved) {
+                            let title = clean_toc_title(&label);
+                            if !title.is_empty() {
+                                items.push(TocItem {
+                                    title,
+                                    chapter_idx: ch_idx,
+                                    level: nav_depth.saturating_sub(1).min(255) as u8,
+                                    anchor: extract_fragment(&src),
+                                });
+                            }
+                        }
+                    }
                     nav_depth -= 1;
                     label_stack.pop();
                     href_stack.pop();
@@ -889,8 +928,8 @@ fn parse_nav_toc(xhtml: &str, base_dir: &str, spine: &[String]) -> Vec<TocItem> 
 
     let mut toc_items = Vec::new();
     let mut fallback_items = Vec::new();
-    let mut in_nav = false;
-    let mut nav_is_toc = false;
+    let mut nav_depth: usize = 0;
+    let mut nav_is_toc_stack: Vec<bool> = Vec::new();
     let mut list_depth: usize = 0;
     let mut cur_href: Option<String> = None;
     let mut cur_text = String::new();
@@ -904,22 +943,22 @@ fn parse_nav_toc(xhtml: &str, base_dir: &str, spine: &[String]) -> Vec<TocItem> 
             Ok(Event::Start(ref e)) => {
                 let lname = local_name(e.name().as_ref()).to_ascii_lowercase();
                 if lname == b"nav" {
-                    in_nav = true;
-                    nav_is_toc = false;
-                    list_depth = 0;
+                    nav_depth += 1;
+                    let mut is_toc = nav_is_toc_stack.last().copied().unwrap_or(false);
                     for attr in e.attributes().flatten() {
                         let key = local_name(attr.key.as_ref()).to_ascii_lowercase();
                         if key == b"type" {
                             if let Ok(val) = attr.unescape_value() {
                                 if val.eq_ignore_ascii_case("toc") {
-                                    nav_is_toc = true;
+                                    is_toc = true;
                                 }
                             }
                         }
                     }
-                } else if in_nav && (lname == b"ol" || lname == b"ul") {
+                    nav_is_toc_stack.push(is_toc);
+                } else if nav_depth > 0 && (lname == b"ol" || lname == b"ul") {
                     list_depth += 1;
-                } else if in_nav && lname == b"a" {
+                } else if nav_depth > 0 && lname == b"a" {
                     cur_text.clear();
                     cur_href = None;
                     for attr in e.attributes().flatten() {
@@ -952,7 +991,7 @@ fn parse_nav_toc(xhtml: &str, base_dir: &str, spine: &[String]) -> Vec<TocItem> 
                                     level: list_depth.saturating_sub(1).min(255) as u8,
                                     anchor: extract_fragment(&href),
                                 };
-                                if nav_is_toc {
+                                if nav_is_toc_stack.last().copied().unwrap_or(false) {
                                     toc_items.push(entry);
                                 } else {
                                     fallback_items.push(entry);
@@ -961,15 +1000,17 @@ fn parse_nav_toc(xhtml: &str, base_dir: &str, spine: &[String]) -> Vec<TocItem> 
                         }
                     }
                     cur_text.clear();
-                } else if in_nav && (lname == b"ol" || lname == b"ul") {
+                } else if nav_depth > 0 && (lname == b"ol" || lname == b"ul") {
                     list_depth = list_depth.saturating_sub(1);
-                } else if lname == b"nav" {
-                    if nav_is_toc && !toc_items.is_empty() {
+                } else if lname == b"nav" && nav_depth > 0 {
+                    let was_toc = nav_is_toc_stack.pop().unwrap_or(false);
+                    nav_depth -= 1;
+                    if was_toc && !toc_items.is_empty() && nav_depth == 0 {
                         return dedup_toc(toc_items);
                     }
-                    in_nav = false;
-                    nav_is_toc = false;
-                    list_depth = 0;
+                    if nav_depth == 0 {
+                        list_depth = 0;
+                    }
                 }
             }
             Ok(Event::Eof) => break,
@@ -1093,10 +1134,9 @@ fn enrich_toc_from_guide(
             Ok(Event::Text(ref e)) => {
                 if in_block {
                     if let Ok(raw) = std::str::from_utf8(e.as_ref()) {
-                        let decoded = decode_html_entities(raw);
-                        block_text.push_str(&decoded);
+                        block_text.push_str(raw);
                         if a_depth > 0 {
-                            link_text.push_str(&decoded);
+                            link_text.push_str(raw);
                         }
                     }
                 }
@@ -1372,24 +1412,29 @@ fn read_zip_bytes(archive: &mut ZipArchive<File>, target: &str) -> Option<Vec<u8
         }
     }
     let needle = candidates[1].replace('\\', "/").to_lowercase();
-    for i in 0..archive.len() {
+    let matched_idx = archive.file_names().enumerate().find_map(|(i, name)| {
+        let name_norm = name.replace('\\', "/").to_lowercase();
+        if name_norm == needle {
+            Some(i)
+        } else {
+            None
+        }
+    });
+    if let Some(i) = matched_idx {
         if let Ok(mut entry) = archive.by_index(i) {
-            let name_norm = entry.name().replace('\\', "/").to_lowercase();
-            if name_norm == needle {
-                if entry.size() > MAX_COVER_BYTES {
-                    return None;
-                }
-                let mut buf = Vec::new();
-                if entry
-                    .by_ref()
-                    .take(MAX_COVER_BYTES + 1)
-                    .read_to_end(&mut buf)
-                    .is_ok()
-                    && !buf.is_empty()
-                    && (buf.len() as u64) <= MAX_COVER_BYTES
-                {
-                    return Some(buf);
-                }
+            if entry.size() > MAX_COVER_BYTES {
+                return None;
+            }
+            let mut buf = Vec::new();
+            if entry
+                .by_ref()
+                .take(MAX_COVER_BYTES + 1)
+                .read_to_end(&mut buf)
+                .is_ok()
+                && !buf.is_empty()
+                && (buf.len() as u64) <= MAX_COVER_BYTES
+            {
+                return Some(buf);
             }
         }
     }
@@ -1549,27 +1594,30 @@ pub fn extract_cover_bytes(path: &Path) -> CoverExtract {
         }
     }
     // Fallback: scan archive for any image whose filename contains "cover"
-    for i in 0..archive.len() {
-        let candidate = match archive.by_index(i) {
-            Ok(entry) => {
-                let name = entry.name().to_string();
-                let base = name.rsplit('/').next().unwrap_or(&name).to_ascii_lowercase();
-                if has_cover_token(&base)
-                    && (base.ends_with(".jpg")
-                        || base.ends_with(".jpeg")
-                        || base.ends_with(".png"))
-                    && entry.size() <= MAX_COVER_BYTES
+    let cover_idx = archive.file_names().enumerate().find_map(|(i, name)| {
+        let base = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
+        if has_cover_token(&base)
+            && (base.ends_with(".jpg") || base.ends_with(".jpeg") || base.ends_with(".png"))
+        {
+            Some(i)
+        } else {
+            None
+        }
+    });
+    if let Some(i) = cover_idx {
+        if let Ok(mut entry) = archive.by_index(i) {
+            if entry.size() <= MAX_COVER_BYTES {
+                let mut buf = Vec::new();
+                if entry
+                    .by_ref()
+                    .take(MAX_COVER_BYTES + 1)
+                    .read_to_end(&mut buf)
+                    .is_ok()
+                    && !buf.is_empty()
+                    && (buf.len() as u64) <= MAX_COVER_BYTES
                 {
-                    Some(name)
-                } else {
-                    None
+                    return CoverExtract::Bytes(buf);
                 }
-            }
-            Err(_) => None,
-        };
-        if let Some(name) = candidate {
-            if let Some(bytes) = read_zip_bytes(&mut archive, &name) {
-                return CoverExtract::Bytes(bytes);
             }
         }
     }
@@ -1739,6 +1787,25 @@ fn collect_element_anchors(
     }
 }
 
+fn is_void_html_tag(tag: &[u8]) -> bool {
+    matches!(
+        tag,
+        b"br" | b"hr"
+            | b"img"
+            | b"meta"
+            | b"link"
+            | b"input"
+            | b"area"
+            | b"base"
+            | b"col"
+            | b"embed"
+            | b"param"
+            | b"source"
+            | b"track"
+            | b"wbr"
+    )
+}
+
 fn is_bold_element(tag: &[u8], e: &quick_xml::events::BytesStart<'_>) -> bool {
     if tag == b"b" || tag == b"strong" {
         return true;
@@ -1883,8 +1950,9 @@ pub fn parse_xhtml_paragraphs(html: &str) -> Vec<Paragraph> {
     let mut current = String::new();
     let mut current_heading_level: u8 = 0;
     let mut current_from_heuristic = false;
+    let mut heading_stack: Vec<(Vec<u8>, u8, bool)> = Vec::new();
     let mut pending_anchors: Vec<String> = Vec::new();
-    let mut bold_stack: Vec<bool> = Vec::new();
+    let mut bold_stack: Vec<(Vec<u8>, bool)> = Vec::new();
     let mut saw_any_text = false;
     let mut all_text_bold = true;
     let mut skip_depth: usize = 0;
@@ -1897,6 +1965,10 @@ pub fn parse_xhtml_paragraphs(html: &str) -> Vec<Paragraph> {
         match event {
             Ok(Event::Start(ref e)) => {
                 let tag = local_name(e.name().as_ref()).to_ascii_lowercase();
+                if tag == b"body" {
+                    // Recover from malformed HTML missing </head>
+                    skip_depth = 0;
+                }
                 if is_skip_tag(&tag) {
                     skip_depth += 1;
                     continue;
@@ -1916,8 +1988,17 @@ pub fn parse_xhtml_paragraphs(html: &str) -> Vec<Paragraph> {
                     saw_any_text = false;
                     all_text_bold = true;
                     let (lvl, heur) = class_heading_level(&tag, e);
-                    current_heading_level = lvl;
-                    current_from_heuristic = heur;
+                    if lvl > 0 {
+                        current_heading_level = lvl;
+                        current_from_heuristic = heur;
+                        heading_stack.push((tag.clone(), lvl, heur));
+                    } else if let Some(&(_, outer_lvl, outer_heur)) = heading_stack.last() {
+                        current_heading_level = outer_lvl;
+                        current_from_heuristic = outer_heur;
+                    } else {
+                        current_heading_level = 0;
+                        current_from_heuristic = false;
+                    }
                     collect_element_anchors(&tag, e, &mut pending_anchors);
                 } else if tag == b"br" || tag == b"hr" {
                     flush_paragraph(
@@ -1930,13 +2011,21 @@ pub fn parse_xhtml_paragraphs(html: &str) -> Vec<Paragraph> {
                     );
                     saw_any_text = false;
                     all_text_bold = true;
-                    current_heading_level = 0;
-                    current_from_heuristic = false;
+                    if let Some(&(_, outer_lvl, outer_heur)) = heading_stack.last() {
+                        current_heading_level = outer_lvl;
+                        current_from_heuristic = outer_heur;
+                    } else {
+                        current_heading_level = 0;
+                        current_from_heuristic = false;
+                    }
                     collect_element_anchors(&tag, e, &mut pending_anchors);
                 } else {
                     collect_element_anchors(&tag, e, &mut pending_anchors);
                 }
-                bold_stack.push(is_bold_element(&tag, e));
+                if !is_void_html_tag(&tag) && bold_stack.len() < MAX_XML_DEPTH {
+                    let is_b = is_bold_element(&tag, e);
+                    bold_stack.push((tag, is_b));
+                }
             }
             Ok(Event::Empty(ref e)) => {
                 if skip_depth > 0 {
@@ -1954,8 +2043,13 @@ pub fn parse_xhtml_paragraphs(html: &str) -> Vec<Paragraph> {
                     );
                     saw_any_text = false;
                     all_text_bold = true;
-                    current_heading_level = 0;
-                    current_from_heuristic = false;
+                    if let Some(&(_, outer_lvl, outer_heur)) = heading_stack.last() {
+                        current_heading_level = outer_lvl;
+                        current_from_heuristic = outer_heur;
+                    } else {
+                        current_heading_level = 0;
+                        current_from_heuristic = false;
+                    }
                 }
                 collect_element_anchors(&tag, e, &mut pending_anchors);
             }
@@ -1979,10 +2073,20 @@ pub fn parse_xhtml_paragraphs(html: &str) -> Vec<Paragraph> {
                     );
                     saw_any_text = false;
                     all_text_bold = true;
-                    current_heading_level = 0;
-                    current_from_heuristic = false;
+                    if let Some(pos) = heading_stack.iter().rposition(|(t, _, _)| t == &tag) {
+                        heading_stack.truncate(pos);
+                    }
+                    if let Some(&(_, outer_lvl, outer_heur)) = heading_stack.last() {
+                        current_heading_level = outer_lvl;
+                        current_from_heuristic = outer_heur;
+                    } else {
+                        current_heading_level = 0;
+                        current_from_heuristic = false;
+                    }
                 }
-                bold_stack.pop();
+                if let Some(pos) = bold_stack.iter().rposition(|(t, _)| t == &tag) {
+                    bold_stack.truncate(pos);
+                }
             }
             Ok(Event::Text(ref e)) => {
                 if skip_depth > 0 {
@@ -1992,7 +2096,7 @@ pub fn parse_xhtml_paragraphs(html: &str) -> Vec<Paragraph> {
                     let decoded = decode_html_entities(raw);
                     if decoded.chars().any(|c| !c.is_whitespace()) {
                         saw_any_text = true;
-                        if !bold_stack.iter().any(|&b| b) {
+                        if !bold_stack.iter().any(|&(_, b)| b) {
                             all_text_bold = false;
                         }
                     }
@@ -2006,7 +2110,7 @@ pub fn parse_xhtml_paragraphs(html: &str) -> Vec<Paragraph> {
                 if let Ok(raw) = std::str::from_utf8(e.as_ref()) {
                     if raw.chars().any(|c| !c.is_whitespace()) {
                         saw_any_text = true;
-                        if !bold_stack.iter().any(|&b| b) {
+                        if !bold_stack.iter().any(|&(_, b)| b) {
                             all_text_bold = false;
                         }
                     }
@@ -2459,5 +2563,16 @@ mod tests {
         ]);
         assert_eq!(books.len(), 2, "books: {:?}", books.iter().map(|b| &b.path).collect::<Vec<_>>());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bold_stack_ignores_unclosed_void_tags() {
+        let html = "<html><body><p><b>bold text<br>more bold</b></p><p>Short dialogue</p></body></html>";
+        let paras = parse_xhtml_paragraphs(html);
+        let dialogue = paras
+            .iter()
+            .find(|p| p.text == "Short dialogue")
+            .expect("dialogue paragraph");
+        assert!(!dialogue.is_heading, "short paragraph after <b><br></b> must not become heading");
     }
 }

@@ -70,6 +70,10 @@ mod platform {
         fn easydu_fb_close();
     }
 
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static FB_OPEN: AtomicBool = AtomicBool::new(false);
+
     pub struct Framebuffer {
         width: usize,
         height: usize,
@@ -77,10 +81,17 @@ mod platform {
 
     impl Framebuffer {
         pub fn open() -> Result<Self, String> {
+            if FB_OPEN
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return Err("framebuffer is already open".to_string());
+            }
             let mut w: i32 = 0;
             let mut h: i32 = 0;
             let rc = unsafe { easydu_fb_open(&mut w, &mut h) };
             if rc != 0 || w <= 0 || h <= 0 {
+                FB_OPEN.store(false, Ordering::SeqCst);
                 return Err(format!("easydu_fb_open failed (rc={rc}, w={w}, h={h})"));
             }
             Ok(Self {
@@ -97,12 +108,25 @@ mod platform {
             self.height
         }
 
-        fn check_len(buf: &[u8], width: usize, height: usize) -> Result<(), String> {
-            if buf.len() != width * height {
+        fn check_len(&self, buf: &[u8], width: usize, height: usize) -> Result<(), String> {
+            if width > self.width
+                || height > self.height
+                || width > i32::MAX as usize
+                || height > i32::MAX as usize
+            {
+                return Err(format!(
+                    "framebuffer draw dimensions {width}x{height} exceed {}x{}",
+                    self.width, self.height
+                ));
+            }
+            let expected = width
+                .checked_mul(height)
+                .ok_or_else(|| "framebuffer buffer size overflow".to_string())?;
+            if buf.len() != expected {
                 return Err(format!(
                     "framebuffer buffer length mismatch: got {}, expected {}",
                     buf.len(),
-                    width * height
+                    expected
                 ));
             }
             Ok(())
@@ -115,7 +139,7 @@ mod platform {
             height: usize,
             mode: RefreshMode,
         ) -> Result<(), String> {
-            Self::check_len(buf, width, height)?;
+            self.check_len(buf, width, height)?;
             let rc = unsafe {
                 easydu_fb_draw_y8_mode(buf.as_ptr(), width as i32, height as i32, mode.as_c_mode())
             };
@@ -144,7 +168,7 @@ mod platform {
             region_h: i32,
             mode: RefreshMode,
         ) -> Result<(), String> {
-            Self::check_len(buf, width, height)?;
+            self.check_len(buf, width, height)?;
             let rc = unsafe {
                 easydu_fb_draw_y8_region_mode(
                     buf.as_ptr(),
@@ -168,6 +192,7 @@ mod platform {
             unsafe {
                 easydu_fb_close();
             }
+            FB_OPEN.store(false, Ordering::SeqCst);
         }
     }
 }

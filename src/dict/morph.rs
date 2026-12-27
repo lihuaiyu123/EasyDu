@@ -133,7 +133,6 @@ pub fn lookup_irregular(word: &str) -> Option<(&'static str, &'static str)> {
         ("shone", "shine", "过去式 / 过去分词"),
         ("shot", "shoot", "过去式 / 过去分词"),
         ("slid", "slide", "过去式 / 过去分词"),
-        ("struck", "strike", "过去式 / 过去分词"),
         ("dealt", "deal", "过去式 / 过去分词"),
         ("knelt", "kneel", "过去式 / 过去分词"),
         ("bent", "bend", "过去式 / 过去分词"),
@@ -170,7 +169,7 @@ pub fn classify_inflection(surface: &str, lemma: &str) -> String {
     let s = surface.to_ascii_lowercase();
     let l = lemma.to_ascii_lowercase();
     if let Some((irr_l, label)) = lookup_irregular(&s) {
-        if irr_l.starts_with(&l) || l.starts_with(irr_l) {
+        if irr_l.split(" / ").any(|p| p == l) {
             return format!("{lemma} 的{label}");
         }
     }
@@ -229,7 +228,7 @@ pub fn inflection_candidates(word: &str) -> Vec<(String, String)> {
                 out.push((stem.to_string(), format!("{stem} 的现在分词")));
             }
             let b = stem.as_bytes();
-            if b.len() >= 3 && b[b.len() - 1] == b[b.len() - 2] {
+            if b.len() >= 3 && b[b.len() - 1].is_ascii_alphabetic() && b[b.len() - 1] == b[b.len() - 2] {
                 let single = stem[..stem.len() - 1].to_string();
                 out.push((single.clone(), format!("{single} 的现在分词")));
             }
@@ -256,7 +255,7 @@ pub fn inflection_candidates(word: &str) -> Vec<(String, String)> {
             }
             out.push((stem.to_string(), format!("{stem} 的过去式 / 过去分词")));
             let b = stem.as_bytes();
-            if b.len() >= 3 && b[b.len() - 1] == b[b.len() - 2] {
+            if b.len() >= 3 && b[b.len() - 1].is_ascii_alphabetic() && b[b.len() - 1] == b[b.len() - 2] {
                 let single = stem[..stem.len() - 1].to_string();
                 out.push((single.clone(), format!("{single} 的过去式 / 过去分词")));
             }
@@ -265,9 +264,11 @@ pub fn inflection_candidates(word: &str) -> Vec<(String, String)> {
 
     if let Some(stem) = w.strip_suffix("ies") {
         if stem.len() >= 2 {
-            // studies -> study; also keep studie-style fallback out.
+            // studies -> study; movies/cookies/calories -> movie/cookie/calorie.
             let y = format!("{stem}y");
             out.push((y.clone(), format!("{y} 的复数 / 三单")));
+            let ie = format!("{stem}ie");
+            out.push((ie.clone(), format!("{ie} 的复数 / 三单")));
         } else if stem.len() == 1 {
             // dies / lies / ties -> die / lie / tie (strip only -s).
             let ie = format!("{stem}ie");
@@ -291,6 +292,11 @@ pub fn inflection_candidates(word: &str) -> Vec<(String, String)> {
         if stem.len() >= 2 {
             out.push((format!("{stem}e"), format!("{stem}e 的最高级")));
             out.push((stem.to_string(), format!("{stem} 的最高级")));
+            let b = stem.as_bytes();
+            if b.len() >= 3 && b[b.len() - 1].is_ascii_alphabetic() && b[b.len() - 1] == b[b.len() - 2] {
+                let single = stem[..stem.len() - 1].to_string();
+                out.push((single.clone(), format!("{single} 的最高级")));
+            }
         }
     }
 
@@ -301,6 +307,11 @@ pub fn inflection_candidates(word: &str) -> Vec<(String, String)> {
         if stem.len() >= 2 {
             out.push((format!("{stem}e"), format!("{stem}e 的比较级")));
             out.push((stem.to_string(), format!("{stem} 的比较级")));
+            let b = stem.as_bytes();
+            if b.len() >= 3 && b[b.len() - 1].is_ascii_alphabetic() && b[b.len() - 1] == b[b.len() - 2] {
+                let single = stem[..stem.len() - 1].to_string();
+                out.push((single.clone(), format!("{single} 的比较级")));
+            }
         }
     }
 
@@ -465,5 +476,20 @@ mod tests {
         // Irregular "run" plus rule-derived "run" collapse to one.
         assert_eq!(lemmas("running").iter().filter(|l| *l == "run").count(), 1);
         assert!(lemmas("stopped").contains(&"stop".to_string()));
+    }
+
+    #[test]
+    fn review_regression_utf8_and_inflections() {
+        // Multi-byte UTF-8 letters with equal trailing bytes must not panic.
+        let _ = inflection_candidates("丸ing");
+        let _ = inflection_candidates("丸ed");
+        let _ = inflection_candidates("aắed");
+        let _ = inflection_candidates("aắing");
+
+        assert!(lemmas("movies").contains(&"movie".to_string()));
+        assert!(lemmas("cookies").contains(&"cookie".to_string()));
+        assert!(lemmas("bigger").contains(&"big".to_string()));
+        assert!(lemmas("biggest").contains(&"big".to_string()));
+        assert_eq!(classify_inflection("better", "well"), "well 的比较级");
     }
 }

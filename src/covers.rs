@@ -94,7 +94,13 @@ impl CoverCache {
     /// Fast non-blocking lookup: checks memory and disk cache only (never opens EPUB ZIP).
     pub fn get_cached(&mut self, book: &BookEntry) -> Option<&[u8]> {
         let key = cache_key(book);
-        if !self.mem.contains_key(&key) {
+        if self.mem.contains_key(&key) {
+            // Refresh recency for true LRU behavior.
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key.clone());
+        } else {
             let hash = hash_key(&key);
             if let Some(ref dir) = self.dir {
                 let y8_path = dir.join(format!("{hash}.y8"));
@@ -112,29 +118,35 @@ impl CoverCache {
 
     pub fn is_cached(&self, book: &BookEntry) -> bool {
         let key = cache_key(book);
-        if self.mem.contains_key(&key) {
+        self.is_cached_by_key(&key)
+    }
+
+    fn is_cached_by_key(&self, key: &str) -> bool {
+        if self.mem.contains_key(key) {
             return true;
         }
         if let Some(ref dir) = self.dir {
-            let hash = hash_key(&key);
-            return dir.join(format!("{hash}.y8")).exists()
-                || dir.join(format!("{hash}.none")).exists();
+            let hash = hash_key(key);
+            let y8_valid = fs::metadata(dir.join(format!("{hash}.y8")))
+                .map(|m| m.len() == COVER_LEN as u64)
+                .unwrap_or(false);
+            return y8_valid || dir.join(format!("{hash}.none")).exists();
         }
         false
     }
 
     /// Decode and cache a single uncached cover. Returns true if newly populated with image data.
     pub fn warm_one(&mut self, book: &BookEntry) -> bool {
-        if self.is_cached(book) {
+        let key = cache_key(book);
+        if self.is_cached_by_key(&key) {
             return false;
         }
-        let loaded = self.load_from_disk_or_epub(book);
+        let loaded = self.load_from_disk_or_epub_key(book, &key);
         let has_img = loaded.is_some();
-        self.mem_insert(cache_key(book), loaded);
+        self.mem_insert(key, loaded);
         has_img
     }
 
-    #[allow(dead_code)]
     pub fn get_or_load(&mut self, book: &BookEntry) -> Option<&[u8]> {
         let key = cache_key(book);
         if self.mem.contains_key(&key) {
@@ -144,14 +156,14 @@ impl CoverCache {
             }
             self.order.push_back(key.clone());
         } else {
-            let loaded = self.load_from_disk_or_epub(book);
+            let loaded = self.load_from_disk_or_epub_key(book, &key);
             self.mem_insert(key.clone(), loaded);
         }
         self.mem.get(&key).and_then(|opt| opt.as_deref())
     }
 
-    fn load_from_disk_or_epub(&self, book: &BookEntry) -> Option<Vec<u8>> {
-        let hash = hash_key(&cache_key(book));
+    fn load_from_disk_or_epub_key(&self, book: &BookEntry, key: &str) -> Option<Vec<u8>> {
+        let hash = hash_key(key);
         if let Some(ref dir) = self.dir {
             let y8_path = dir.join(format!("{hash}.y8"));
             if let Ok(bytes) = fs::read(&y8_path) {

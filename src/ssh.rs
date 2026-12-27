@@ -67,21 +67,37 @@ pub struct SshSettings {
 
 impl SshSettings {
     pub fn load() -> Self {
-        for path in [SSH_CONFIG_PATH, LEGACY_SSH_CONFIG_PATH] {
-            match fs::read_to_string(path) {
-                Ok(raw) => match serde_json::from_str::<Self>(&raw) {
-                    Ok(cfg) => {
-                        if path == LEGACY_SSH_CONFIG_PATH {
-                            eprintln!("[easydu] migrating SSH config from {LEGACY_SSH_CONFIG_PATH} to {SSH_CONFIG_PATH}");
-                            let _ = cfg.save();
+        match fs::read_to_string(SSH_CONFIG_PATH) {
+            Ok(raw) => match serde_json::from_str::<Self>(&raw) {
+                Ok(cfg) => return cfg,
+                Err(err) => {
+                    eprintln!("[easydu] warning: failed to parse SSH config {SSH_CONFIG_PATH}: {err}");
+                    // Do not fall back to legacy credentials when the new config exists but is corrupt.
+                    return Self::default();
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                eprintln!("[easydu] warning: failed to read SSH config {SSH_CONFIG_PATH}: {err}");
+                return Self::default();
+            }
+        }
+        if let Ok(raw) = fs::read_to_string(LEGACY_SSH_CONFIG_PATH) {
+            match serde_json::from_str::<Self>(&raw) {
+                Ok(cfg) => {
+                    eprintln!("[easydu] migrating SSH config from {LEGACY_SSH_CONFIG_PATH} to {SSH_CONFIG_PATH}");
+                    if cfg.save().is_ok() {
+                        if let Err(err) = fs::remove_file(LEGACY_SSH_CONFIG_PATH) {
+                            eprintln!(
+                                "[easydu] warning: failed to remove legacy SSH config {LEGACY_SSH_CONFIG_PATH}: {err}"
+                            );
                         }
-                        return cfg;
                     }
-                    Err(err) => {
-                        eprintln!("[easydu] warning: failed to parse SSH config {path}: {err}");
-                    }
-                },
-                Err(_) => continue,
+                    return cfg;
+                }
+                Err(err) => {
+                    eprintln!("[easydu] warning: failed to parse legacy SSH config {LEGACY_SSH_CONFIG_PATH}: {err}");
+                }
             }
         }
         Self::default()
@@ -379,9 +395,11 @@ impl SshService {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        match remove_firewall_rule() {
-            Ok(()) => self.firewall_rule_added = false,
-            Err(error) => eprintln!("[easydu] failed to remove its SSH firewall rule: {error}"),
+        if self.firewall_rule_added {
+            match remove_firewall_rule() {
+                Ok(()) => self.firewall_rule_added = false,
+                Err(error) => eprintln!("[easydu] failed to remove its SSH firewall rule: {error}"),
+            }
         }
     }
 }
@@ -658,8 +676,12 @@ impl russh::server::Handler for EasyDuSshSession {
         // handler (and thus every other channel request on this
         // connection) for the whole SFTP session, and channel_eof
         // could never be processed to reclaim the channel.
+        let handle = session.handle();
         tokio::spawn(async move {
             russh_sftp::server::run(channel.into_stream(), RootSftp::default()).await;
+            let _ = handle.exit_status_request(id, 0).await;
+            let _ = handle.eof(id).await;
+            let _ = handle.close(id).await;
         });
         Ok(())
     }
@@ -882,12 +904,9 @@ impl russh::server::Handler for EasyDuSshSession {
     async fn channel_eof(
         &mut self,
         id: ChannelId,
-        session: &mut Session,
+        _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if self.sftp_channels.remove(&id) {
-            session.exit_status_request(id, 0)?;
-            session.close(id)?;
-        }
+        self.sftp_channels.remove(&id);
         Ok(())
     }
 
@@ -1067,6 +1086,9 @@ impl russh_sftp::server::Handler for RootSftp {
         else {
             return Err(StatusCode::Failure);
         };
+        if let Some(size) = attrs.size {
+            file.set_len(size).await.map_err(Self::io_error)?;
+        }
         if let Some(mode) = attrs.permissions {
             file.set_permissions(fs::Permissions::from_mode(mode & 0o777))
                 .await

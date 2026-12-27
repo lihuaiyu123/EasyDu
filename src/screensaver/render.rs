@@ -261,7 +261,7 @@ impl<'a> ScaledCanvas<'a> {
 fn format_temp(v: Option<f64>) -> String {
     match v {
         Some(t) => {
-            let r = (t + 0.5).floor() as i32;
+            let r = t.round() as i32;
             if r < 0 {
                 format!("−{}°", r.abs())
             } else {
@@ -369,7 +369,11 @@ fn draw_header(c: &mut ScaledCanvas<'_>, cal: &CalendarInfo) {
     let year_s = format!("{}年", cal.year);
     c.text(&year_s, 67.0, 248.0, 35.0, FontStyle::Regular, COLOR_INK, Align::Left, None);
     c.box_fill(214.0, 260.0, 676.0, 24.0, COLOR_TRACK, Some(12.0));
-    let fill_w = (676.0 * cal.progress).max(24.0 * cal.progress.min(1.0));
+    let fill_w = if cal.progress > 0.0 {
+        (676.0 * cal.progress).max(24.0)
+    } else {
+        0.0
+    };
     if fill_w > 1.0 {
         c.box_fill(214.0, 260.0, fill_w, 24.0, COLOR_INK, Some(12.0));
     }
@@ -552,35 +556,55 @@ fn draw_thought(c: &mut ScaledCanvas<'_>, thought: &ThoughtItem, top: f32) {
     let zh_len = thought.zh.chars().count();
     let max_zh_lines = Some(if zh_len <= 34 { 2 } else { 3 });
 
+    // Reserve footer separator at 1314.0 (leave 14px margin -> 1300.0).
+    let bottom_limit = 1300.0;
+    let footer_meta_h = 84.0; // author line + work line
+    let avail_for_text = (bottom_limit - top - footer_meta_h - 92.0).max(160.0);
+    let max_zh_h = (avail_for_text * 0.55).min(225.0);
+    let max_en_h = (avail_for_text - max_zh_h).max(72.0).min(195.0);
+
     let (zh_lines, zh_sz, zh_step) = c.fit_paragraph(
         &zh_prepared,
         62.0,
         FontStyle::Regular,
         954.0,
-        225.0,
+        max_zh_h,
         max_zh_lines,
         true,
     );
-    let (en_lines, en_sz, en_step) = c.fit_paragraph(
+    let (mut en_lines, en_sz, en_step) = c.fit_paragraph(
         &thought.en,
         44.0,
         FontStyle::Italic,
         926.0,
-        195.0,
+        max_en_h,
         None,
         false,
     );
 
     let zh_h = zh_lines.len() as f32 * zh_step;
-    let en_h = en_lines.len() as f32 * en_step;
     let center = (top + 130.0).max(865.0);
-    let y = (center - zh_h * 0.5).max(top);
+    let y = (center - zh_h * 0.5)
+        .min((bottom_limit - footer_meta_h - 92.0 - zh_h - en_step).max(top))
+        .max(top);
 
     c.draw_paragraph_centered(&zh_lines, 543.0, y, zh_sz, zh_step, FontStyle::Regular);
-    let en_y = y + zh_h + 44.0;
+    let en_y = y + zh_h + 36.0;
+    let max_en_lines_fit = ((bottom_limit - footer_meta_h - 24.0 - en_y) / en_step)
+        .floor()
+        .max(1.0) as usize;
+    if en_lines.len() > max_en_lines_fit {
+        en_lines.truncate(max_en_lines_fit);
+        if let Some(last) = en_lines.last_mut() {
+            last.push('…');
+        }
+    }
+    let en_h = en_lines.len() as f32 * en_step;
     c.draw_paragraph_centered(&en_lines, 543.0, en_y, en_sz, en_step, FontStyle::Italic);
 
-    let author_y = (en_y + en_h + 48.0).max(1164.0);
+    let author_y = (en_y + en_h + 32.0)
+        .max(1164.0)
+        .min(bottom_limit - footer_meta_h);
     let author_line = format!("— {}", thought.author);
     c.text(
         &author_line,

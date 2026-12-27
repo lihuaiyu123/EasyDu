@@ -15,9 +15,13 @@ pub struct ParsedEntry {
     pub deriv_words: Vec<String>,
 }
 
+#[inline]
+pub fn is_cjk_char(c: char) -> bool {
+    matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF)
+}
+
 pub fn has_cjk(s: &str) -> bool {
-    s.chars()
-        .any(|c| matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF))
+    s.chars().any(is_cjk_char)
 }
 
 /// Returns true only when `entry.lines` contains at least one real Chinese definition line
@@ -143,22 +147,25 @@ fn strip_html_to_lines(html: &str) -> Vec<String> {
         match event {
             Ok(Event::Start(ref e)) => {
                 let qn = e.name();
-                let name = qn.as_ref().to_ascii_lowercase();
-                if name == b"div" || name == b"br" || name == b"p" {
+                let name = qn.as_ref();
+                if name.eq_ignore_ascii_case(b"div")
+                    || name.eq_ignore_ascii_case(b"br")
+                    || name.eq_ignore_ascii_case(b"p")
+                {
                     flush(&mut buf, &mut lines);
                 }
             }
             Ok(Event::Empty(ref e)) => {
                 let qn = e.name();
-                let name = qn.as_ref().to_ascii_lowercase();
-                if name == b"br" || name == b"div" {
+                let name = qn.as_ref();
+                if name.eq_ignore_ascii_case(b"br") || name.eq_ignore_ascii_case(b"div") {
                     flush(&mut buf, &mut lines);
                 }
             }
             Ok(Event::End(ref e)) => {
                 let qn = e.name();
-                let name = qn.as_ref().to_ascii_lowercase();
-                if name == b"div" || name == b"p" {
+                let name = qn.as_ref();
+                if name.eq_ignore_ascii_case(b"div") || name.eq_ignore_ascii_case(b"p") {
                     flush(&mut buf, &mut lines);
                 }
             }
@@ -333,12 +340,18 @@ fn extract_chinese_part(line: &str) -> Option<String> {
 
 fn find_first_cjk_or_fullwidth(s: &str) -> Option<usize> {
     for (idx, ch) in s.char_indices() {
-        let cp = ch as u32;
-        if (0x4E00..=0x9FFF).contains(&cp)
-            || (0x3400..=0x4DBF).contains(&cp)
-            || matches!(ch, '（' | '［' | '【' | '“' | '「')
-        {
+        if is_cjk_char(ch) || matches!(ch, '（' | '［' | '【' | '「') {
             return Some(idx);
+        }
+        if ch == '“' {
+            let rest = &s[idx + ch.len_utf8()..];
+            let next_is_zh = rest
+                .chars()
+                .take(4)
+                .any(|c| is_cjk_char(c) && !rest.chars().take_while(|&x| x != c).any(|x| x.is_ascii_alphabetic()));
+            if next_is_zh {
+                return Some(idx);
+            }
         }
     }
     None
@@ -374,7 +387,7 @@ pub fn is_pos_header(s: &str) -> bool {
         "n.", "v.", "adj.", "adv.", "prep.", "conj.", "pron.", "int.", "det.", "aux.",
     ]
     .iter()
-    .any(|p| lower == *p || lower.starts_with(&format!("{p} ")));
+    .any(|p| lower == *p || lower.strip_prefix(p).is_some_and(|rest| rest.starts_with(' ')));
     if !starts_pos {
         return false;
     }
@@ -492,7 +505,7 @@ pub fn parse_oxford_html(html: &str, headword: &str) -> ParsedEntry {
         if raw.eq_ignore_ascii_case(&head_lower) {
             continue;
         }
-        if phonetic.is_none() {
+        if phonetic.is_none() && out_lines.is_empty() && split_sense_prefix(&raw).0.is_empty() {
             if let Some(p) = extract_phonetic(&raw) {
                 phonetic = Some(p);
                 if let Some(slash_end) = raw.rfind('/') {
@@ -598,7 +611,7 @@ fn is_ecdict_ignored_header(key: &str, is_fullwidth: bool) -> bool {
         && key.chars().count() <= 12
         && key
             .chars()
-            .all(|c| has_cjk(&c.to_string()) || c.is_ascii_alphabetic() || c == ' ')
+            .all(|c| is_cjk_char(c) || c.is_ascii_alphabetic() || c == ' ')
 }
 
 fn format_ecdict_phonetic(raw: &str) -> Option<String> {

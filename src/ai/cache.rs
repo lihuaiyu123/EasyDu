@@ -5,15 +5,20 @@ use std::path::Path;
 
 pub const DEFAULT_CACHE_PATH: &str = "/mnt/us/easydu/ai_cache.json";
 const MAX_CACHE_ENTRIES: usize = 300;
-/// Per-entry cap: a real answer is a few KB; anything huge is
-/// not worth persisting (and would bloat every save).
-const MAX_CACHE_ENTRY_BYTES: usize = 128 * 1024;
+/// Per-entry cap: a real answer is a few KB; capping at 32 KiB
+/// keeps `MAX_CACHE_ENTRIES * MAX_CACHE_ENTRY_BYTES` strictly below
+/// `MAX_CACHE_FILE_BYTES` so a valid cache never wipes on next load.
+const MAX_CACHE_ENTRY_BYTES: usize = 32 * 1024;
+const MAX_CACHE_TOTAL_BYTES: usize = 12 * 1024 * 1024;
 const MAX_CACHE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AiCache {
     #[serde(default)]
     pub entries: HashMap<String, String>,
+    /// FIFO/LRU eviction order, front = oldest.
+    #[serde(default)]
+    order: Vec<String>,
 }
 
 fn fnv1a_hex(s: &str) -> String {
@@ -46,26 +51,60 @@ impl AiCache {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
-        let mut cache: Self = serde_json::from_str(&raw).unwrap_or_default();
+        let mut cache: Self = match serde_json::from_str(&raw) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("[easydu-ai] warning: corrupted cache {}: {err}", path.display());
+                return Self::default();
+            }
+        };
         cache
             .entries
             .retain(|_, v| v.len() <= MAX_CACHE_ENTRY_BYTES);
-        while cache.entries.len() > MAX_CACHE_ENTRIES {
-            let Some(k) = cache.entries.keys().next().cloned() else {
-                break;
-            };
-            cache.entries.remove(&k);
+        cache.order.retain(|k| cache.entries.contains_key(k));
+        for k in cache.entries.keys() {
+            if !cache.order.contains(k) {
+                cache.order.push(k.clone());
+            }
         }
+        cache.evict_to_budget();
         cache
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.entries.iter().map(|(k, v)| k.len() + v.len()).sum()
+    }
+
+    fn evict_oldest(&mut self) -> bool {
+        if !self.order.is_empty() {
+            let oldest = self.order.remove(0);
+            self.entries.remove(&oldest);
+            return true;
+        }
+        if let Some(k) = self.entries.keys().next().cloned() {
+            self.entries.remove(&k);
+            return true;
+        }
+        false
+    }
+
+    fn evict_to_budget(&mut self) {
+        while self.entries.len() > MAX_CACHE_ENTRIES || self.total_bytes() > MAX_CACHE_TOTAL_BYTES {
+            if !self.evict_oldest() {
+                break;
+            }
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("create cache dir: {e}"))?;
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| format!("create cache dir: {e}"))?;
+            }
         }
         let json = serde_json::to_string(self).map_err(|e| format!("serialize cache: {e}"))?;
-        let tmp = path.with_extension("json.tmp");
-        {
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        let write_res = (|| -> Result<(), String> {
             use std::io::Write;
             let mut file =
                 fs::File::create(&tmp).map_err(|e| format!("write temp cache: {e}"))?;
@@ -73,8 +112,16 @@ impl AiCache {
                 .map_err(|e| format!("write temp cache: {e}"))?;
             file.sync_all()
                 .map_err(|e| format!("sync temp cache: {e}"))?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
         }
-        fs::rename(&tmp, path).map_err(|e| format!("rename cache: {e}"))?;
+        if let Err(err) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("rename cache: {err}"));
+        }
         crate::state::sync_parent_dir(path);
         Ok(())
     }
@@ -87,17 +134,12 @@ impl AiCache {
         if value.len() > MAX_CACHE_ENTRY_BYTES {
             return;
         }
-        // Only evict for a genuinely new key; re-inserting an
-        // existing key must not shrink the cache.
-        if !self.entries.contains_key(&key) {
-            while self.entries.len() >= MAX_CACHE_ENTRIES {
-                let Some(first_key) = self.entries.keys().next().cloned() else {
-                    break;
-                };
-                self.entries.remove(&first_key);
-            }
+        if let Some(pos) = self.order.iter().position(|k| k == &key) {
+            self.order.remove(pos);
         }
-        self.entries.insert(key, value);
+        self.entries.insert(key.clone(), value);
+        self.order.push(key);
+        self.evict_to_budget();
     }
 }
 

@@ -90,6 +90,9 @@ mod platform {
     const EV_KEY: u16 = 0x01;
     const EV_ABS: u16 = 0x03;
 
+    const SYN_REPORT: u16 = 0;
+    const SYN_DROPPED: u16 = 3;
+
     const KEY_PAGEUP: u16 = 104;
     const KEY_PAGEDOWN: u16 = 109;
     const BTN_TOUCH: u16 = 330;
@@ -178,6 +181,8 @@ mod platform {
     #[derive(Default, Clone, Copy)]
     struct SlotState {
         active: bool,
+        has_x: bool,
+        has_y: bool,
         has_start_x: bool,
         has_start_y: bool,
         start_x: i32,
@@ -197,7 +202,7 @@ mod platform {
     }
 
     struct TouchState {
-        current_slot: usize,
+        current_slot: i32,
         slots: [SlotState; MAX_SLOTS],
         x_range: AbsRange,
         y_range: AbsRange,
@@ -466,6 +471,21 @@ mod platform {
                     continue;
                 }
 
+                let err_mask = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+                if (fds[0].revents & err_mask) != 0 && (fds[0].revents & libc::POLLIN) == 0 {
+                    return Err(format!("touch device poll error (revents={:#x})", fds[0].revents));
+                }
+                if nfds == 2 && (fds[1].revents & err_mask) != 0 && (fds[1].revents & libc::POLLIN) == 0 {
+                    eprintln!(
+                        "[easydu] warning: keys device poll error (revents={:#x}), disabling keys",
+                        fds[1].revents
+                    );
+                    self.keys_file = None;
+                    fds[1].fd = -1;
+                    fds[1].revents = 0;
+                    continue;
+                }
+
                 if (fds[1].revents & libc::POLLIN) != 0 {
                     if let Some(ev) = self.read_key_event()? {
                         return Ok(Some(ev));
@@ -557,12 +577,13 @@ mod platform {
             match ev.type_ {
                 EV_ABS => match ev.code {
                     ABS_MT_SLOT => {
-                        if ev.value >= 0 {
-                            ts.current_slot = (ev.value as usize).min(MAX_SLOTS - 1);
-                        }
+                        ts.current_slot = ev.value;
                     }
                     ABS_MT_TRACKING_ID => {
-                        let s = &mut ts.slots[ts.current_slot];
+                        if !(0..MAX_SLOTS as i32).contains(&ts.current_slot) {
+                            return Ok(());
+                        }
+                        let s = &mut ts.slots[ts.current_slot as usize];
                         if ev.value >= 0 {
                             s.active = true;
                             s.has_start_x = false;
@@ -582,18 +603,26 @@ mod platform {
                         }
                     }
                     ABS_MT_POSITION_X => {
-                        let s = &mut ts.slots[ts.current_slot];
+                        if !(0..MAX_SLOTS as i32).contains(&ts.current_slot) {
+                            return Ok(());
+                        }
+                        let s = &mut ts.slots[ts.current_slot as usize];
                         let x = ts.x_range.scale(ev.value, self.screen_w);
                         s.x = x;
+                        s.has_x = true;
                         if !s.has_start_x {
                             s.start_x = x;
                             s.has_start_x = true;
                         }
                     }
                     ABS_MT_POSITION_Y => {
-                        let s = &mut ts.slots[ts.current_slot];
+                        if !(0..MAX_SLOTS as i32).contains(&ts.current_slot) {
+                            return Ok(());
+                        }
+                        let s = &mut ts.slots[ts.current_slot as usize];
                         let y = ts.y_range.scale(ev.value, self.screen_h);
                         s.y = y;
+                        s.has_y = true;
                         if !s.has_start_y {
                             s.start_y = y;
                             s.has_start_y = true;
@@ -613,7 +642,36 @@ mod platform {
                         }
                     }
                 }
-                EV_SYN => {
+                EV_SYN if ev.code == SYN_DROPPED => {
+                    eprintln!("[easydu] touch SYN_DROPPED, resetting slots");
+                    for s in ts.slots.iter_mut() {
+                        if s.long_press_fired {
+                            self.pending_events
+                                .push_back(InputEvent::HoldEnd { x: s.x, y: s.y });
+                        } else if s.vdrag_active {
+                            self.pending_events.push_back(InputEvent::VerticalDragEnd);
+                        }
+                        *s = SlotState::default();
+                    }
+                }
+                EV_SYN if ev.code == SYN_REPORT => {
+                    // Fill missing start coords for MT Protocol B same-coordinate repeat presses.
+                    for s in ts.slots.iter_mut() {
+                        if s.active {
+                            if !s.has_start_x && s.has_x {
+                                s.start_x = s.x;
+                                s.has_start_x = true;
+                            }
+                            if !s.has_start_y && s.has_y {
+                                s.start_y = s.y;
+                                s.has_start_y = true;
+                            }
+                        }
+                    }
+                    let active_gesture_slot = ts
+                        .slots
+                        .iter()
+                        .position(|s| s.active && (s.long_press_fired || s.vdrag_active));
                     let mut suppress_other_slots = false;
                     for (idx, s) in ts.slots.iter_mut().enumerate() {
                         if !s.pending_release {
@@ -728,6 +786,11 @@ mod platform {
                         s.ignored = false;
 
                         if was_ignored || suppress_other_slots {
+                            continue;
+                        }
+                        if active_gesture_slot.is_some_and(|g| g != idx) {
+                            // Never let a secondary palm/finger release steal or cancel
+                            // an active long-press or vertical-drag gesture.
                             continue;
                         }
 

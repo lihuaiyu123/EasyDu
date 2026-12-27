@@ -27,12 +27,23 @@ pub enum AiBlock {
     Paragraph(Vec<TextSpan>),
 }
 
+const ALLOWED_ENDPOINT: &str = "https://api.deepseek.com/v1/chat/completions";
+
 fn validate_endpoint(base_url: &str) -> Result<String, String> {
     let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("AI 接口地址包含非法空白或控制字符".to_string());
+    }
+    if trimmed.contains('?') || trimmed.contains('#') {
+        return Err("AI 接口地址不允许包含查询参数或片段".to_string());
+    }
     let Some(rest) = trimmed.strip_prefix("https://") else {
         return Err("AI 接口地址必须使用 HTTPS".to_string());
     };
-    let authority = rest.split('/').next().unwrap_or("");
+    let (authority, path) = match rest.split_once('/') {
+        Some((auth, p)) => (auth, format!("/{p}")),
+        None => (rest, String::new()),
+    };
     if authority.contains('@') {
         return Err("AI 接口地址不允许包含用户信息".to_string());
     }
@@ -47,7 +58,32 @@ fn validate_endpoint(base_url: &str) -> Result<String, String> {
     if host != ALLOWED_HOST {
         return Err(format!("安全限制：仅允许访问官方接口 {ALLOWED_HOST}"));
     }
-    Ok(format!("{trimmed}/chat/completions"))
+    if path != "/v1" {
+        return Err("安全限制：仅允许访问官方接口路径 /v1".to_string());
+    }
+    Ok(ALLOWED_ENDPOINT.to_string())
+}
+
+fn get_or_build_agent(timeout_secs: u64) -> ureq::Agent {
+    use std::sync::{Mutex, OnceLock};
+    static AGENT_CACHE: OnceLock<Mutex<Option<(u64, ureq::Agent)>>> = OnceLock::new();
+    let cache = AGENT_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((secs, ref agent)) = *guard {
+            if secs == timeout_secs {
+                return agent.clone();
+            }
+        }
+    }
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .try_proxy_from_env(false)
+        .timeout(Duration::from_secs(timeout_secs))
+        .build();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((timeout_secs, agent.clone()));
+    }
+    agent
 }
 
 /// Context sent to the model is capped (head + tail kept): a
@@ -218,7 +254,7 @@ fn call_deepseek(
 ) -> Result<String, String> {
     let endpoint = validate_endpoint(&config.base_url)?;
     let Some(api_key) = config.read_api_key() else {
-        return Err("未找到 API 密钥文件（/mnt/us/easydu/deepseek-api-key.txt）".to_string());
+        return Err(format!("未找到 API 密钥文件（{}）", config.api_key_file));
     };
 
     let body = json!({
@@ -233,11 +269,7 @@ fn call_deepseek(
         ]
     });
 
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .try_proxy_from_env(false)
-        .timeout(Duration::from_secs(config.timeout_secs.max(5)))
-        .build();
+    let agent = get_or_build_agent(config.timeout_secs.max(5));
 
     let resp = agent
         .post(&endpoint)
@@ -248,6 +280,11 @@ fn call_deepseek(
             ureq::Error::Status(code, _) => format!("AI 服务返回错误状态码 HTTP {code}"),
             ureq::Error::Transport(_) => "网络连接失败或超时，请检查 Wi-Fi".to_string(),
         })?;
+
+    let status = resp.status();
+    if !(200..300).contains(&status) {
+        return Err(format!("AI 服务返回异常状态码 HTTP {status}"));
+    }
 
     let val: Value = read_limited_json(resp.into_reader(), MAX_AI_RESPONSE_BYTES)?;
     extract_content(&val)
@@ -448,5 +485,28 @@ mod tests {
         }
         let ok = json!({"choices": [{"message": {"content": "  你好  "}}]});
         assert_eq!(extract_content(&ok).unwrap(), "你好");
+    }
+
+    #[test]
+    fn validate_endpoint_strictly_locks_v1() {
+        assert_eq!(
+            validate_endpoint("https://api.deepseek.com/v1").unwrap(),
+            ALLOWED_ENDPOINT
+        );
+        assert_eq!(
+            validate_endpoint("https://api.deepseek.com/v1/").unwrap(),
+            ALLOWED_ENDPOINT
+        );
+        for bad in [
+            "https://api.deepseek.com",
+            "https://api.deepseek.com/other",
+            "https://api.deepseek.com/v1?foo=bar",
+            "https://api.deepseek.com/v1#frag",
+            "http://api.deepseek.com/v1",
+            "https://evil.example/v1",
+            "https://api.deepseek.com:8443/v1",
+        ] {
+            assert!(validate_endpoint(bad).is_err(), "expected err for {bad}");
+        }
     }
 }

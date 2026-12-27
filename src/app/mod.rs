@@ -141,7 +141,8 @@ const MENU_TAB_W: i32 = 156;
 const MENU_TAB_GAP: i32 = 20;
 const MENU_BTN_H: i32 = 72;
 
-const CITY_PICKER_H: i32 = 820;
+const CITY_PICKER_H: i32 = 840;
+const DISPLAY_NIGHT_TOGGLE_W: i32 = 230;
 const CITY_PICKER_HEADER_H: i32 = 88;
 const CITY_PICKER_FOOTER_H: i32 = 92;
 const CITY_PICKER_COLS: usize = 3;
@@ -958,7 +959,10 @@ impl App {
             let (top_y, height) = match after.menu {
                 MenuKey::Library(LibraryMenuState::DisplaySettings)
                 | MenuKey::Reader(ReaderMenuState::DisplaySettings) => {
-                    if tap_y.is_some_and(|y| y >= TOP_BAR_H + 350) {
+                    if self.state.night_mode {
+                        // Night mode displays two synced brightness bars; refresh both together.
+                        (TOP_BAR_H + 64, 440)
+                    } else if tap_y.is_some_and(|y| y >= TOP_BAR_H + 350) {
                         (TOP_BAR_H + 364, 140)
                     } else {
                         (TOP_BAR_H + 64, 140)
@@ -1041,6 +1045,10 @@ impl App {
         let button_y = 1000;
         if y >= button_y && y <= button_y + 84 {
             let x0 = MENU_SIDE_MARGIN;
+            let x1 = self.width - MENU_SIDE_MARGIN;
+            if x < x0 || x > x1 {
+                return UpdateResult::None;
+            }
             let gap = 16;
             let button_w = (self.width - MENU_SIDE_MARGIN * 2 - gap * 3) / 4;
             let button = ((x - x0) / (button_w + gap)).clamp(0, 3);
@@ -1324,11 +1332,13 @@ impl App {
                 let footer_y = self.height - LIB_FOOTER_H;
                 if y >= footer_y {
                     if x < self.width / 2 && cur_page > 0 {
+                        self.error_banner = None;
                         self.screen = Screen::Library {
                             page_idx: cur_page - 1,
                         };
                         return UpdateResult::Redraw { flashing: false };
                     } else if x >= self.width / 2 && cur_page + 1 < total_pages {
+                        self.error_banner = None;
                         self.screen = Screen::Library {
                             page_idx: cur_page + 1,
                         };
@@ -1342,9 +1352,12 @@ impl App {
 
     fn handle_library_settings_tap(&mut self, x: i32, y: i32) -> UpdateResult {
         let start_y = TOP_BAR_H + 104;
-        if y < start_y || y > start_y + 5 * OVERLAY_ROW_H {
+        if y < TOP_BAR_H || y >= TOP_BAR_H + 660 {
             self.library_menu = LibraryMenuState::Quick;
             return UpdateResult::Redraw { flashing: false };
+        }
+        if y < start_y || y >= start_y + 5 * OVERLAY_ROW_H {
+            return UpdateResult::None;
         }
         let row = (y - start_y).div_euclid(OVERLAY_ROW_H);
         let (minus_x0, minus_x1, _, _, plus_x0, plus_x1) = self.settings_row_control_bounds();
@@ -1421,9 +1434,22 @@ impl App {
             return UpdateResult::Redraw { flashing: false };
         }
         if y < TOP_BAR_H + CITY_PICKER_HEADER_H {
+            let back_label = match (province_idx, city_idx) {
+                (Some(p), Some(_)) if PROVINCES.get(p).is_some_and(|pr| pr.cities.len() > 1) => {
+                    "‹ 选择城市"
+                }
+                (Some(_), _) => "‹ 选择省份",
+                (None, _) => "",
+            };
+            let back_w = if back_label.is_empty() {
+                0
+            } else {
+                back_button_width(back_label)
+            };
             if x >= self.width - MENU_SIDE_MARGIN - 260 {
                 self.library_menu = parent;
-            } else if province_idx.is_some() && x <= MENU_SIDE_MARGIN + 260 {
+                return UpdateResult::Redraw { flashing: false };
+            } else if province_idx.is_some() && x <= MENU_SIDE_MARGIN + back_w {
                 let (next_p, next_c) = match (province_idx, city_idx) {
                     (Some(p), Some(_)) if PROVINCES.get(p).is_some_and(|pr| pr.cities.len() > 1) => {
                         (Some(p), None)
@@ -1436,8 +1462,9 @@ impl App {
                     page: 0,
                     return_to_settings,
                 };
+                return UpdateResult::Redraw { flashing: false };
             }
-            return UpdateResult::Redraw { flashing: false };
+            return UpdateResult::None;
         }
         let total = match (province_idx, city_idx) {
             (None, _) => PROVINCES.len(),
@@ -1458,6 +1485,7 @@ impl App {
                     page: cur_page - 1,
                     return_to_settings,
                 };
+                return UpdateResult::Redraw { flashing: false };
             } else if x >= self.width - MENU_SIDE_MARGIN - 200 && cur_page + 1 < total_pages {
                 self.library_menu = LibraryMenuState::CityPicker {
                     province_idx,
@@ -1465,8 +1493,9 @@ impl App {
                     page: cur_page + 1,
                     return_to_settings,
                 };
+                return UpdateResult::Redraw { flashing: false };
             }
-            return UpdateResult::Redraw { flashing: false };
+            return UpdateResult::None;
         }
         let start = cur_page * CITY_PICKER_PER_PAGE;
         let end = (start + CITY_PICKER_PER_PAGE).min(total);
@@ -1583,28 +1612,35 @@ impl App {
         }
     }
 
-    fn layout_paragraphs(&self, paragraphs: &[Paragraph], fonts: Option<&FontSet>) -> Vec<Page> {
+    fn layout_paragraphs_with(
+        width: i32,
+        height: i32,
+        settings: &LayoutSettings,
+        paragraphs: &[Paragraph],
+        fonts: Option<&FontSet>,
+    ) -> Vec<Page> {
         let body_top = READER_TOP_PAD;
-        let body_height = self.height - READER_TOP_PAD - READER_FOOTER_H - READER_BOTTOM_PAD;
-        let body_width = self.width - self.state.settings.side_margin * 2;
+        let body_height = height - READER_TOP_PAD - READER_FOOTER_H - READER_BOTTOM_PAD;
+        let body_width = width - settings.side_margin * 2;
         match fonts {
-            Some(f) => paginate_chapter(
-                paragraphs,
-                body_top,
-                body_height,
-                body_width,
-                &self.state.settings,
-                f,
-            ),
+            Some(f) => paginate_chapter(paragraphs, body_top, body_height, body_width, settings, f),
             None => paginate_chapter_with_measure(
                 paragraphs,
                 body_top,
                 body_height,
                 body_width,
-                &self.state.settings,
+                settings,
                 |s, sz| s.chars().count() as f32 * sz * 0.55,
             ),
         }
+    }
+
+    fn layout_paragraphs(&self, paragraphs: &[Paragraph], fonts: Option<&FontSet>) -> Vec<Page> {
+        Self::layout_paragraphs_with(self.width, self.height, &self.state.settings, paragraphs, fonts)
+    }
+
+    fn toc_max_scroll_for_len(vis_len: usize, vp_h: i32) -> i32 {
+        ((vis_len as i32) * TOC_ROW_H - vp_h).max(0)
     }
 
     fn compute_percent(
@@ -1724,22 +1760,20 @@ impl App {
         s: &ReaderSession,
         scroll_y_px: i32,
     ) -> (Vec<VisibleLine>, i32) {
+        if scroll_y_px <= 0 {
+            return (page_visible_lines(&s.pages, s.page_idx), 0);
+        }
         let body_top = READER_TOP_PAD;
         let body_bottom = self.height - READER_FOOTER_H - READER_BOTTOM_PAD;
         let para_gap = (self.state.settings.font_size * 0.45).round() as i32;
-        let (scrolled, max_scroll) = build_scrolled_lines(
+        build_scrolled_lines(
             &s.pages,
             s.page_idx,
             scroll_y_px,
             body_top,
             body_bottom,
             para_gap,
-        );
-        if scroll_y_px <= 0 {
-            (page_visible_lines(&s.pages, s.page_idx), max_scroll)
-        } else {
-            (scrolled, max_scroll)
-        }
+        )
     }
 
     fn hit_pos_in_lines(
@@ -2012,7 +2046,18 @@ impl App {
                         next_was_in = true;
                         let max_scroll_px = match self.screen {
                             Screen::Reader(ref s) => {
-                                self.visible_lines_for_session(s, scroll_y_px).1
+                                let body_top = READER_TOP_PAD;
+                                let body_bottom = self.height - READER_FOOTER_H - READER_BOTTOM_PAD;
+                                let para_gap = (self.state.settings.font_size * 0.45).round() as i32;
+                                build_scrolled_lines(
+                                    &s.pages,
+                                    s.page_idx,
+                                    scroll_y_px,
+                                    body_top,
+                                    body_bottom,
+                                    para_gap,
+                                )
+                                .1
                             }
                             _ => return UpdateResult::None,
                         };
@@ -2091,10 +2136,29 @@ impl App {
                         _ => return UpdateResult::None,
                     };
                     if anchor == final_end || selected_text.is_empty() {
+                        let dirty = match self.screen {
+                            Screen::Reader(ref s) => {
+                                let (lines, _) = self.visible_lines_for_session(s, scroll_y_px);
+                                self.selection_dirty_band(&lines, anchor, end)
+                            }
+                            _ => (READER_TOP_PAD, self.height - READER_TOP_PAD - READER_FOOTER_H),
+                        };
                         if let Screen::Reader(ref mut s) = self.screen {
                             s.selection = None;
                         }
-                        return self.handle_long_press_word(anchor_xy.0, anchor_xy.1, fonts);
+                        let res = self.handle_long_press_word(anchor_xy.0, anchor_xy.1, fonts);
+                        if matches!(res, UpdateResult::None) {
+                            return if scroll_y_px > 0 {
+                                UpdateResult::Redraw { flashing: false }
+                            } else {
+                                UpdateResult::RedrawRegion {
+                                    top_y: dirty.0,
+                                    height: dirty.1,
+                                    mode: RefreshMode::Auto,
+                                }
+                            };
+                        }
+                        return res;
                     }
                     if let Screen::Reader(ref mut s) = self.screen {
                         if let Some(ref mut sel) = s.selection {
@@ -2103,6 +2167,16 @@ impl App {
                             sel.context = context;
                             sel.phase = SelectionPhase::ActionBar;
                         }
+                    }
+                    UpdateResult::Redraw { flashing: false }
+                }
+                InputEvent::KeyPrevPage
+                | InputEvent::KeyNextPage
+                | InputEvent::Tap { .. }
+                | InputEvent::LongPress { .. } => {
+                    // Escape hatch: if HoldEnd was ever dropped, do not soft-lock the reader.
+                    if let Screen::Reader(ref mut s) = self.screen {
+                        s.selection = None;
                     }
                     UpdateResult::Redraw { flashing: false }
                 }
@@ -2669,8 +2743,6 @@ impl App {
                 } else {
                     active = i;
                 }
-            } else {
-                break;
             }
         }
         active
@@ -2753,7 +2825,7 @@ impl App {
             s.toc_expanded = Self::toc_expand_ancestors(&s.book.toc, active);
             let visible = Self::toc_visible_indices(&s.book.toc, &s.toc_expanded);
             let vis_pos = visible.iter().position(|&idx| idx == active).unwrap_or(0);
-            let max_px = ((visible.len() as i32) * TOC_ROW_H - vp_h).max(0);
+            let max_px = Self::toc_max_scroll_for_len(visible.len(), vp_h);
             let initial_px = ((vis_pos as i32 - 2).max(0) * TOC_ROW_H).clamp(0, max_px);
             s.toc_pending_scroll_px = None;
             s.menu_state = ReaderMenuState::Toc {
@@ -2895,7 +2967,7 @@ impl App {
                     let list_bottom = panel_bottom - 12;
                     if let Screen::Reader(ref mut s) = self.screen {
                         let vis_len = Self::toc_visible_indices(&s.book.toc, &s.toc_expanded).len();
-                        let max_px = ((vis_len as i32) * TOC_ROW_H - vp_h).max(0);
+                        let max_px = Self::toc_max_scroll_for_len(vis_len, vp_h);
                         if max_px > 0 {
                             let base_px = s.toc_pending_scroll_px.unwrap_or(scroll_px);
                             let target_px = if start_x >= self.width - TOC_SCROLLBAR_HIT_W {
@@ -2948,7 +3020,7 @@ impl App {
                     let mut changed = false;
                     if let Screen::Reader(ref mut s) = self.screen {
                         let vis_len = Self::toc_visible_indices(&s.book.toc, &s.toc_expanded).len();
-                        let max_px = ((vis_len as i32) * TOC_ROW_H - vp_h).max(0);
+                        let max_px = Self::toc_max_scroll_for_len(vis_len, vp_h);
                         let next = (scroll_px + step_px).min(max_px);
                         if next != scroll_px {
                             s.menu_state = ReaderMenuState::Toc { scroll_px: next };
@@ -3060,7 +3132,7 @@ impl App {
                 }
                 return UpdateResult::Redraw { flashing: false };
             }
-            if x >= set_x0 - 10 && x <= set_x1 + 10 {
+            if self.is_reader_menu_tap(x, y) || (x >= set_x0 - 10 && x <= set_x1 + 10) {
                 let opening = !matches!(
                     self.screen,
                     Screen::Reader(ReaderSession { menu_state: ReaderMenuState::TopBar, .. })
@@ -3074,20 +3146,6 @@ impl App {
                 }
                 // Wrapper: GC16 partial full-screen on open/close
                 // (user-local GL16 band ghosted; see library menu).
-                return UpdateResult::Redraw { flashing: opening };
-            }
-            if self.is_reader_menu_tap(x, y) {
-                let opening = !matches!(
-                    self.screen,
-                    Screen::Reader(ReaderSession { menu_state: ReaderMenuState::TopBar, .. })
-                );
-                if let Screen::Reader(ref mut s) = self.screen {
-                    s.menu_state = if s.menu_state == ReaderMenuState::TopBar {
-                        ReaderMenuState::Closed
-                    } else {
-                        ReaderMenuState::TopBar
-                    };
-                }
                 return UpdateResult::Redraw { flashing: opening };
             }
             return UpdateResult::None;
@@ -3247,7 +3305,7 @@ impl App {
             } else {
                 UpdateResult::None
             };
-        } else if row >= 260 && row < 350 && x > self.width - MENU_SIDE_MARGIN - OVERLAY_BTN_W - 60
+        } else if row >= 260 && row < 350 && x >= self.width - MENU_SIDE_MARGIN - DISPLAY_NIGHT_TOGGLE_W
         {
             self.toggle_night_mode();
             return UpdateResult::Redraw { flashing: true };
@@ -3318,7 +3376,7 @@ impl App {
         let action = match self.screen {
             Screen::Reader(ref mut s) => {
                 let visible = Self::toc_visible_indices(&s.book.toc, &s.toc_expanded);
-                let max_px = ((visible.len() as i32) * TOC_ROW_H - vp_h).max(0);
+                let max_px = Self::toc_max_scroll_for_len(visible.len(), vp_h);
                 let cur_px = scroll_px.clamp(0, max_px);
 
                 // Tap on right-side scrollbar track jumps proportionally
@@ -3362,7 +3420,7 @@ impl App {
                                 }
                                 let new_vis_len =
                                     Self::toc_visible_indices(&s.book.toc, &s.toc_expanded).len();
-                                let new_max_px = ((new_vis_len as i32) * TOC_ROW_H - vp_h).max(0);
+                                let new_max_px = Self::toc_max_scroll_for_len(new_vis_len, vp_h);
                                 s.menu_state = ReaderMenuState::Toc {
                                     scroll_px: cur_px.clamp(0, new_max_px),
                                 };
@@ -3443,23 +3501,23 @@ impl App {
     }
 
     fn reflow_current_chapter(&mut self, fonts: Option<&FontSet>) {
-        let (paragraphs, old_para) = match self.screen {
-            Screen::Reader(ref s) => {
-                let para = s
-                    .pages
-                    .get(s.page_idx)
-                    .map(|p| p.first_para_idx)
-                    .unwrap_or(0);
-                (s.paragraphs.clone(), para)
-            }
-            _ => return,
-        };
-        let new_pages = self.layout_paragraphs(&paragraphs, fonts);
-        let new_page_idx = page_for_para(&new_pages, old_para);
+        let width = self.width;
+        let height = self.height;
+        let settings = self.state.settings.clone();
         if let Screen::Reader(ref mut s) = self.screen {
+            let old_para = s
+                .pages
+                .get(s.page_idx)
+                .map(|p| p.first_para_idx)
+                .unwrap_or(0);
+            let new_pages =
+                Self::layout_paragraphs_with(width, height, &settings, &s.paragraphs, fonts);
+            let new_page_idx = page_for_para(&new_pages, old_para);
             s.pages = new_pages;
             s.page_idx = new_page_idx;
             s.book_page_counts = None;
+        } else {
+            return;
         }
         if self.state.progress_mode != ProgressMode::ChapterPage {
             self.ensure_book_page_counts(fonts);
@@ -3506,6 +3564,7 @@ impl App {
                         s.pages = pages;
                         s.page_idx = last;
                     }
+                    self.error_banner = None;
                     self.record_current_progress();
                     if self.next_turn_flashing() {
                         UpdateResult::RedrawMode {
@@ -3580,6 +3639,7 @@ impl App {
                 }
             }
         } else {
+            self.error_banner = None;
             self.record_current_progress();
             if self.next_turn_flashing() {
                 UpdateResult::RedrawMode {
@@ -4465,6 +4525,7 @@ impl App {
         let body_w = box_w as f32;
 
         if let Some(err_msg) = err_opt {
+            canvas.set_clip_y(body_top, body_bottom);
             let lines = wrap_paragraph_lines(|s| fonts.measure_text(s, 36.0), err_msg, body_w);
             let mut cy = body_top + 40;
             canvas.draw_text_line_bold(fonts, box_x, cy, "暂不可用", 40.0, COLOR_BLACK);
@@ -4473,6 +4534,7 @@ impl App {
                 canvas.draw_text_line(fonts, box_x, cy, &line, 36.0, COLOR_BLACK);
                 cy += 52;
             }
+            canvas.clear_clip_y();
             sel.max_scroll = 0;
             sel.scroll = 0;
         } else if let Some(md) = text_opt {
@@ -4493,7 +4555,13 @@ impl App {
                         if !rows.is_empty() {
                             rows.push((VisualRow::Spacer, 18));
                         }
-                        rows.push((VisualRow::Heading(h), 58));
+                        for hl in wrap_paragraph_lines(
+                            |s| fonts.measure_text_styled(s, head_size, true),
+                            &h,
+                            body_w,
+                        ) {
+                            rows.push((VisualRow::Heading(hl), 58));
+                        }
                     }
                     AiBlock::Bullet(spans) => {
                         let wrapped = wrap_rich_spans(fonts, &spans, text_size, body_w - 36.0);
@@ -4523,8 +4591,9 @@ impl App {
             sel.scroll = sel.scroll.clamp(0, sel.max_scroll);
 
             let mut cy = body_top - sel.scroll;
+            canvas.set_clip_y(body_top, body_bottom);
             for (row, rh) in &rows {
-                if cy >= body_top - 4 && cy + *rh <= body_bottom + 4 {
+                if cy + *rh > body_top && cy < body_bottom {
                     match row {
                         VisualRow::Heading(h) => {
                             canvas.draw_text_line_bold(fonts, box_x, cy, h, head_size, COLOR_BLACK);
@@ -4550,6 +4619,7 @@ impl App {
                 }
                 cy += *rh;
             }
+            canvas.clear_clip_y();
 
             self.draw_scrollbar(canvas, rect, body_top, body_bottom, sel.scroll, total_h);
         }
@@ -4624,9 +4694,10 @@ impl App {
         // Track
         canvas.fill_rect(track_x, track_top, track_w, track_h, COLOR_LIGHT_GRAY);
 
-        // Proportional thumb
+        // Proportional thumb (guard min <= max when track_h < 56)
+        let min_thumb = 56.min(track_h);
         let thumb_h = ((track_h as f32 * (track_h as f32 / total_h as f32)).round() as i32)
-            .clamp(56, track_h);
+            .clamp(min_thumb, track_h);
         let frac = (scroll_y as f32 / max_scroll as f32).clamp(0.0, 1.0);
         let thumb_y = track_top + ((track_h - thumb_h) as f32 * frac).round() as i32;
         canvas.fill_rect(track_x - 1, thumb_y, track_w + 2, thumb_h, COLOR_DARK);
@@ -4816,42 +4887,43 @@ impl App {
         card.local_scroll = card.local_scroll.clamp(0, card.local_max_scroll);
 
         let mut cy = body_top - card.local_scroll;
+        canvas.set_clip_y(body_top, body_bottom);
         for (row, rh) in &rows {
             if cy + *rh > body_top && cy < body_bottom {
-                // Only draw rows fully inside vertical clip bounds for crispness
-                if cy >= body_top - 4 && cy + *rh <= body_bottom + 4 {
-                    match row {
-                        DictRow::Text {
-                            text,
-                            size,
-                            bold,
-                            color,
-                        } => {
-                            if *bold {
-                                canvas.draw_text_line_bold(fonts, body_x, cy, text, *size, *color);
-                            } else {
-                                canvas.draw_text_line(fonts, body_x, cy, text, *size, *color);
-                            }
+                match row {
+                    DictRow::Text {
+                        text,
+                        size,
+                        bold,
+                        color,
+                    } => {
+                        if *bold {
+                            canvas.draw_text_line_bold(fonts, body_x, cy, text, *size, *color);
+                        } else {
+                            canvas.draw_text_line(fonts, body_x, cy, text, *size, *color);
                         }
-                        DictRow::RootBanner { text } => {
-                            let bw = body_w.round() as i32;
-                            canvas.fill_rect(body_x, cy, bw, 60, COLOR_SOFT_BG);
-                            canvas.fill_rect(body_x, cy, 8, 60, COLOR_BLACK);
-                            canvas.draw_text_line_bold(
-                                fonts,
-                                body_x + 22,
-                                cy + 10,
-                                text,
-                                36.0,
-                                COLOR_BLACK,
-                            );
-                        }
-                        DictRow::Spacer => {}
                     }
+                    DictRow::RootBanner { text } => {
+                        let bw = body_w.round() as i32;
+                        canvas.fill_rect(body_x, cy, bw, 60, COLOR_SOFT_BG);
+                        canvas.fill_rect(body_x, cy, 8, 60, COLOR_BLACK);
+                        let banner_text =
+                            fonts.truncate_text_styled(text, 36.0, true, (body_w - 32.0).max(40.0));
+                        canvas.draw_text_line_bold(
+                            fonts,
+                            body_x + 22,
+                            cy + 10,
+                            &banner_text,
+                            36.0,
+                            COLOR_BLACK,
+                        );
+                    }
+                    DictRow::Spacer => {}
                 }
             }
             cy += *rh;
         }
+        canvas.clear_clip_y();
 
         self.draw_scrollbar(
             canvas,
@@ -4953,6 +5025,7 @@ impl App {
         let body_w = box_w as f32;
 
         if let Some(ref err_msg) = card.ai_error {
+            canvas.set_clip_y(body_top, body_bottom);
             let lines = wrap_paragraph_lines(|s| fonts.measure_text(s, 36.0), err_msg, body_w);
             let mut cy = body_top + 40;
             canvas.draw_text_line_bold(fonts, box_x, cy, "AI 解释暂不可用", 40.0, COLOR_BLACK);
@@ -4961,6 +5034,7 @@ impl App {
                 canvas.draw_text_line(fonts, box_x, cy, &line, 36.0, COLOR_BLACK);
                 cy += 52;
             }
+            canvas.clear_clip_y();
             card.ai_max_scroll = 0;
             card.ai_scroll = 0;
         } else if let Some(ref md) = card.ai_text {
@@ -4981,7 +5055,13 @@ impl App {
                         if !rows.is_empty() {
                             rows.push((VisualRow::Spacer, 18));
                         }
-                        rows.push((VisualRow::Heading(h), 52));
+                        for hl in wrap_paragraph_lines(
+                            |s| fonts.measure_text_styled(s, head_size, true),
+                            &h,
+                            body_w,
+                        ) {
+                            rows.push((VisualRow::Heading(hl), 52));
+                        }
                     }
                     AiBlock::Bullet(spans) => {
                         let wrapped = wrap_rich_spans(fonts, &spans, text_size, body_w - 34.0);
@@ -5011,8 +5091,9 @@ impl App {
             card.ai_scroll = card.ai_scroll.clamp(0, card.ai_max_scroll);
 
             let mut cy = body_top - card.ai_scroll;
+            canvas.set_clip_y(body_top, body_bottom);
             for (row, rh) in &rows {
-                if cy >= body_top - 4 && cy + *rh <= body_bottom + 4 {
+                if cy + *rh > body_top && cy < body_bottom {
                     match row {
                         VisualRow::Heading(h) => {
                             canvas.draw_text_line_bold(fonts, box_x, cy, h, head_size, COLOR_BLACK);
@@ -5038,6 +5119,7 @@ impl App {
                 }
                 cy += *rh;
             }
+            canvas.clear_clip_y();
 
             self.draw_scrollbar(canvas, rect, body_top, body_bottom, card.ai_scroll, total_h);
         }
@@ -5744,14 +5826,14 @@ impl App {
             38.0,
             COLOR_BLACK,
         );
-        let toggle_x = self.width - MENU_SIDE_MARGIN - 230;
-        canvas.fill_rect(toggle_x, toggle_y - 20, 230, 76, COLOR_SOFT_BG);
-        canvas.draw_rect_border(toggle_x, toggle_y - 20, 230, 76, 2, COLOR_BLACK);
+        let toggle_x = self.width - MENU_SIDE_MARGIN - DISPLAY_NIGHT_TOGGLE_W;
+        canvas.fill_rect(toggle_x, toggle_y - 20, DISPLAY_NIGHT_TOGGLE_W, 76, COLOR_SOFT_BG);
+        canvas.draw_rect_border(toggle_x, toggle_y - 20, DISPLAY_NIGHT_TOGGLE_W, 76, 2, COLOR_BLACK);
         canvas.draw_text_centered(
             fonts,
             toggle_x,
             toggle_y - 20,
-            230,
+            DISPLAY_NIGHT_TOGGLE_W,
             76,
             if self.state.night_mode {
                 "● 开启"
@@ -5946,8 +6028,9 @@ impl App {
             canvas.fill_rect(track_x, track_top, track_w, track_h, COLOR_LIGHT_GRAY);
 
             let total_h = (total as i32 * TOC_ROW_H).max(viewport_h) as f32;
+            let min_thumb = 56.min(track_h);
             let thumb_h = ((track_h as f32 * (viewport_h as f32 / total_h)).round() as i32)
-                .clamp(56, track_h);
+                .clamp(min_thumb, track_h);
             let frac = (scroll_px as f32 / max_px.max(1) as f32).clamp(0.0, 1.0);
             let thumb_y = track_top + ((track_h - thumb_h) as f32 * frac).round() as i32;
             canvas.fill_rect(track_x - 1, thumb_y, track_w + 2, thumb_h, COLOR_DARK);
@@ -8426,5 +8509,78 @@ mod tests {
             app.handle_event(InputEvent::Tap { x: 10, y: 10 }, None),
             UpdateResult::Redraw { flashing: false }
         );
+    }
+
+    #[test]
+    fn review_regression_scrollbar_toggle_city_picker_and_drag_escape() {
+        let mut app = mock_app(Vec::new());
+
+        // 1. draw_scrollbar must not panic when track height < 56.
+        let mut canvas = Canvas::new(1264, 1680);
+        let rect = CardRect {
+            x: 100,
+            y: 100,
+            w: 1000,
+            h: 200,
+        };
+        app.draw_scrollbar(&mut canvas, &rect, 100, 145, 0, 500);
+
+        // 2. City picker row 6 bottom must not overlap footer_top.
+        let row6 = app.city_picker_cell_rect(CITY_PICKER_ROWS * CITY_PICKER_COLS - 1);
+        let footer_top = TOP_BAR_H + CITY_PICKER_H - CITY_PICKER_FOOTER_H;
+        assert!(
+            row6.y + row6.h <= footer_top,
+            "row6 bottom {} > footer_top {footer_top}",
+            row6.y + row6.h
+        );
+
+        // 3. Night-mode toggle left edge (x = 990) must toggle night mode.
+        let mut sess = mock_session();
+        sess.menu_state = ReaderMenuState::DisplaySettings;
+        app.screen = Screen::Reader(sess);
+        let before_night = app.state.night_mode;
+        let _ = app.handle_event(InputEvent::Tap { x: 990, y: TOP_BAR_H + 300 }, None);
+        assert_ne!(app.state.night_mode, before_night);
+
+        // 4. SelectionPhase::Dragging escapes on KeyNextPage / Tap.
+        let mut sess2 = mock_session();
+        sess2.selection = Some(TextSelection {
+            anchor: TextPos {
+                page_idx: 0,
+                line_idx: 0,
+                word_idx: 0,
+            },
+            end: TextPos {
+                page_idx: 0,
+                line_idx: 0,
+                word_idx: 1,
+            },
+            anchor_xy: (100, 100),
+            phase: SelectionPhase::Dragging,
+            selected_text: String::new(),
+            context: String::new(),
+            scroll_y_px: 0,
+            allow_corner_scroll: false,
+            was_in_corner: false,
+            translate_text: None,
+            translate_error: None,
+            translate_cached: false,
+            explain_text: None,
+            explain_error: None,
+            explain_cached: false,
+            scroll: 0,
+            max_scroll: 0,
+            body_top: 0,
+            body_h: 0,
+            drag_state: None,
+        });
+        app.screen = Screen::Reader(sess2);
+        let res = app.handle_event(InputEvent::KeyNextPage, None);
+        assert_eq!(res, UpdateResult::Redraw { flashing: false });
+        if let Screen::Reader(ref s) = app.screen {
+            assert!(s.selection.is_none(), "dragging state must clear on escape");
+        } else {
+            panic!("expected Reader screen");
+        }
     }
 }

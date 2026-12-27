@@ -5739,6 +5739,24 @@ pub fn find_location_path(name: &str) -> Option<(usize, usize)> {
     None
 }
 
+#[allow(dead_code)]
+pub fn find_location_path_near(name: &str, lat: f64, lon: f64) -> Option<(usize, usize)> {
+    let mut best: Option<((usize, usize), f64)> = None;
+    for (pi, p) in PROVINCES.iter().enumerate() {
+        for (ci, c) in p.cities.iter().enumerate() {
+            for k in c.counties {
+                if k.name == name {
+                    let d = (k.lat - lat).powi(2) + (k.lon - lon).powi(2);
+                    if best.map(|(_, bd)| d < bd).unwrap_or(true) {
+                        best = Some(((pi, ci), d));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(idx, _)| idx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5755,5 +5773,13 @@ mod tests {
         let (pi, ci) = find_location_path("蔚县").expect("蔚县 must exist");
         assert_eq!(PROVINCES[pi].name, "河北");
         assert_eq!(PROVINCES[pi].cities[ci].name, "张家口");
+
+        let (xpi, xci) = find_location_path_near("长安", 34.16, 108.94).expect("西安长安");
+        assert_eq!(PROVINCES[xpi].name, "陕西");
+        assert_eq!(PROVINCES[xpi].cities[xci].name, "西安");
+
+        let (spi, sci) = find_location_path_near("长安", 38.05, 114.54).expect("石家庄长安");
+        assert_eq!(PROVINCES[spi].name, "河北");
+        assert_eq!(PROVINCES[spi].cities[sci].name, "石家庄");
     }
 }

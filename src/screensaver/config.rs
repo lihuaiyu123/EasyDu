@@ -161,8 +161,8 @@ impl ScreensaverConfig {
             .collect();
         self.qweather_host = self
             .qweather_host
-            .filter(|h| valid_qweather_host(h.trim()))
-            .map(|h| h.trim().to_string());
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| valid_qweather_host(h));
         self.qweather_key = self
             .qweather_key
             .filter(|k| valid_qweather_key(k.trim()))
@@ -176,8 +176,16 @@ impl ScreensaverConfig {
             return None;
         }
         let raw = fs::read_to_string(path).ok()?;
-        let parsed: Self = serde_json::from_str(&raw).ok()?;
-        Some(parsed.normalize())
+        match serde_json::from_str::<Self>(&raw) {
+            Ok(parsed) => Some(parsed.normalize()),
+            Err(err) => {
+                eprintln!(
+                    "[easydu] warning: failed to parse screensaver config {}: {err}",
+                    path.display()
+                );
+                None
+            }
+        }
     }
 
     pub fn load_default() -> Self {

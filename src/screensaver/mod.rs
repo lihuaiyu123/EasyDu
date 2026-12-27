@@ -93,14 +93,36 @@ fn now_unix() -> i64 {
 
 fn atomic_write_json<T: Serialize>(path: &Path, val: &T) {
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(val) {
-        let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, json).is_ok() && fs::rename(&tmp, path).is_ok() {
-            crate::state::sync_parent_dir(path);
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
         }
     }
+    let json = match serde_json::to_string_pretty(val) {
+        Ok(j) => j,
+        Err(err) => {
+            eprintln!("[easydu] failed to serialize {}: {err}", path.display());
+            return;
+        }
+    };
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        eprintln!("[easydu] failed to write temp {}: {err}", tmp.display());
+        let _ = fs::remove_file(&tmp);
+        return;
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        eprintln!("[easydu] failed to rename {} -> {}: {err}", tmp.display(), path.display());
+        let _ = fs::remove_file(&tmp);
+        return;
+    }
+    crate::state::sync_parent_dir(path);
 }
 
 fn fallback_thoughts() -> Vec<ThoughtItem> {
@@ -377,7 +399,7 @@ impl ScreensaverManager {
             let (tx, rx) = mpsc::channel();
             self.bg_rx = Some(rx);
             thread::spawn(move || {
-                let res = fetch_weather(&cfg, now_unix());
+                let res = fetch_weather(&cfg, now_unix(), None);
                 let _ = tx.send((day, loc, res));
             });
         }
@@ -485,7 +507,7 @@ impl ScreensaverManager {
         let (tx, rx) = mpsc::channel();
         self.bg_rx = Some(rx);
         thread::spawn(move || {
-            let res = fetch_weather(&cfg, now_unix());
+            let res = fetch_weather(&cfg, now_unix(), None);
             let _ = tx.send((day, loc, res));
         });
     }
@@ -585,19 +607,36 @@ impl ScreensaverManager {
 
     /// Silent RTC wakeup cycle: keep frontlight off, briefly enable Wi-Fi if needed,
     /// fetch weather (bounded budget), redraw screensaver, restore Wi-Fi, re-arm RTC, sleep.
+    /// Returns `true` if a user wake event was detected and the caller should restore the reader.
     pub fn on_rtc_alarm_wake(
         &mut self,
         canvas: &mut Canvas,
         fonts: &FontSet,
         fb: &mut Framebuffer,
-    ) {
+        power_rx: &std::sync::mpsc::Receiver<crate::device::PowerEvent>,
+    ) -> bool {
+        let check_user_wake = || -> bool {
+            while let Ok(ev) = power_rx.try_recv() {
+                if matches!(
+                    ev,
+                    crate::device::PowerEvent::OutOfScreenSaver
+                        | crate::device::PowerEvent::Resuming
+                ) {
+                    return true;
+                }
+            }
+            false
+        };
         if !self.config.enabled {
             // Alarm armed before disabling: go straight back to
             // sleep without drawing/fetching/re-arming.
             self.pending_alarm_epoch = None;
             self.pending_alarm_day = None;
+            if check_user_wake() {
+                return true;
+            }
             device::trigger_sleep();
-            return;
+            return false;
         }
         eprintln!("[easydu] RTC alarm wakeup cycle started");
         device::set_frontlight(0);
@@ -609,11 +648,14 @@ impl ScreensaverManager {
 
         let wifi_was_on = device::get_wifi_enabled().unwrap_or(false);
         let done = Arc::new(AtomicBool::new(false));
+        let emergency_slept = Arc::new(AtomicBool::new(false));
         let done_wd = Arc::clone(&done);
+        let em_wd = Arc::clone(&emergency_slept);
         thread::spawn(move || {
             thread::sleep(Duration::from_secs(55));
             if !done_wd.load(Ordering::SeqCst) {
                 eprintln!("[easydu] RTC wakeup watchdog triggered emergency sleep");
+                em_wd.store(true, Ordering::SeqCst);
                 device::set_frontlight(0);
                 if !wifi_was_on {
                     device::set_wifi_enabled(false);
@@ -626,7 +668,9 @@ impl ScreensaverManager {
 
         let start = Instant::now();
         let budget = Duration::from_secs(35);
+        let deadline = start + budget;
         let mut turned_wifi_on = false;
+        let mut user_woke = false;
 
         if self.config.weather && is_configured(&self.config) {
             if !device::has_network_route() && (wifi_was_on || self.config.wake_wifi) {
@@ -636,19 +680,23 @@ impl ScreensaverManager {
                 }
                 let wifi_deadline = start + Duration::from_secs(20);
                 while Instant::now() < wifi_deadline && !device::has_network_route() {
+                    if check_user_wake() {
+                        user_woke = true;
+                        break;
+                    }
                     device::set_frontlight(0);
                     thread::sleep(Duration::from_millis(500));
                 }
             }
 
-            if device::has_network_route() && start.elapsed() < budget {
+            if !user_woke && device::has_network_route() && start.elapsed() < budget {
                 let now = now_unix();
                 let day = day_at(now, self.config.utc_offset);
                 let loc = location_key(&self.config);
                 self.state.attempt_day = Some(day);
                 self.state.attempt_location = Some(loc.clone());
                 self.save_state();
-                let res = fetch_weather(&self.config, now);
+                let res = fetch_weather(&self.config, now, Some(deadline));
                 self.merge_weather(day, &loc, res);
             }
         }
@@ -657,14 +705,24 @@ impl ScreensaverManager {
             device::set_wifi_enabled(false);
         }
 
+        done.store(true, Ordering::SeqCst);
+        self.schedule_daily_alarm();
+
+        if user_woke || check_user_wake() {
+            eprintln!("[easydu] RTC wakeup interrupted by user wake");
+            return true;
+        }
+        if emergency_slept.load(Ordering::SeqCst) {
+            eprintln!("[easydu] RTC wakeup watchdog already slept; skipping redraw/sleep");
+            return false;
+        }
+
         let cur = self.thoughts.current().cloned();
         let _ = self.draw_current(canvas, fonts, fb, cur.as_ref());
         device::set_frontlight(0);
-        self.schedule_daily_alarm();
-
-        done.store(true, Ordering::SeqCst);
         device::trigger_sleep();
         eprintln!("[easydu] RTC alarm wakeup cycle finished");
+        false
     }
 }
 

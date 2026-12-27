@@ -60,6 +60,25 @@ impl Default for AiConfig {
     }
 }
 
+use std::io::Read;
+
+const MAX_CONFIG_FILE_BYTES: u64 = 64 * 1024;
+const MAX_KEY_FILE_BYTES: u64 = 4 * 1024;
+
+fn read_text_limited(path: &Path, max_bytes: u64) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max_bytes {
+        eprintln!(
+            "[easydu-ai] warning: {} exceeds {max_bytes} bytes, ignoring",
+            path.display()
+        );
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 impl AiConfig {
     /// Clamp numeric fields to sane ranges regardless of config file values.
     pub fn clamped(mut self) -> Self {
@@ -74,7 +93,7 @@ impl AiConfig {
     }
 
     pub fn load(path: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
+        let Some(raw) = read_text_limited(path, MAX_CONFIG_FILE_BYTES) else {
             return Self::default();
         };
         serde_json::from_str::<AiConfig>(&raw)
@@ -89,10 +108,12 @@ impl AiConfig {
     pub fn read_api_key(&self) -> Option<String> {
         let candidates = [self.api_key_file.as_str(), FALLBACK_KEY_PATH];
         for path in candidates {
-            if let Ok(raw) = fs::read_to_string(path) {
-                let trimmed = raw.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
+            if let Some(raw) = read_text_limited(Path::new(path), MAX_KEY_FILE_BYTES) {
+                if let Some(line) = raw.lines().map(str::trim).find(|l| !l.is_empty()) {
+                    if line.bytes().all(|b| b.is_ascii_graphic()) {
+                        return Some(line.to_string());
+                    }
+                    eprintln!("[easydu-ai] warning: key file contains invalid characters");
                 }
             }
         }

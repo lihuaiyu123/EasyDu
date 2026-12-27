@@ -39,10 +39,12 @@ struct MmapFile {
 impl MmapFile {
     fn open_readonly(path: &str) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| format!("open {path} failed: {e}"))?;
-        let len = file
+        let len_u64 = file
             .metadata()
             .map_err(|e| format!("stat {path} failed: {e}"))?
-            .len() as usize;
+            .len();
+        let len = usize::try_from(len_u64)
+            .map_err(|_| format!("font file {path} is too large to map"))?;
         if len == 0 {
             return Err(format!("font file {path} is empty"));
         }
@@ -384,10 +386,13 @@ pub struct Canvas {
 
 impl Canvas {
     pub fn new(width: usize, height: usize) -> Self {
+        let total = width
+            .checked_mul(height)
+            .expect("canvas dimensions overflow");
         Self {
             width,
             height,
-            pixels: vec![255u8; width * height],
+            pixels: vec![255u8; total],
             clip_y0: 0,
             clip_y1: height as i32,
         }
@@ -654,9 +659,37 @@ impl Canvas {
         color: u8,
     ) -> i32 {
         let end = self.draw_text_line_mode(fonts, x, y, text, size, color, 1);
-        // Subtle faux-bold pass only if system bold TTF is absent
+        // Subtle faux-bold pass when either Latin or CJK bold TTF is absent
+        // (checked per-script inside draw_faux_bold_missing_script).
         if !fonts.has_bold() {
             self.draw_text_line_mode(fonts, x + 1, y, text, size, color, 0);
+        } else if fonts.latin_bold.is_none() || fonts.cjk_bold.is_none() {
+            let need_latin = fonts.latin_bold.is_none();
+            let need_cjk = fonts.cjk_bold.is_none();
+            let scale = PxScale::from(size);
+            let (ascent, _) = fonts.line_metrics(size);
+            let baseline = y as f32 + ascent;
+            let mut cursor_x = x as f32;
+            for ch in text.chars() {
+                let (font, gid) = fonts.pick_font_ref_mode(ch, 1);
+                let is_latin = ch.is_ascii();
+                let do_faux = (is_latin && need_latin) || (!is_latin && need_cjk);
+                if do_faux {
+                    let glyph = gid.with_scale_and_position(scale, point(cursor_x + 1.0, baseline));
+                    if let Some(outlined) = font.outline_glyph(glyph) {
+                        let bounds = outlined.px_bounds();
+                        let ox = bounds.min.x.floor() as i32;
+                        let oy = bounds.min.y.floor() as i32;
+                        outlined.draw(|gx, gy, cov| {
+                            let alpha = (cov.clamp(0.0, 1.0) * 255.0).round() as u8;
+                            if alpha > 0 {
+                                self.blend_pixel(ox + gx as i32, oy + gy as i32, color, alpha);
+                            }
+                        });
+                    }
+                }
+                cursor_x += font.as_scaled(scale).h_advance(gid);
+            }
         }
         end
     }

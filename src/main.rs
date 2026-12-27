@@ -220,7 +220,42 @@ fn run() -> Result<(), String> {
                 }
                 PowerEvent::WakeupFromSuspend => {
                     if in_screensaver && screensaver.is_alarm_due() {
-                        screensaver.on_rtc_alarm_wake(&mut canvas, &fonts, &mut fb);
+                        // Brief grace wait: if user manually woke the device during the
+                        // alarm window, OutOfScreenSaver/Resuming arrives right after.
+                        let mut manual_wake = false;
+                        if let Ok(next_ev) = power_rx.recv_timeout(Duration::from_millis(150)) {
+                            if matches!(
+                                next_ev,
+                                PowerEvent::OutOfScreenSaver | PowerEvent::Resuming
+                            ) {
+                                manual_wake = true;
+                            }
+                        }
+                        if manual_wake
+                            || screensaver.on_rtc_alarm_wake(&mut canvas, &fonts, &mut fb, &power_rx)
+                        {
+                            eprintln!("[easydu] powerd: waking up (aborted RTC alarm), restoring reader");
+                            in_screensaver = false;
+                            sleep_triggered_at = None;
+                            last_activity = Instant::now();
+                            last_screensaver_timeout_reset = Instant::now();
+                            input.drain_stale();
+                            if let Some(level) = saved_frontlight.take() {
+                                app.restore_frontlight(level);
+                            }
+                            app.render(&mut canvas, &fonts);
+                            if draw_failed(
+                                fb.draw_y8_mode(
+                                    &canvas.pixels,
+                                    width,
+                                    height,
+                                    RefreshMode::Gc16Partial,
+                                ),
+                                &mut consecutive_draw_errors,
+                            ) {
+                                return Err("framebuffer draw failed repeatedly".into());
+                            }
+                        }
                     }
                 }
                 PowerEvent::OutOfScreenSaver | PowerEvent::Resuming => {
@@ -297,7 +332,12 @@ fn run() -> Result<(), String> {
         let Some(ev) = ev_opt else {
             if !in_screensaver && app.warm_next_visible_cover() {
                 app.render(&mut canvas, &fonts);
-                let _ = fb.draw_y8(&canvas.pixels, width, height, false);
+                if draw_failed(
+                    fb.draw_y8(&canvas.pixels, width, height, false),
+                    &mut consecutive_draw_errors,
+                ) {
+                    return Err("framebuffer draw failed repeatedly".into());
+                }
             }
             continue;
         };

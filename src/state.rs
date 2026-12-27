@@ -11,7 +11,12 @@ pub const DEFAULT_STATE_PATH: &str = "/mnt/us/easydu/state.json";
 /// does not guarantee the rename is durable). Best-effort.
 pub(crate) fn sync_parent_dir(path: &Path) {
     if let Some(parent) = path.parent() {
-        if let Ok(dir) = fs::File::open(parent) {
+        let dir_path = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(dir) = fs::File::open(dir_path) {
             let _ = dir.sync_all();
         }
     }
@@ -238,10 +243,23 @@ impl AppState {
             eprintln!("[easydu] warning: state {} too large, using defaults", path.display());
             return Self::default();
         }
-        let Ok(content) = fs::read_to_string(path) else {
-            return Self::default();
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Self::default();
+            }
+            Err(err) => {
+                let bak = PathBuf::from(format!("{}.bak", path.display()));
+                let _ = fs::copy(path, &bak);
+                eprintln!(
+                    "[easydu] warning: failed to read state {}: {err}; backed up to {}",
+                    path.display(),
+                    bak.display()
+                );
+                return Self::default();
+            }
         };
-        match serde_json::from_str::<AppState>(&content) {
+        match serde_json::from_slice::<AppState>(&bytes) {
             Ok(state) => state.clamped(),
             Err(err) => {
                 // Preserve the corrupt file for inspection/recovery before

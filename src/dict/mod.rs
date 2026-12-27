@@ -43,6 +43,10 @@ fn fold_diacritics(word: &str) -> String {
         if is_combining_mark(c) {
             continue;
         }
+        if c.is_ascii() {
+            out.push(c);
+            continue;
+        }
         let lower: String = c.to_lowercase().collect();
         let folded: Option<&str> = match lower.as_str() {
             "à" | "á" | "â" | "ã" | "ä" | "å" | "ā" | "ă" | "ą" => Some("a"),
@@ -96,14 +100,22 @@ fn query_variants(raw_word: &str) -> Vec<String> {
     // Possessive: teacher's -> teacher. Only as a fallback
     // variant, so an exact dictionary entry still wins.
     // (teachers' already trims to teachers, which inflects.)
-    let stripped = if normalized.to_lowercase().ends_with("'s") {
-        Some(normalized[..normalized.len() - 2].to_string())
-    } else {
-        None
-    };
+    let stripped = normalized
+        .strip_suffix("'s")
+        .or_else(|| normalized.strip_suffix("'S"))
+        .map(str::to_string);
     if let Some(stripped) = stripped {
-        if stripped.chars().count() >= 2 && !variants.contains(&stripped) {
-            variants.push(stripped);
+        if stripped.chars().count() >= 2 {
+            if !variants.contains(&stripped) {
+                variants.push(stripped.clone());
+            }
+            let stripped_folded = fold_diacritics(&stripped);
+            if !stripped_folded.is_empty()
+                && stripped_folded != stripped
+                && !variants.contains(&stripped_folded)
+            {
+                variants.push(stripped_folded);
+            }
         }
     }
     variants

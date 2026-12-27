@@ -243,7 +243,7 @@ pub fn parse_qweather_forecast(
                 wind.and_then(|w| w.get("direction"))
                     .and_then(|d| d.get("degree")),
                 0.0,
-                359.0,
+                360.0,
             );
             let (code, cond) = qweather_condition(cur.get("condition"));
             result.code = code;
@@ -592,7 +592,33 @@ fn https_get_json(
         .map_err(|_| ("JSON".to_string(), "invalid JSON".to_string()))
 }
 
-pub fn fetch_weather(config: &ScreensaverConfig, epoch: i64) -> WeatherFetchResult {
+fn build_weather_agent(timeout: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .try_proxy_from_env(false)
+        .timeout(timeout)
+        .build()
+}
+
+fn remaining_agent(deadline: Option<std::time::Instant>) -> Option<ureq::Agent> {
+    let timeout = match deadline {
+        Some(dl) => {
+            let rem = dl.saturating_duration_since(std::time::Instant::now());
+            if rem < Duration::from_secs(2) {
+                return None;
+            }
+            rem.min(Duration::from_secs(WEATHER_TIMEOUT_SECS))
+        }
+        None => Duration::from_secs(WEATHER_TIMEOUT_SECS),
+    };
+    Some(build_weather_agent(timeout))
+}
+
+pub fn fetch_weather(
+    config: &ScreensaverConfig,
+    epoch: i64,
+    deadline: Option<std::time::Instant>,
+) -> WeatherFetchResult {
     if !is_configured(config) {
         return WeatherFetchResult {
             forecast_status: "credentials".to_string(),
@@ -600,31 +626,35 @@ pub fn fetch_weather(config: &ScreensaverConfig, epoch: i64) -> WeatherFetchResu
         };
     }
 
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .try_proxy_from_env(false)
-        .timeout(Duration::from_secs(WEATHER_TIMEOUT_SECS))
-        .build();
-
     let mut out = WeatherFetchResult::default();
     let qw_host = config.qweather_host.as_deref();
     let qw_key = config.qweather_key.as_deref();
+    let mut forecast_transport_failed = false;
 
     if config.weather_provider == "qweather" {
         if let (Some(host), Some(key)) = (qw_host, qw_key) {
             let loc = format!("/{:.2}/{:.2}", config.latitude, config.longitude);
-            let cur_res = https_get_json(
-                &agent,
-                host,
-                &format!("/weather/v1/current{loc}?lang=zh"),
-                Some(key),
-            );
-            let day_res = https_get_json(
-                &agent,
-                host,
-                &format!("/weather/v1/daily{loc}?days=1&lang=zh"),
-                Some(key),
-            );
+            let cur_res = match remaining_agent(deadline) {
+                Some(agent) => https_get_json(
+                    &agent,
+                    host,
+                    &format!("/weather/v1/current{loc}?lang=zh"),
+                    Some(key),
+                ),
+                None => Err(("timeout".to_string(), "budget exhausted".to_string())),
+            };
+            let day_res = match remaining_agent(deadline) {
+                Some(agent) => https_get_json(
+                    &agent,
+                    host,
+                    &format!("/weather/v1/daily{loc}?days=1&lang=zh"),
+                    Some(key),
+                ),
+                None => Err(("timeout".to_string(), "budget exhausted".to_string())),
+            };
+            if cur_res.is_err() && day_res.is_err() {
+                forecast_transport_failed = true;
+            }
             let (weather, cur_ok, day_ok) = parse_qweather_forecast(
                 cur_res.as_ref().ok(),
                 day_res.as_ref().ok(),
@@ -660,7 +690,11 @@ pub fn fetch_weather(config: &ScreensaverConfig, epoch: i64) -> WeatherFetchResu
              &current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,wind_direction_10m\
              &daily=temperature_2m_max,temperature_2m_min,weather_code,sunrise,sunset"
         );
-        match https_get_json(&agent, OPEN_METEO_FORECAST_HOST, &path, None) {
+        let res = match remaining_agent(deadline) {
+            Some(agent) => https_get_json(&agent, OPEN_METEO_FORECAST_HOST, &path, None),
+            None => Err(("timeout".to_string(), "budget exhausted".to_string())),
+        };
+        match res {
             Ok(val) => {
                 out.weather = parse_open_meteo_forecast(&val, config, epoch);
                 out.forecast_status = if out.weather.is_some() {
@@ -670,30 +704,41 @@ pub fn fetch_weather(config: &ScreensaverConfig, epoch: i64) -> WeatherFetchResu
                 };
             }
             Err((status, detail)) => {
+                forecast_transport_failed = true;
                 out.forecast_status = status;
                 out.forecast_detail = Some(detail);
             }
         }
     }
 
-    if let (Some(host), Some(key)) = (qw_host, qw_key) {
-        let loc = format!("/{:.2}/{:.2}?lang=zh", config.latitude, config.longitude);
-        match https_get_json(&agent, host, &format!("/airquality/v1/current{loc}"), Some(key)) {
-            Ok(val) => {
-                out.air = parse_qweather_air(&val, config, epoch);
-                out.air_status = Some(if out.air.is_some() { "ok" } else { "empty" }.to_string());
+    if forecast_transport_failed {
+        return out;
+    }
+
+    if config.weather_provider == "qweather" {
+        if let (Some(host), Some(key)) = (qw_host, qw_key) {
+            let loc = format!("/{:.2}/{:.2}?lang=zh", config.latitude, config.longitude);
+            if let Some(agent) = remaining_agent(deadline) {
+                match https_get_json(&agent, host, &format!("/airquality/v1/current{loc}"), Some(key)) {
+                    Ok(val) => {
+                        out.air = parse_qweather_air(&val, config, epoch);
+                        out.air_status = Some(if out.air.is_some() { "ok" } else { "empty" }.to_string());
+                    }
+                    Err((status, _)) => out.air_status = Some(status),
+                }
             }
-            Err((status, _)) => out.air_status = Some(status),
+            if let Some(agent) = remaining_agent(deadline) {
+                if let Ok(val) = https_get_json(
+                    &agent,
+                    host,
+                    &format!("/weatheralert/v1/current{loc}"),
+                    Some(key),
+                ) {
+                    out.warning = parse_qweather_warning(&val, epoch);
+                }
+            }
         }
-        if let Ok(val) = https_get_json(
-            &agent,
-            host,
-            &format!("/weatheralert/v1/current{loc}"),
-            Some(key),
-        ) {
-            out.warning = parse_qweather_warning(&val, epoch);
-        }
-    } else {
+    } else if let Some(agent) = remaining_agent(deadline) {
         let coords = format!(
             "latitude={:.2}&longitude={:.2}&timezone=auto",
             config.latitude, config.longitude
@@ -747,7 +792,7 @@ pub fn condition_text(code: Option<i32>) -> Option<&'static str> {
 
 pub fn wind_text(degrees: Option<f64>, speed: Option<f64>) -> Option<String> {
     let speed = speed?;
-    if speed < 1.0 {
+    if speed <= 1.0 {
         return Some("静风 0级".to_string());
     }
     const WIND_DIRS: [&str; 8] = ["北", "东北", "东", "东南", "南", "西南", "西", "西北"];
@@ -900,6 +945,7 @@ mod tests {
     #[test]
     fn clothing_and_wind_edge_cases() {
         assert_eq!(wind_text(Some(0.0), Some(0.5)).as_deref(), Some("静风 0级"));
+        assert_eq!(wind_text(Some(360.0), Some(1.0)).as_deref(), Some("静风 0级"));
         assert_eq!(clothing_advice(Some(-5.0), None, None), Some("羽绒服，注意防寒保暖"));
         assert_eq!(clothing_advice(Some(25.0), None, None), Some("轻薄透气衣物"));
         assert_eq!(condition_text(Some(75)), Some("大雪"));

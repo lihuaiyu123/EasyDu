@@ -201,15 +201,17 @@ impl StarDict {
         let mut pos = 0usize;
         let mut idx = 0usize;
         while pos < data.len() {
-            if idx % ANCHOR_STEP == 0 {
-                anchors.push(pos as u32);
-            }
             let Some(rel) = data[pos..].iter().position(|&b| b == 0) else {
                 break;
             };
-            let next = pos + rel + 9;
+            let Some(next) = pos.checked_add(rel).and_then(|z| z.checked_add(9)) else {
+                break;
+            };
             if next > data.len() {
                 break;
+            }
+            if idx % ANCHOR_STEP == 0 {
+                anchors.push(pos as u32);
             }
             pos = next;
             idx += 1;
@@ -238,15 +240,17 @@ impl StarDict {
         let mut pos = 0usize;
         let mut idx = 0usize;
         while pos < data.len() {
-            if idx % ANCHOR_STEP == 0 {
-                anchors.push(pos as u32);
-            }
             let Some(rel) = data[pos..].iter().position(|&b| b == 0) else {
                 break;
             };
-            let next = pos + rel + 5;
+            let Some(next) = pos.checked_add(rel).and_then(|z| z.checked_add(5)) else {
+                break;
+            };
             if next > data.len() {
                 break;
+            }
+            if idx % ANCHOR_STEP == 0 {
+                anchors.push(pos as u32);
             }
             pos = next;
             idx += 1;
@@ -267,14 +271,15 @@ impl StarDict {
             return None;
         }
         let rel = data[pos..].iter().position(|&b| b == 0)?;
-        let z = pos + rel;
-        if z + 9 > data.len() {
+        let z = pos.checked_add(rel)?;
+        let end = z.checked_add(9)?;
+        if end > data.len() {
             return None;
         }
         let word = &data[pos..z];
         let offset = read_u32_be(data, z + 1);
         let size = read_u32_be(data, z + 5);
-        Some((word, offset, size, z + 9))
+        Some((word, offset, size, end))
     }
 
     fn read_syn_entry_at(data: &[u8], pos: usize) -> Option<(&[u8], u32, usize)> {
@@ -282,13 +287,14 @@ impl StarDict {
             return None;
         }
         let rel = data[pos..].iter().position(|&b| b == 0)?;
-        let z = pos + rel;
-        if z + 5 > data.len() {
+        let z = pos.checked_add(rel)?;
+        let end = z.checked_add(5)?;
+        if end > data.len() {
             return None;
         }
         let word = &data[pos..z];
         let idx_num = read_u32_be(data, z + 1);
-        Some((word, idx_num, z + 5))
+        Some((word, idx_num, end))
     }
 
     fn read_dict_body(&self, offset: u32, size: u32) -> Result<String, String> {
@@ -542,6 +548,7 @@ fn inspect_dict_dir(dir: &Path) -> Option<StarDictInfo> {
             .unwrap_or("Dictionary")
             .to_string();
         let mut seq = String::new();
+        let mut idx_offset_bits = String::new();
         for line in ifo_text.lines() {
             if let Some(v) = line.strip_prefix("bookname=") {
                 if !v.trim().is_empty() {
@@ -549,7 +556,16 @@ fn inspect_dict_dir(dir: &Path) -> Option<StarDictInfo> {
                 }
             } else if let Some(v) = line.strip_prefix("sametypesequence=") {
                 seq = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("idxoffsetbits=") {
+                idx_offset_bits = v.trim().to_string();
             }
+        }
+        if !idx_offset_bits.is_empty() && idx_offset_bits != "32" {
+            eprintln!(
+                "[easydu-dict] skipping {} (unsupported idxoffsetbits={idx_offset_bits})",
+                path.display()
+            );
+            continue;
         }
         let has_syn = sibling_with_suffix(&base, ".syn").is_file();
         return Some(StarDictInfo {
