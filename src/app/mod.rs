@@ -138,7 +138,6 @@ fn back_button_width(label: &str) -> i32 {
 }
 const MENU_SIDE_MARGIN: i32 = 52;
 const MENU_TAB_W: i32 = 156;
-const MENU_TAB_GAP: i32 = 20;
 const MENU_BTN_H: i32 = 72;
 
 const CITY_PICKER_H: i32 = 840;
@@ -401,7 +400,6 @@ pub struct App {
     pub error_banner: Option<String>,
     pub frontlight: u8,
     pub library_menu: LibraryMenuState,
-    pub library_top_bar_visible: bool,
     cover_cache: CoverCache,
     /// Set when whole-book page counts need computing (cache
     /// miss); main draws a notice first, then calls
@@ -517,7 +515,6 @@ impl App {
             error_banner: None,
             frontlight,
             library_menu: LibraryMenuState::Closed,
-            library_top_bar_visible: false,
             cover_cache: CoverCache::new(cover_dir),
             pending_page_counts: false,
             defer_cover_decode: true,
@@ -565,17 +562,6 @@ impl App {
         let x = GRID_MARGIN_X + col * (GRID_CELL_W + GRID_COL_GAP);
         let y = GRID_ROW_START_Y + row * GRID_ROW_STEP_Y;
         (x, y)
-    }
-
-    fn is_library_center_tap(&self, x: i32, y: i32) -> bool {
-        // Generous center zone: on-device taps are often classified as
-        // LongPress (>=450ms), and users tap the middle of the screen,
-        // not a precise third. Outer columns / top / bottom of covers
-        // remain tappable to open books.
-        x >= self.width / 4
-            && x < (self.width * 3) / 4
-            && y >= (self.height * 35) / 100
-            && y < (self.height * 65) / 100
     }
 
     /// Reader menu call-up zone: full top strip (y < TOP_BAR_H),
@@ -998,6 +984,9 @@ impl App {
             };
         }
         if after.menu != before.menu {
+            if matches!(after.menu, MenuKey::Library(_)) {
+                return UpdateResult::Redraw { flashing: false };
+            }
             return UpdateResult::RedrawMode {
                 mode: RefreshMode::Gc16Partial,
             };
@@ -1356,16 +1345,10 @@ impl App {
             | InputEvent::VerticalDragEnd => UpdateResult::None,
             InputEvent::Tap { x, y } | InputEvent::LongPress { x, y } => {
                 // Top-bar-height tap anywhere along the top edge opens
-                // the dropdown directly (Kindle-like), even while the
-                // top bar is hidden. Center tap still toggles the bar,
-                // cover taps below are unaffected.
+                // the dropdown directly (Kindle-like). Cover taps below
+                // are unaffected.
                 if y >= 0 && y < TOP_BAR_H {
-                    self.library_top_bar_visible = true;
                     self.library_menu = LibraryMenuState::Quick;
-                    return UpdateResult::Redraw { flashing: true };
-                }
-                if self.is_library_center_tap(x, y) {
-                    self.library_top_bar_visible = !self.library_top_bar_visible;
                     return UpdateResult::Redraw { flashing: false };
                 }
                 let start = cur_page * BOOKS_PER_PAGE;
@@ -3047,13 +3030,11 @@ impl App {
         }
     }
 
-    fn top_bar_button_bounds(&self) -> ((i32, i32), (i32, i32), (i32, i32)) {
+    fn top_bar_button_bounds(&self) -> ((i32, i32), (i32, i32)) {
         let back = (MENU_SIDE_MARGIN, MENU_SIDE_MARGIN + back_button_width(self.reader_back_label()));
-        let settings_x1 = self.width - MENU_SIDE_MARGIN;
-        let settings_x0 = settings_x1 - MENU_TAB_W;
-        let toc_x1 = settings_x0 - MENU_TAB_GAP;
+        let toc_x1 = self.width - MENU_SIDE_MARGIN;
         let toc_x0 = toc_x1 - MENU_TAB_W;
-        (back, (toc_x0, toc_x1), (settings_x0, settings_x1))
+        (back, (toc_x0, toc_x1))
     }
 
     fn handle_reader_overlay(
@@ -3162,8 +3143,7 @@ impl App {
         };
 
         if y < TOP_BAR_H {
-            let ((back_x0, back_x1), (toc_x0, toc_x1), (set_x0, set_x1)) =
-                self.top_bar_button_bounds();
+            let ((back_x0, back_x1), (toc_x0, toc_x1)) = self.top_bar_button_bounds();
             let (jump_x0, jump_x1) = self.reader_jump_back_bounds();
             if matches!(self.screen, Screen::Reader(ref s) if s.jump_back.is_some())
                 && x >= jump_x0 - 8
@@ -3248,7 +3228,7 @@ impl App {
                 }
                 return UpdateResult::Redraw { flashing: false };
             }
-            if self.is_reader_menu_tap(x, y) || (x >= set_x0 - 10 && x <= set_x1 + 10) {
+            if self.is_reader_menu_tap(x, y) {
                 let opening = !matches!(
                     self.screen,
                     Screen::Reader(ReaderSession { menu_state: ReaderMenuState::TopBar, .. })
@@ -3641,7 +3621,7 @@ impl App {
     }
 
     fn reader_jump_back_bounds(&self) -> (i32, i32) {
-        let (_, (toc_x0, _), _) = self.top_bar_button_bounds();
+        let (_, (toc_x0, _)) = self.top_bar_button_bounds();
         let x1 = toc_x0 - 20;
         let x0 = x1 - 210;
         (x0, x1)
@@ -3898,9 +3878,7 @@ impl App {
 
     fn render_library(&mut self, canvas: &mut Canvas, fonts: &FontSet, page_idx: usize) {
         // Left title (书架 / current layer) is always shown so the user
-        // knows where they are. The [ ··· ] button and divider appear
-        // only after a center tap; a dropdown menu keeps them up.
-        // Grid layout below never moves either way.
+        // knows where they are; grid layout below never moves.
         {
             // In a sub-layer the left side is a back button naming the
             // layer above; the current layer title follows it.
@@ -3913,9 +3891,6 @@ impl App {
                 title_x = MENU_SIDE_MARGIN + bw + 28;
             }
             canvas.draw_text_line_bold(fonts, title_x, 46, self.library_current_layer_title(), 42.0, COLOR_BLACK);
-            if self.library_top_bar_visible || self.library_menu != LibraryMenuState::Closed {
-                canvas.draw_hline(0, TOP_BAR_H - 3, self.width, 3, COLOR_BLACK);
-            }
         }
 
         if let Some(ref err) = self.error_banner {
@@ -5344,8 +5319,7 @@ impl App {
     fn render_reader_overlay(&self, canvas: &mut Canvas, fonts: &FontSet, s: &ReaderSession) {
         canvas.fill_rect(0, 0, self.width, TOP_BAR_H, COLOR_WHITE);
         let btn_y = (TOP_BAR_H - MENU_BTN_H) / 2;
-        let ((back_x0, back_x1), (toc_x0, _toc_x1), (set_x0, _set_x1)) =
-            self.top_bar_button_bounds();
+        let ((back_x0, back_x1), (toc_x0, _toc_x1)) = self.top_bar_button_bounds();
 
         let back_label = self.reader_back_label();
         let back_w = back_x1 - back_x0;
@@ -5384,39 +5358,6 @@ impl App {
                 MENU_BTN_H,
                 "目录",
                 30.0,
-                COLOR_BLACK,
-            );
-        }
-
-        let set_active = matches!(
-            s.menu_state,
-            ReaderMenuState::TopBar
-                | ReaderMenuState::Settings
-                | ReaderMenuState::DisplaySettings
-                | ReaderMenuState::CityPicker { .. }
-        );
-        if set_active {
-            canvas.fill_rect(set_x0, btn_y, MENU_TAB_W, MENU_BTN_H, COLOR_BLACK);
-            canvas.draw_text_centered(
-                fonts,
-                set_x0,
-                btn_y,
-                MENU_TAB_W,
-                MENU_BTN_H,
-                "···",
-                34.0,
-                COLOR_WHITE,
-            );
-        } else {
-            canvas.draw_rect_border(set_x0, btn_y, MENU_TAB_W, MENU_BTN_H, 3, COLOR_BLACK);
-            canvas.draw_text_centered(
-                fonts,
-                set_x0,
-                btn_y,
-                MENU_TAB_W,
-                MENU_BTN_H,
-                "···",
-                34.0,
                 COLOR_BLACK,
             );
         }
@@ -6215,8 +6156,6 @@ impl App {
             let is_active = toc_idx == active_idx;
             if is_active {
                 let hl_x = MENU_SIDE_MARGIN - 12;
-                let hl_w = (right_edge + 12 - hl_x).max(0);
-                canvas.fill_rect(hl_x, ry + 4, hl_w, TOC_ROW_H - 8, COLOR_SOFT_BG);
                 canvas.fill_rect(hl_x, ry + 4, 8, TOC_ROW_H - 8, COLOR_BLACK);
             }
 
@@ -6464,64 +6403,35 @@ mod tests {
             })
             .collect();
         let mut app = mock_app(books);
-        // Default: no top bar; tapping the top area right of the
-        // title (blank / [ ··· ] position) opens the dropdown
-        // directly and shows the bar (on-device feedback).
-        assert!(!app.library_top_bar_visible);
+        // Tapping the top edge opens the dropdown directly using Auto refresh.
         assert_eq!(
             app.handle_event(InputEvent::Tap { x: 1100, y: 60 }, None),
-            gc16_full()
+            UpdateResult::Redraw { flashing: false }
         );
         assert_eq!(app.library_menu, LibraryMenuState::Quick);
-        assert!(app.library_top_bar_visible);
-        // Close the menu, then center-tap the bar away again.
-        app.handle_event(InputEvent::Tap { x: 600, y: 1500 }, None);
+        // Close the menu by tapping below the dropdown.
+        assert_eq!(
+            app.handle_event(InputEvent::Tap { x: 600, y: 1500 }, None),
+            UpdateResult::Redraw { flashing: false }
+        );
         assert_eq!(app.library_menu, LibraryMenuState::Closed);
-        app.handle_event(InputEvent::Tap { x: 632, y: 840 }, None);
-        assert!(!app.library_top_bar_visible);
-        // Center long-press (slow on-device tap classified LongPress)
-        // also toggles, without opening a book.
-        assert_eq!(
-            app.handle_event(InputEvent::LongPress { x: 632, y: 840 }, None),
-            UpdateResult::Redraw { flashing: false }
-        );
-        assert!(app.library_top_bar_visible);
-        assert!(matches!(app.screen, Screen::Library { .. }));
-        assert_eq!(
-            app.handle_event(InputEvent::LongPress { x: 632, y: 840 }, None),
-            UpdateResult::Redraw { flashing: false }
-        );
-        assert!(!app.library_top_bar_visible);
-        // Center tap shows it without opening a book; again hides it.
+        // Center gap taps no longer toggle a top divider line.
         assert_eq!(
             app.handle_event(InputEvent::Tap { x: 632, y: 840 }, None),
-            UpdateResult::Redraw { flashing: false }
+            UpdateResult::None
         );
-        assert!(app.library_top_bar_visible);
-        assert!(matches!(app.screen, Screen::Library { .. }));
         assert_eq!(
-            app.handle_event(InputEvent::Tap { x: 632, y: 840 }, None),
-            UpdateResult::Redraw { flashing: false }
+            app.handle_event(InputEvent::LongPress { x: 632, y: 840 }, None),
+            UpdateResult::None
         );
-        assert!(!app.library_top_bar_visible);
-        // Cover tap outside the center zone still tries to open the book
-        // (mock path missing -> error banner), and does not toggle the bar.
+        assert!(matches!(app.screen, Screen::Library { .. }));
+        // Cover tap still tries to open the book (mock path missing -> error banner).
         let (cx, cy) = App::grid_cell_rect(0);
         assert_eq!(
             app.handle_event(InputEvent::Tap { x: cx + 40, y: cy + 40 }, None),
             UpdateResult::Redraw { flashing: false }
         );
         assert!(app.error_banner.is_some());
-        assert!(!app.library_top_bar_visible);
-        // Menu open keeps the bar up; closing the menu leaves it visible
-        // until the next center tap.
-        app.handle_event(InputEvent::Tap { x: 632, y: 840 }, None);
-        app.handle_event(InputEvent::Tap { x: 1100, y: 60 }, None);
-        assert_eq!(app.library_menu, LibraryMenuState::Quick);
-        assert!(app.library_top_bar_visible);
-        app.handle_event(InputEvent::Tap { x: 600, y: 1500 }, None);
-        assert_eq!(app.library_menu, LibraryMenuState::Closed);
-        assert!(app.library_top_bar_visible);
     }
 
     #[test]
@@ -6546,16 +6456,10 @@ mod tests {
             UpdateResult::Redraw { flashing: false }
         );
         assert!(matches!(app.screen, Screen::Library { page_idx: 0 }));
-        // Center tap reveals the top bar; then [ ··· ] opens the dropdown.
-        assert!(!app.library_top_bar_visible);
-        assert_eq!(
-            app.handle_event(InputEvent::Tap { x: 632, y: 840 }, None),
-            UpdateResult::Redraw { flashing: false }
-        );
-        assert!(app.library_top_bar_visible);
+        // Tapping the top edge opens the dropdown directly.
         assert_eq!(
             app.handle_event(InputEvent::Tap { x: 1100, y: 60 }, None),
-            gc16_full()
+            UpdateResult::Redraw { flashing: false }
         );
         assert_eq!(app.library_menu, LibraryMenuState::Quick);
         assert_eq!(
@@ -6687,14 +6591,13 @@ mod tests {
             })
         ));
 
-        // [ ··· ] tab closes the open dropdown; with the menu
-        // closed only the top-middle strip reopens it (the ···
-        // corner no longer calls the menu up).
-        let (_, (toc_x0, toc_x1), (set_x0, set_x1)) = app.top_bar_button_bounds();
+        // Tapping the top-bar middle strip closes the open dropdown
+        // and reopens it when closed.
+        let ((_, back_x1), (toc_x0, toc_x1)) = app.top_bar_button_bounds();
         assert_eq!(
             app.handle_event(
                 InputEvent::Tap {
-                    x: (set_x0 + set_x1) / 2,
+                    x: (back_x1 + toc_x0) / 2,
                     y: 60
                 },
                 None
@@ -6713,7 +6616,7 @@ mod tests {
         assert_eq!(
             app.handle_event(
                 InputEvent::Tap {
-                    x: (set_x0 + set_x1) / 2,
+                    x: (back_x1 + toc_x0) / 2,
                     y: 60
                 },
                 None
@@ -7371,7 +7274,7 @@ mod tests {
         app.screen = Screen::Reader(sess);
 
         // Open TOC -> auto-expands "Part 1" (idx 1) and highlights "Section 1.2" (idx 3).
-        let (_, (toc_x0, toc_x1), _) = app.top_bar_button_bounds();
+        let (_, (toc_x0, toc_x1)) = app.top_bar_button_bounds();
         assert_eq!(
             app.handle_event(
                 InputEvent::Tap {
@@ -8096,20 +7999,20 @@ mod tests {
 
     #[test]
     fn menu_transitions_use_full_gc16_partial_and_night_toggle_avoid_full_flash() {
-        // Library: open, submenu switch, close all
-        // full GC16 partial, night toggle likewise (no flash).
+        // Library: open, submenu switch, close use Auto refresh (no flash
+        // over dark covers); night toggle still uses Gc16Partial.
         let mut app = mock_app(Vec::new());
         assert_eq!(
             app.handle_event(InputEvent::Tap { x: 1100, y: 60 }, None),
-            gc16_full()
+            UpdateResult::Redraw { flashing: false }
         );
         assert_eq!(
             app.handle_event(
                 InputEvent::Tap { x: 600, y: TOP_BAR_H + 5 * OVERLAY_ROW_H + 50 },
                 None
             ),
-            gc16_full(),
-            "Quick -> Settings: full-screen GC16 partial"
+            UpdateResult::Redraw { flashing: false },
+            "Quick -> Settings: Auto refresh"
         );
         assert_eq!(app.library_menu, LibraryMenuState::Settings);
         app.library_menu = LibraryMenuState::Quick;
@@ -8126,8 +8029,8 @@ mod tests {
         assert!(app.state.night_mode);
         assert_eq!(
             app.handle_event(InputEvent::Tap { x: 600, y: 1500 }, None),
-            gc16_full(),
-            "closing the menu: full-screen GC16 partial"
+            UpdateResult::Redraw { flashing: false },
+            "closing the menu: Auto refresh"
         );
 
         // Reader: Tap top strip opens menu; brightness
@@ -8220,7 +8123,7 @@ mod tests {
                 },
                 None
             ),
-            gc16_full()
+            UpdateResult::Redraw { flashing: false }
         );
         assert_eq!(
             app.library_menu,
@@ -8242,7 +8145,7 @@ mod tests {
                 },
                 None
             ),
-            gc16_full()
+            UpdateResult::Redraw { flashing: false }
         );
         assert_eq!(
             app.library_menu,
@@ -8264,7 +8167,7 @@ mod tests {
                 },
                 None
             ),
-            gc16_full()
+            UpdateResult::Redraw { flashing: false }
         );
         assert_eq!(
             app.library_menu,
@@ -8334,18 +8237,15 @@ mod tests {
 
     #[test]
     fn top_tap_opens_menus_library_and_reader() {
-        // Library, bar hidden: tapping anywhere along the top
-        // strip (y < TOP_BAR_H) opens Quick and shows the bar;
-        // just below the top bar does not.
+        // Library: tapping anywhere along the top strip (y < TOP_BAR_H)
+        // opens Quick; just below the top bar does not.
         for x in [120, 600, 1100] {
             let mut app = mock_app(Vec::new());
-            assert!(!app.library_top_bar_visible);
             assert_eq!(
                 app.handle_event(InputEvent::Tap { x, y: 60 }, None),
-                gc16_full()
+                UpdateResult::Redraw { flashing: false }
             );
             assert_eq!(app.library_menu, LibraryMenuState::Quick);
-            assert!(app.library_top_bar_visible);
         }
         let mut app = mock_app(Vec::new());
         assert_eq!(
@@ -8362,8 +8262,6 @@ mod tests {
         // Back-button area still goes back one layer.
         app.handle_event(InputEvent::Tap { x: 160, y: 60 }, None);
         assert_eq!(app.library_menu, LibraryMenuState::Closed);
-        // Bar visible: top strip still opens the menu.
-        assert!(app.library_top_bar_visible);
         app.handle_event(InputEvent::Tap { x: 1100, y: 60 }, None);
         assert_eq!(app.library_menu, LibraryMenuState::Quick);
 
@@ -8418,7 +8316,7 @@ mod tests {
         assert_eq!(app.active_brightness_step(), 5);
         assert_eq!(
             app.handle_event(InputEvent::Tap { x: 600, y: 60 }, None),
-            gc16_full()
+            UpdateResult::Redraw { flashing: false }
         );
         assert_eq!(app.library_menu, LibraryMenuState::Quick);
         assert_eq!(app.active_brightness_step(), 5);
