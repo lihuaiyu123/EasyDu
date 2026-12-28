@@ -3891,6 +3891,9 @@ impl App {
                 title_x = MENU_SIDE_MARGIN + bw + 28;
             }
             canvas.draw_text_line_bold(fonts, title_x, 46, self.library_current_layer_title(), 42.0, COLOR_BLACK);
+            if self.library_menu != LibraryMenuState::Closed {
+                canvas.draw_hline(0, TOP_BAR_H - 3, self.width, 3, COLOR_BLACK);
+            }
         }
 
         if let Some(ref err) = self.error_banner {

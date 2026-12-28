@@ -243,6 +243,7 @@ fn run() -> Result<(), String> {
                 PowerEvent::ReadyToSuspend => {
                     if in_screensaver {
                         eprintln!("[easydu] powerd: readyToSuspend (screensaver already drawn)");
+                        screensaver.schedule_daily_alarm();
                     }
                 }
                 PowerEvent::WakeupFromSuspend => {

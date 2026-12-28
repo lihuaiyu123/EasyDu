@@ -398,18 +398,42 @@ pub fn get_powerd_state() -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn set_rtc_wakeup(seconds_from_now: u64) {
+pub fn set_rtc_wakeup(seconds_from_now: u64) -> bool {
     let val = seconds_from_now.to_string();
-    let _ = run_command_timeout(
+    match run_command_timeout(
         "lipc-set-prop",
-        &["com.lab126.powerd", "rtcWakeup", &val],
+        &["-i", "com.lab126.powerd", "rtcWakeup", &val],
         LIPC_TIMEOUT,
-    );
+    ) {
+        Some(output) if output.status.success() => true,
+        Some(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            if detail.is_empty() {
+                eprintln!(
+                    "[easydu] warning: lipc-set-prop rtcWakeup {val} exited with {}",
+                    output.status
+                );
+            } else {
+                eprintln!(
+                    "[easydu] warning: lipc-set-prop rtcWakeup {val} failed ({}): {detail}",
+                    output.status
+                );
+            }
+            false
+        }
+        None => {
+            eprintln!("[easydu] warning: lipc-set-prop rtcWakeup {val} failed to run or timed out");
+            false
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
 #[allow(dead_code)]
-pub fn set_rtc_wakeup(_seconds_from_now: u64) {}
+pub fn set_rtc_wakeup(_seconds_from_now: u64) -> bool {
+    false
+}
 
 #[cfg(target_os = "linux")]
 pub fn get_wifi_enabled() -> Option<bool> {

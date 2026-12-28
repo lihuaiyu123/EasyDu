@@ -554,9 +554,9 @@ impl ScreensaverManager {
         fb.draw_y8(&canvas.pixels, canvas.width, canvas.height, true)
     }
 
-    fn schedule_daily_alarm(&mut self) {
+    fn prepare_daily_alarm(&mut self) -> Option<(u64, i64)> {
         if !self.config.enabled || !self.config.hardware_alarm {
-            return;
+            return None;
         }
         let now = now_unix();
         let (target, day) = next_alarm(
@@ -568,8 +568,16 @@ impl ScreensaverManager {
         let secs = (target - now).max(60) as u64;
         self.pending_alarm_epoch = Some(target);
         self.pending_alarm_day = Some(day);
-        device::set_rtc_wakeup(secs);
-        eprintln!("[easydu] RTC wakeup scheduled in {secs}s (target day {day})");
+        Some((secs, day))
+    }
+
+    pub fn schedule_daily_alarm(&mut self) {
+        let Some((secs, day)) = self.prepare_daily_alarm() else {
+            return;
+        };
+        if device::set_rtc_wakeup(secs) {
+            eprintln!("[easydu] RTC wakeup scheduled in {secs}s (target day {day})");
+        }
     }
 
     /// Purely time-based, deliberately NOT gated on `enabled`:
@@ -600,7 +608,7 @@ impl ScreensaverManager {
         self.poll_background_weather();
         let next = self.thoughts.next_thought().clone();
         self.draw_current(canvas, fonts, fb, Some(&next))?;
-        self.schedule_daily_alarm();
+        let _ = self.prepare_daily_alarm();
         Ok(())
     }
 
