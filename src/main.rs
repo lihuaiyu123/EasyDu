@@ -14,6 +14,7 @@ mod state;
 use ai::cache::{AiCache, DEFAULT_CACHE_PATH};
 use ai::client::{
     query_deepseek, query_deepseek_passage_explain, query_deepseek_passage_translate,
+    PassageExplainInput, WordExplainInput,
 };
 use ai::config::{AiConfig, DEFAULT_CONFIG_PATH};
 use app::{AiRequestKind, App, UpdateResult};
@@ -443,10 +444,16 @@ fn run() -> Result<(), String> {
                         let resp = match req.kind {
                             AiRequestKind::WordExplain => query_deepseek(
                                 &ai_config,
-                                &req.word,
-                                &req.title,
-                                &req.author,
-                                &req.context,
+                                &WordExplainInput {
+                                    word: &req.word,
+                                    title: &req.title,
+                                    author: &req.author,
+                                    chapter_title: Some(&req.chapter_title),
+                                    sentence: &req.context,
+                                    before_context: &req.before_context,
+                                    after_context: &req.after_context,
+                                    cached_term_meaning: req.cached_term_meaning.as_deref(),
+                                },
                             ),
                             AiRequestKind::PassageTranslate => query_deepseek_passage_translate(
                                 &ai_config,
@@ -457,10 +464,16 @@ fn run() -> Result<(), String> {
                             ),
                             AiRequestKind::PassageExplain => query_deepseek_passage_explain(
                                 &ai_config,
-                                &req.word,
-                                &req.title,
-                                &req.author,
-                                &req.context,
+                                &PassageExplainInput {
+                                    passage: &req.word,
+                                    title: &req.title,
+                                    author: &req.author,
+                                    pub_year: None,
+                                    chapter_title: Some(&req.chapter_title),
+                                    before_context: &req.before_context,
+                                    after_context: &req.after_context,
+                                    cached_terms: &req.cached_terms,
+                                },
                             ),
                         };
                         let _ = tx.send((req.request_id, req.cache_key, resp));

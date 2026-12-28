@@ -39,6 +39,8 @@ pub struct WordHit {
     pub x0: i32,
     pub x1: i32,
     pub sentence: String,
+    pub context_before: String,
+    pub context_after: String,
     pub excerpt_before: String,
     pub excerpt_after: String,
 }
@@ -487,7 +489,7 @@ where
 
     let (word, x0, x1, para_off) =
         found.or_else(|| closest.map(|(_, w, a, b, o)| (w, a, b, o)))?;
-    let (sentence, excerpt_before, excerpt_after) =
+    let (sentence, context_before, context_after, excerpt_before, excerpt_after) =
         extract_word_context(paragraphs, line.para_idx, &word, Some(para_off));
 
     Some(WordHit {
@@ -497,11 +499,14 @@ where
         x0,
         x1,
         sentence,
+        context_before,
+        context_after,
         excerpt_before,
         excerpt_after,
     })
 }
 
+#[allow(dead_code)]
 fn count_words(s: &str) -> usize {
     s.split_whitespace().count()
 }
@@ -602,7 +607,7 @@ fn extract_word_context(
     para_idx: usize,
     word: &str,
     hint_pos: Option<usize>,
-) -> (String, String, String) {
+) -> (String, String, String, String, String) {
     let para_text = paragraphs
         .get(para_idx)
         .map(|p| p.text.as_str())
@@ -644,39 +649,30 @@ fn extract_word_context(
     let sent_after = para_text[match_end..sent_end].trim_end();
     let sentence = para_text[sent_start..sent_end].trim().to_string();
 
-    // If sentence is short on both sides (< 50 words), match Assistant plugin behavior:
-    // expand context up to 50 words before + word + 50 words after from adjacent paragraphs.
-    let context = if count_words(sent_before) < 50 && count_words(sent_after) < 50 {
-        let mut prev_buf = String::new();
-        if para_idx > 0 {
-            prev_buf.push_str(&paragraphs[para_idx - 1].text);
-            prev_buf.push(' ');
-        }
-        prev_buf.push_str(&para_text[..match_pos]);
+    // Surrounding context strictly excludes `sentence` itself (up to 50 words each side).
+    let mut prev_buf = String::new();
+    if para_idx > 0 {
+        prev_buf.push_str(&paragraphs[para_idx - 1].text);
+        prev_buf.push(' ');
+    }
+    prev_buf.push_str(&para_text[..sent_start]);
+    let prev_words: Vec<&str> = prev_buf.split_whitespace().collect();
+    let prev_take = prev_words.len().saturating_sub(50);
+    let context_before = prev_words[prev_take..].join(" ");
 
-        let mut next_buf = para_text[match_end..].to_string();
-        if para_idx + 1 < paragraphs.len() {
-            next_buf.push(' ');
-            next_buf.push_str(&paragraphs[para_idx + 1].text);
-        }
-
-        let prev_words: Vec<&str> = prev_buf.split_whitespace().collect();
-        let prev_take = prev_words.len().saturating_sub(50);
-        let before_50 = prev_words[prev_take..].join(" ");
-
-        let next_words: Vec<&str> = next_buf.split_whitespace().collect();
-        let next_take = next_words.len().min(50);
-        let after_50 = next_words[..next_take].join(" ");
-
-        format!("{before_50} {word} {after_50}").trim().to_string()
-    } else {
-        sentence
-    };
+    let mut next_buf = para_text[sent_end..].to_string();
+    if para_idx + 1 < paragraphs.len() {
+        next_buf.push(' ');
+        next_buf.push_str(&paragraphs[para_idx + 1].text);
+    }
+    let next_words: Vec<&str> = next_buf.split_whitespace().collect();
+    let next_take = next_words.len().min(50);
+    let context_after = next_words[..next_take].join(" ");
 
     let excerpt_before = clip_tail_chars(sent_before, 48);
     let excerpt_after = clip_head_chars(sent_after, 48);
 
-    (context, excerpt_before, excerpt_after)
+    (sentence, context_before, context_after, excerpt_before, excerpt_after)
 }
 
 fn clip_tail_chars(s: &str, max_chars: usize) -> String {
@@ -1019,6 +1015,143 @@ pub fn extract_text_range(pages: &[Page], start: TextPos, end: TextPos) -> Strin
     out.trim().to_string()
 }
 
+fn clamp_char_boundary(s: &str, mut byte_idx: usize) -> usize {
+    byte_idx = byte_idx.min(s.len());
+    while byte_idx > 0 && !s.is_char_boundary(byte_idx) {
+        byte_idx -= 1;
+    }
+    byte_idx
+}
+
+fn word_byte_span_in_line(line_text: &str, word_idx: usize) -> Option<(usize, usize)> {
+    let mut count = 0usize;
+    let mut in_word = false;
+    let mut start = 0usize;
+    for (byte_idx, ch) in line_text.char_indices() {
+        if ch.is_whitespace() {
+            if in_word {
+                if count == word_idx {
+                    return Some((start, byte_idx));
+                }
+                count += 1;
+                in_word = false;
+            }
+        } else if !in_word {
+            start = byte_idx;
+            in_word = true;
+        }
+    }
+    if in_word && count == word_idx {
+        return Some((start, line_text.len()));
+    }
+    None
+}
+
+fn take_last_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s.to_string();
+    }
+    s.chars().skip(total - max_chars).collect()
+}
+
+fn take_first_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    s.chars().take(max_chars).collect()
+}
+
+/// Extracts `before_context` (up to `max_chars` immediately preceding `start`)
+/// and `after_context` (up to `max_chars` immediately following `end`), strictly
+/// excluding the selected text itself and cutting only on Unicode char boundaries.
+pub fn extract_before_after_context(
+    paragraphs: &[Paragraph],
+    pages: &[Page],
+    start: TextPos,
+    end: TextPos,
+    max_chars: usize,
+) -> (String, String) {
+    if paragraphs.is_empty() || max_chars == 0 {
+        return (String::new(), String::new());
+    }
+    let (a, b) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
+
+    let Some(line_a) = pages.get(a.page_idx).and_then(|p| p.lines.get(a.line_idx)) else {
+        return (String::new(), String::new());
+    };
+    let Some(line_b) = pages.get(b.page_idx).and_then(|p| p.lines.get(b.line_idx)) else {
+        return (String::new(), String::new());
+    };
+    let first_para = line_a.para_idx.min(paragraphs.len() - 1);
+    let last_para = line_b.para_idx.min(paragraphs.len() - 1);
+
+    let start_in_line = word_byte_span_in_line(&line_a.text, a.word_idx)
+        .map(|(s, _)| s)
+        .unwrap_or(0);
+    let start_byte = clamp_char_boundary(
+        &paragraphs[first_para].text,
+        line_a.para_byte_start.saturating_add(start_in_line),
+    );
+
+    let end_in_line = word_byte_span_in_line(&line_b.text, b.word_idx)
+        .map(|(_, e)| e)
+        .unwrap_or(line_b.text.len());
+    let end_byte = clamp_char_boundary(
+        &paragraphs[last_para].text,
+        line_b.para_byte_start.saturating_add(end_in_line),
+    );
+
+    let mut before_parts: Vec<&str> = Vec::new();
+    let mut before_chars = 0usize;
+    let head = paragraphs[first_para].text[..start_byte].trim_end();
+    if !head.is_empty() {
+        before_chars += head.chars().count();
+        before_parts.push(head);
+    }
+    let mut idx = first_para;
+    while idx > 0 && before_chars < max_chars {
+        idx -= 1;
+        let t = paragraphs[idx].text.trim();
+        if !t.is_empty() {
+            before_chars += t.chars().count() + usize::from(!before_parts.is_empty());
+            before_parts.push(t);
+        }
+    }
+    before_parts.reverse();
+    let before_joined = before_parts.join("\n");
+    let before_context = take_last_chars(&before_joined, max_chars).trim().to_string();
+
+    let mut after_parts: Vec<&str> = Vec::new();
+    let mut after_chars = 0usize;
+    let tail = paragraphs[last_para].text[end_byte..].trim_start();
+    if !tail.is_empty() {
+        after_chars += tail.chars().count();
+        after_parts.push(tail);
+    }
+    for para in paragraphs.iter().skip(last_para + 1) {
+        if after_chars >= max_chars {
+            break;
+        }
+        let t = para.text.trim();
+        if !t.is_empty() {
+            after_chars += t.chars().count() + usize::from(!after_parts.is_empty());
+            after_parts.push(t);
+        }
+    }
+    let after_joined = after_parts.join("\n");
+    let after_context = take_first_chars(&after_joined, max_chars).trim().to_string();
+
+    (before_context, after_context)
+}
+
 pub fn extract_passage_context(
     paragraphs: &[Paragraph],
     pages: &[Page],
@@ -1144,10 +1277,15 @@ mod tests {
         let text = "He kept money in the bank downtown. Later they sat by the bank of the river and watched the water flow past slowly.";
         let paras = vec![para(text)];
         let second = text.rfind("bank").unwrap();
-        let (ctx, before, after) = extract_word_context(&paras, 0, "bank", Some(second));
+        let (ctx, ctx_before, ctx_after, before, after) =
+            extract_word_context(&paras, 0, "bank", Some(second));
         assert!(before.contains("sat by the"), "before={before}");
         assert!(after.contains("of the river"), "after={after}");
         assert!(ctx.contains("river"));
+        assert!(!ctx.contains("downtown"));
+        assert!(ctx_before.contains("downtown"));
+        assert!(!ctx_before.contains("river"));
+        assert!(ctx_after.is_empty());
         // Whole-word fallback skips "banking".
         assert_eq!(
             find_word_boundary_ci("banking bank", "bank"),
@@ -1156,7 +1294,7 @@ mod tests {
         // Length-changing lowercase (İ) must not shift offsets/panic.
         let text2 = "İstanbul is far. The bank there is old.";
         let pos = text2.rfind("bank").unwrap();
-        let (_, before2, _) = extract_word_context(&[para(text2)], 0, "bank", Some(pos));
+        let (_, _, _, before2, _) = extract_word_context(&[para(text2)], 0, "bank", Some(pos));
         assert!(before2.contains("The"), "before2={before2}");
         assert_eq!(find_word_boundary_ci(text2, "bank"), Some((pos, pos + 4)));
     }
@@ -1166,12 +1304,16 @@ mod tests {
         let text = "Mr. Smith met Dr. Lee, e.g. at noon. The bank was closed by then. It reopened later.";
         let paras = vec![para(text)];
         let pos = text.find("bank").unwrap();
-        let (_, before, after) = extract_word_context(&paras, 0, "bank", Some(pos));
+        let (sent, ctx_before, ctx_after, before, after) =
+            extract_word_context(&paras, 0, "bank", Some(pos));
+        assert_eq!(sent, "The bank was closed by then.");
+        assert_eq!(ctx_before, "Mr. Smith met Dr. Lee, e.g. at noon.");
+        assert_eq!(ctx_after, "It reopened later.");
         assert_eq!(before, "The");
         assert!(after.contains("was closed by then"), "after={after}");
         // Word inside the abbreviation sentence keeps it whole.
         let pos2 = text.find("noon").unwrap();
-        let (_, before2, _) = extract_word_context(&paras, 0, "noon", Some(pos2));
+        let (_, _, _, before2, _) = extract_word_context(&paras, 0, "noon", Some(pos2));
         assert!(before2.contains("Mr. Smith"), "before2={before2}");
         assert!(before2.contains("Dr. Lee"), "before2={before2}");
     }
@@ -1303,7 +1445,7 @@ mod tests {
     fn review_regression_context_and_hit_test() {
         // CJK paragraph with unmatched English word must not panic on UTF-8 slice.
         let paras = vec![para("这是一段中文测试内容。")];
-        let (ctx, _, _) = extract_word_context(&paras, 0, "unmatched", None);
+        let (ctx, _, _, _, _) = extract_word_context(&paras, 0, "unmatched", None);
         assert!(!ctx.is_empty());
 
         // Paragraph gap hit test should pick nearest line, not last line.
@@ -1414,5 +1556,49 @@ mod tests {
         assert_eq!(img_line.image.as_ref().unwrap().width, 400);
         assert_eq!(img_line.image.as_ref().unwrap().height, 220);
         assert_eq!(pages[2].lines[0].text, "Outro paragraph.");
+    }
+
+    #[test]
+    fn extract_before_after_context_excludes_selection_and_is_utf8_safe() {
+        let paras = vec![
+            para("前文“中文测试”😊 end-of-prev."),
+            para("alpha TARGET_ONE TARGET_TWO omega"),
+            para("后文“继续测试”🚀 tail-of-next."),
+        ];
+        let settings = LayoutSettings {
+            font_size: 32.0,
+            line_height: 1.4,
+            side_margin: 60,
+        };
+        let pages = paginate_chapter_with_measure(&paras, 0, 1200, 1200, &settings, |s, sz| {
+            s.chars().count() as f32 * sz * 0.55
+        });
+        let start = TextPos {
+            page_idx: 0,
+            line_idx: 1,
+            word_idx: 1,
+        };
+        let end = TextPos {
+            page_idx: 0,
+            line_idx: 1,
+            word_idx: 2,
+        };
+        let selected = extract_text_range(&pages, start, end);
+        assert_eq!(selected, "TARGET_ONE TARGET_TWO");
+
+        let (before, after) = extract_before_after_context(&paras, &pages, start, end, 700);
+        assert!(!before.contains("TARGET_ONE"));
+        assert!(!before.contains("TARGET_TWO"));
+        assert!(!after.contains("TARGET_ONE"));
+        assert!(!after.contains("TARGET_TWO"));
+        assert!(before.contains("前文“中文测试”😊 end-of-prev."));
+        assert!(before.ends_with("alpha"));
+        assert!(after.starts_with("omega"));
+        assert!(after.contains("后文“继续测试”🚀 tail-of-next."));
+
+        // Tight char cap on multi-byte UTF-8 text must never panic and must respect cap.
+        let (b_cap, a_cap) = extract_before_after_context(&paras, &pages, start, end, 12);
+        assert!(b_cap.chars().count() <= 12);
+        assert!(a_cap.chars().count() <= 12);
     }
 }

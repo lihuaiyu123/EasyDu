@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 
 pub const DEFAULT_CACHE_PATH: &str = "/mnt/us/easydu/ai_cache.json";
-const MAX_CACHE_ENTRIES: usize = 300;
+const MAX_CACHE_ENTRIES: usize = 2000;
 /// Per-entry cap: a real answer is a few KB; capping at 32 KiB
 /// keeps `MAX_CACHE_ENTRIES * MAX_CACHE_ENTRY_BYTES` strictly below
 /// `MAX_CACHE_FILE_BYTES` so a valid cache never wipes on next load.

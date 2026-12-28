@@ -1,6 +1,7 @@
 use crate::ai::cache::AiCache;
 use crate::ai::client::{parse_ai_markdown, AiBlock};
 use crate::ai::config::AiConfig;
+use crate::ai::term_cache::{parse_and_strip_mem_lines, TermCache, TermEntry};
 use crate::covers::{CoverCache, COVER_H, COVER_W};
 use crate::device;
 use crate::dict::cleaner::is_pos_header;
@@ -12,7 +13,8 @@ use crate::input::evdev::InputEvent;
 #[cfg(test)]
 use crate::reader::paginate_chapter_with_measure;
 use crate::reader::{
-    build_scrolled_lines, extract_passage_context, extract_text_range, hit_test_visible_pos,
+    build_scrolled_lines, extract_before_after_context, extract_passage_context, extract_text_range,
+    hit_test_visible_pos,
     hit_test_visible_pos_with_measure, hit_test_word, line_word_boxes, page_for_para,
     page_visible_lines, paginate_chapter_with_images,
     paginate_chapter_with_measure_and_images, Page, TextPos,
@@ -204,7 +206,17 @@ const ACTION_BAR_TRANS_W: i32 = 260;
 const ACTION_BAR_EXPLAIN_W: i32 = 260;
 
 const PASSAGE_TRANSLATE_CACHE_TAG: &str = "__passage_translate__";
-const PASSAGE_EXPLAIN_CACHE_TAG: &str = "__passage_explain_v3__";
+const PASSAGE_EXPLAIN_CACHE_TAG: &str = "__passage_explain_v4__";
+const WORD_EXPLAIN_CACHE_TAG_PREFIX: &str = "__word_v2__:";
+const PASSAGE_EXPLAIN_CONTEXT_CHARS: usize = 700;
+
+fn word_ai_cache_key(book_key: &str, word: &str, sentence: &str) -> String {
+    AiCache::make_key(
+        book_key,
+        &format!("{WORD_EXPLAIN_CACHE_TAG_PREFIX}{word}"),
+        sentence,
+    )
+}
 
 fn action_bar_buttons(bar: &CardRect) -> [(i32, i32); 2] {
     let b0_x0 = bar.x + ACTION_BAR_PAD;
@@ -245,6 +257,8 @@ pub struct TextSelection {
     pub phase: SelectionPhase,
     pub selected_text: String,
     pub context: String,
+    pub before_context: String,
+    pub after_context: String,
     pub translate_text: Option<String>,
     pub translate_error: Option<String>,
     pub translate_cached: bool,
@@ -389,6 +403,11 @@ pub struct AiRequest {
     pub title: String,
     pub author: String,
     pub context: String,
+    pub chapter_title: String,
+    pub before_context: String,
+    pub after_context: String,
+    pub cached_terms: Vec<String>,
+    pub cached_term_meaning: Option<String>,
 }
 
 pub struct App {
@@ -402,6 +421,9 @@ pub struct App {
     pub ai_config: AiConfig,
     pub ai_cache: AiCache,
     ai_cache_path: Option<PathBuf>,
+    pub term_cache: TermCache,
+    term_cache_path: Option<PathBuf>,
+    pending_explain_meta: Option<(u64, String, Vec<(String, TermEntry)>)>,
     pub error_banner: Option<String>,
     pub frontlight: u8,
     pub library_menu: LibraryMenuState,
@@ -503,6 +525,13 @@ impl App {
         let page_cache_path = state_path
             .as_ref()
             .and_then(|p| p.parent().map(|d| d.join("pagecache.json")));
+        let term_cache_path = ai_cache_path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.join("term_cache.json")));
+        let term_cache = term_cache_path
+            .as_deref()
+            .map(TermCache::load)
+            .unwrap_or_default();
         let page_cache = page_cache_path
             .as_deref()
             .map(Self::load_page_cache)
@@ -518,6 +547,9 @@ impl App {
             ai_config,
             ai_cache,
             ai_cache_path,
+            term_cache,
+            term_cache_path,
+            pending_explain_meta: None,
             error_banner: None,
             frontlight,
             library_menu: LibraryMenuState::Closed,
@@ -749,8 +781,26 @@ impl App {
         Some((cur.min(total), total))
     }
 
+    fn current_chapter_title(s: &ReaderSession) -> String {
+        if !s.book.toc.is_empty() {
+            let idx = Self::active_toc_index(s);
+            if let Some(item) = s.book.toc.get(idx) {
+                let t = item.title.trim();
+                if !t.is_empty() {
+                    return t.to_string();
+                }
+            }
+        }
+        s.paragraphs
+            .iter()
+            .find(|p| p.is_heading && !p.text.trim().is_empty())
+            .map(|p| p.text.trim().to_string())
+            .unwrap_or_default()
+    }
+
     pub fn cancel_active_ai_request(&mut self) {
         self.active_ai_request_id = None;
+        self.pending_explain_meta = None;
     }
 
     pub fn pending_ai_request(&mut self) -> Option<AiRequest> {
@@ -762,7 +812,12 @@ impl App {
                          word: String,
                          title: String,
                          author: String,
-                         context: String| {
+                         context: String,
+                         chapter_title: String,
+                         before_context: String,
+                         after_context: String,
+                         cached_terms: Vec<String>,
+                         cached_term_meaning: Option<String>| {
             let request_id = self.next_ai_request_id;
             self.next_ai_request_id = self.next_ai_request_id.wrapping_add(1).max(1);
             self.active_ai_request_id = Some(request_id);
@@ -774,15 +829,27 @@ impl App {
                 title,
                 author,
                 context,
+                chapter_title,
+                before_context,
+                after_context,
+                cached_terms,
+                cached_term_meaning,
             }
         };
         if let Some(ref card) = s.word_card {
             if card.mode == CardMode::AiLoading {
-                let cache_key = AiCache::make_key(&s.book.key, &card.hit.word, &card.hit.sentence);
+                let cache_key = word_ai_cache_key(&s.book.key, &card.hit.word, &card.hit.sentence);
                 let word = card.hit.word.clone();
                 let title = s.book.title.clone();
                 let author = s.book.author.clone();
                 let context = card.hit.sentence.clone();
+                let chapter_title = Self::current_chapter_title(s);
+                let before_context = card.hit.context_before.clone();
+                let after_context = card.hit.context_after.clone();
+                let cached_term_meaning = self
+                    .term_cache
+                    .get_exact_term(&s.book.key, &card.hit.word)
+                    .map(|(_, e)| e.meaning);
                 return Some(build(
                     AiRequestKind::WordExplain,
                     cache_key,
@@ -790,6 +857,11 @@ impl App {
                     title,
                     author,
                     context,
+                    chapter_title,
+                    before_context,
+                    after_context,
+                    Vec::new(),
+                    cached_term_meaning,
                 ));
             }
         }
@@ -808,7 +880,41 @@ impl App {
                 let title = s.book.title.clone();
                 let author = s.book.author.clone();
                 let context = sel.context.clone();
-                return Some(build(req_kind, cache_key, word, title, author, context));
+                let (chapter_title, before_context, after_context, matched_terms) =
+                    if kind == PassageAiKind::Explain {
+                        let matched = self
+                            .term_cache
+                            .find_cached_terms(&s.book.key, &sel.selected_text);
+                        (
+                            Self::current_chapter_title(s),
+                            sel.before_context.clone(),
+                            sel.after_context.clone(),
+                            matched,
+                        )
+                    } else {
+                        (String::new(), String::new(), String::new(), Vec::new())
+                    };
+                let cached_terms = matched_terms.iter().map(|(_, e)| e.term.clone()).collect();
+                let req = build(
+                    req_kind,
+                    cache_key,
+                    word,
+                    title,
+                    author,
+                    context,
+                    chapter_title,
+                    before_context,
+                    after_context,
+                    cached_terms,
+                    None,
+                );
+                if kind == PassageAiKind::Explain {
+                    self.pending_explain_meta =
+                        Some((req.request_id, s.book.key.clone(), matched_terms));
+                } else {
+                    self.pending_explain_meta = None;
+                }
+                return Some(req);
             }
         }
         None
@@ -820,7 +926,60 @@ impl App {
         cache_key: String,
         result: Result<String, String>,
     ) -> bool {
-        if let Ok(ref text) = result {
+        let explain_meta = if self
+            .pending_explain_meta
+            .as_ref()
+            .is_some_and(|(id, _, _)| *id == request_id)
+        {
+            self.pending_explain_meta.take()
+        } else {
+            None
+        };
+        let is_explain = explain_meta.is_some()
+            || cache_key.contains(&format!("|{PASSAGE_EXPLAIN_CACHE_TAG}|"));
+
+        let final_result = match result {
+            Ok(raw) if is_explain => {
+                let (book_key, matched_terms) = match explain_meta {
+                    Some((_, bk, mt)) => (bk, mt),
+                    None => {
+                        let bk = cache_key.split('|').next().unwrap_or("").to_string();
+                        (bk, Vec::new())
+                    }
+                };
+                let (mut cleaned, new_terms) = parse_and_strip_mem_lines(&raw, &book_key);
+                let mut term_dirty = false;
+                for entry in new_terms {
+                    if self.term_cache.upsert(entry) {
+                        term_dirty = true;
+                    }
+                }
+                for (key, _) in &matched_terms {
+                    if self.term_cache.increment_hit(key) {
+                        term_dirty = true;
+                    }
+                }
+                if term_dirty {
+                    if let Some(ref path) = self.term_cache_path {
+                        if let Err(err) = self.term_cache.save(path) {
+                            eprintln!("[easydu-ai] warning: term cache save failed: {err}");
+                        }
+                    }
+                }
+                // Only append pre-matched cached terms; newly extracted terms
+                // are already rendered under "# 解读" -> "- **特殊词与用语**".
+                if !matched_terms.is_empty() {
+                    cleaned.push_str("\n\n# 已记词条");
+                    for (_, entry) in &matched_terms {
+                        cleaned.push_str(&format!("\n- **{}**：{}", entry.term, entry.meaning));
+                    }
+                }
+                Ok(cleaned)
+            }
+            other => other,
+        };
+
+        if let Ok(ref text) = final_result {
             self.ai_cache.insert(cache_key, text.clone());
             if let Some(ref path) = self.ai_cache_path {
                 if let Err(err) = self.ai_cache.save(path) {
@@ -840,7 +999,7 @@ impl App {
                     card.ai_max_scroll = 0;
                     card.drag_state = None;
                     card.ai_cached = false;
-                    match result {
+                    match final_result {
                         Ok(text) => {
                             card.ai_text = Some(text);
                             card.ai_error = None;
@@ -862,7 +1021,7 @@ impl App {
                     match kind {
                         PassageAiKind::Translate => {
                             sel.translate_cached = false;
-                            match result {
+                            match final_result {
                                 Ok(text) => {
                                     sel.translate_text = Some(text);
                                     sel.translate_error = None;
@@ -875,7 +1034,7 @@ impl App {
                         }
                         PassageAiKind::Explain => {
                             sel.explain_cached = false;
-                            match result {
+                            match final_result {
                                 Ok(text) => {
                                     sel.explain_text = Some(text);
                                     sel.explain_error = None;
@@ -2025,6 +2184,8 @@ impl App {
                 phase: SelectionPhase::Dragging,
                 selected_text: String::new(),
                 context: String::new(),
+                before_context: String::new(),
+                after_context: String::new(),
                 translate_text: None,
                 translate_error: None,
                 translate_cached: false,
@@ -2046,6 +2207,41 @@ impl App {
     }
 
     fn trigger_passage_ai(&mut self, kind: PassageAiKind) -> UpdateResult {
+        if kind == PassageAiKind::Explain {
+            let exact_hit = match self.screen {
+                Screen::Reader(ref s) => {
+                    let Some(ref sel) = s.selection else {
+                        return UpdateResult::None;
+                    };
+                    self.term_cache
+                        .get_exact_term(&s.book.key, &sel.selected_text)
+                }
+                _ => return UpdateResult::None,
+            };
+            if let Some((term_key, entry)) = exact_hit {
+                if self.term_cache.increment_hit(&term_key) {
+                    if let Some(ref path) = self.term_cache_path {
+                        if let Err(err) = self.term_cache.save(path) {
+                            eprintln!("[easydu-ai] warning: term cache save failed: {err}");
+                        }
+                    }
+                }
+                if let Screen::Reader(ref mut s) = self.screen {
+                    if let Some(ref mut sel) = s.selection {
+                        sel.explain_text =
+                            Some(format!("# 特殊词与用语\n- **{}**：{}", entry.term, entry.meaning));
+                        sel.explain_error = None;
+                        sel.explain_cached = true;
+                        sel.phase = SelectionPhase::ResultCard(PassageAiKind::Explain);
+                        sel.scroll = 0;
+                        sel.max_scroll = 0;
+                        sel.drag_state = None;
+                    }
+                }
+                return UpdateResult::Redraw { flashing: false };
+            }
+        }
+
         let cache_lookup = match self.screen {
             Screen::Reader(ref s) => {
                 let Some(ref sel) = s.selection else {
@@ -2243,16 +2439,26 @@ impl App {
                     }
                 }
                 InputEvent::HoldEnd { x, y } => {
-                    let (final_end, selected_text, context) = match self.screen {
-                        Screen::Reader(ref s) => {
-                            let (lines, _) = self.visible_lines_for_session(s, scroll_y_px);
-                            let pos = self.hit_pos_in_lines(&lines, x, y, fonts).unwrap_or(end);
-                            let text = extract_text_range(&s.pages, anchor, pos);
-                            let ctx = extract_passage_context(&s.paragraphs, &s.pages, anchor, pos);
-                            (pos, text, ctx)
-                        }
-                        _ => return UpdateResult::None,
-                    };
+                    let (final_end, selected_text, context, before_context, after_context) =
+                        match self.screen {
+                            Screen::Reader(ref s) => {
+                                let (lines, _) = self.visible_lines_for_session(s, scroll_y_px);
+                                let pos =
+                                    self.hit_pos_in_lines(&lines, x, y, fonts).unwrap_or(end);
+                                let text = extract_text_range(&s.pages, anchor, pos);
+                                let ctx =
+                                    extract_passage_context(&s.paragraphs, &s.pages, anchor, pos);
+                                let (before_ctx, after_ctx) = extract_before_after_context(
+                                    &s.paragraphs,
+                                    &s.pages,
+                                    anchor,
+                                    pos,
+                                    PASSAGE_EXPLAIN_CONTEXT_CHARS,
+                                );
+                                (pos, text, ctx, before_ctx, after_ctx)
+                            }
+                            _ => return UpdateResult::None,
+                        };
                     if anchor == final_end || selected_text.is_empty() {
                         let dirty = match self.screen {
                             Screen::Reader(ref s) => {
@@ -2283,6 +2489,8 @@ impl App {
                             sel.end = final_end;
                             sel.selected_text = selected_text;
                             sel.context = context;
+                            sel.before_context = before_context;
+                            sel.after_context = after_context;
                             sel.phase = SelectionPhase::ActionBar;
                         }
                     }
@@ -2554,7 +2762,7 @@ impl App {
                     return UpdateResult::None;
                 };
                 let rect = self.card_rect(card);
-                let key = AiCache::make_key(&s.book.key, &card.hit.word, &card.hit.sentence);
+                let key = word_ai_cache_key(&s.book.key, &card.hit.word, &card.hit.sentence);
                 let cached = self.ai_cache.get(&key).map(|t| t.to_string());
                 (
                     rect,
@@ -7065,10 +7273,12 @@ mod tests {
             x0: 100,
             x1: 200,
             sentence: "It is not scalable, since...".to_string(),
+            context_before: String::new(),
+            context_after: String::new(),
             excerpt_before: "It is not scalable,".to_string(),
             excerpt_after: "the older we get".to_string(),
         };
-        let key = AiCache::make_key(&sess.book.key, &hit.word, &hit.sentence);
+        let key = word_ai_cache_key(&sess.book.key, &hit.word, &hit.sentence);
         app.ai_cache
             .insert(key, "# 含义与用法\n- **字面义**：因为".to_string());
 
@@ -7197,6 +7407,8 @@ mod tests {
                     x0: 140,
                     x1: 360,
                     sentence: format!("Example sentence containing {word} for visual review."),
+                    context_before: String::new(),
+                    context_after: String::new(),
                     excerpt_before: "Example sentence containing".to_string(),
                     excerpt_after: "for visual review.".to_string(),
                 },
@@ -7399,6 +7611,8 @@ mod tests {
                 phase: SelectionPhase::ActionBar,
                 selected_text: "Reading on Kindle Oasis should feel effortless and crisp.".to_string(),
                 context: String::new(),
+                before_context: String::new(),
+                after_context: String::new(),
                 translate_text: None,
                 translate_error: None,
                 translate_cached: false,
@@ -7803,6 +8017,8 @@ mod tests {
             phase: SelectionPhase::ResultCard(PassageAiKind::Translate),
             selected_text: "Sample passage".to_string(),
             context: String::new(),
+            before_context: String::new(),
+            after_context: String::new(),
             translate_text: Some("译文".to_string()),
             translate_error: None,
             translate_cached: false,
@@ -7940,6 +8156,8 @@ mod tests {
                 x0: 140,
                 x1: 360,
                 sentence: "Since it rained.".to_string(),
+                context_before: String::new(),
+                context_after: String::new(),
                 excerpt_before: "".to_string(),
                 excerpt_after: "it rained.".to_string(),
             },
@@ -8860,6 +9078,8 @@ mod tests {
                 x0: 100,
                 x1: 200,
                 sentence: "hello world".to_string(),
+                context_before: String::new(),
+                context_after: String::new(),
                 excerpt_before: String::new(),
                 excerpt_after: "world".to_string(),
             },
@@ -8942,6 +9162,8 @@ mod tests {
             phase: SelectionPhase::Dragging,
             selected_text: String::new(),
             context: String::new(),
+            before_context: String::new(),
+            after_context: String::new(),
             scroll_y_px: 0,
             allow_corner_scroll: false,
             was_in_corner: false,
@@ -8983,6 +9205,8 @@ mod tests {
             phase: SelectionPhase::Loading(PassageAiKind::Translate),
             selected_text: "hello world".to_string(),
             context: "hello world context".to_string(),
+            before_context: String::new(),
+            after_context: String::new(),
             scroll_y_px: 0,
             allow_corner_scroll: false,
             was_in_corner: false,
@@ -9122,5 +9346,172 @@ mod tests {
         let res = app.handle_event(InputEvent::Tap { x: 1100, y: wifi_y }, None);
         assert_eq!(res, UpdateResult::Redraw { flashing: false });
         assert_eq!(app.wifi_enabled, Some(false));
+    }
+
+    #[test]
+    fn passage_explain_exact_term_hit_is_zero_token_and_increments_hits() {
+        let mut app = mock_app(Vec::new());
+        let sess = mock_session();
+        let book_key = sess.book.key.clone();
+        app.term_cache.upsert(TermEntry {
+            term: "bite the bullet".to_string(),
+            scope: "g".to_string(),
+            book_key: None,
+            meaning: "硬着头皮扛下去".to_string(),
+            hits: 1,
+        });
+        let pos = TextPos {
+            page_idx: 0,
+            line_idx: 0,
+            word_idx: 0,
+        };
+        let mut sess = sess;
+        sess.selection = Some(TextSelection {
+            anchor: pos,
+            end: pos,
+            anchor_xy: (100, 100),
+            phase: SelectionPhase::ActionBar,
+            selected_text: "“Bite the bullet!”".to_string(),
+            context: String::new(),
+            before_context: String::new(),
+            after_context: String::new(),
+            scroll_y_px: 0,
+            allow_corner_scroll: false,
+            was_in_corner: false,
+            translate_text: None,
+            translate_error: None,
+            translate_cached: false,
+            explain_text: None,
+            explain_error: None,
+            explain_cached: false,
+            scroll: 0,
+            max_scroll: 0,
+            body_top: 0,
+            body_h: 0,
+            drag_state: None,
+        });
+        app.screen = Screen::Reader(sess);
+
+        let res = app.trigger_passage_ai(PassageAiKind::Explain);
+        assert_eq!(res, UpdateResult::Redraw { flashing: false });
+        assert!(app.pending_ai_request().is_none());
+
+        let (_, entry) = app
+            .term_cache
+            .get_exact_term(&book_key, "bite the bullet")
+            .unwrap();
+        assert_eq!(entry.hits, 2);
+
+        if let Screen::Reader(ref s) = app.screen {
+            let sel = s.selection.as_ref().unwrap();
+            assert_eq!(sel.phase, SelectionPhase::ResultCard(PassageAiKind::Explain));
+            assert!(sel.explain_cached);
+            assert_eq!(
+                sel.explain_text.as_deref(),
+                Some("# 特殊词与用语\n- **bite the bullet**：硬着头皮扛下去")
+            );
+        } else {
+            panic!("expected Reader screen");
+        }
+    }
+
+    #[test]
+    fn passage_explain_finish_strips_mem_appends_only_old_terms_and_keeps_translate_cache_clean() {
+        let mut app = mock_app(Vec::new());
+        let mut sess = mock_session();
+        let book_key = sess.book.key.clone();
+        app.term_cache.upsert(TermEntry {
+            term: "cold shoulder".to_string(),
+            scope: "b".to_string(),
+            book_key: Some(book_key.clone()),
+            meaning: "刻意冷落".to_string(),
+            hits: 0,
+        });
+        let pos = TextPos {
+            page_idx: 0,
+            line_idx: 0,
+            word_idx: 0,
+        };
+        let selected = "She gave him the cold shoulder and bit the bullet.".to_string();
+        sess.selection = Some(TextSelection {
+            anchor: pos,
+            end: pos,
+            anchor_xy: (100, 100),
+            phase: SelectionPhase::Loading(PassageAiKind::Explain),
+            selected_text: selected.clone(),
+            context: "old ctx".to_string(),
+            before_context: "Prev text.".to_string(),
+            after_context: "Next text.".to_string(),
+            scroll_y_px: 0,
+            allow_corner_scroll: false,
+            was_in_corner: false,
+            translate_text: None,
+            translate_error: None,
+            translate_cached: false,
+            explain_text: None,
+            explain_error: None,
+            explain_cached: false,
+            scroll: 0,
+            max_scroll: 0,
+            body_top: 0,
+            body_h: 0,
+            drag_state: None,
+        });
+        app.screen = Screen::Reader(sess);
+
+        let req = app.pending_ai_request().expect("explain request");
+        assert_eq!(req.kind, AiRequestKind::PassageExplain);
+        assert_eq!(req.before_context, "Prev text.");
+        assert_eq!(req.after_context, "Next text.");
+        assert_eq!(req.cached_terms, vec!["cold shoulder".to_string()]);
+
+        let raw_reply = "\
+# 直译
+她给了他冷肩膀并咬了子弹。
+
+# 解读
+- **它到底在说什么**：她故意冷落他，但他还是硬着头皮撑了下来。
+- **为什么这么说**：两个意象并排，语气利落。
+- **前后照应**：为后面两人摊牌做铺垫。
+- **特殊词与用语**：**bite the bullet** 硬着头皮扛下去。
+
+MEM: bite the bullet | g | 硬着头皮扛下去";
+
+        assert!(app.finish_ai_request(req.request_id, req.cache_key.clone(), Ok(raw_reply.to_string())));
+
+        // New term saved to term_cache; pre-matched old term hits incremented.
+        assert!(app
+            .term_cache
+            .get_exact_term(&book_key, "bite the bullet")
+            .is_some());
+        assert_eq!(
+            app.term_cache
+                .get_exact_term(&book_key, "cold shoulder")
+                .unwrap()
+                .1
+                .hits,
+            1
+        );
+
+        // Translate cache must NOT be polluted by literal translation.
+        let t_key = AiCache::make_key(&book_key, PASSAGE_TRANSLATE_CACHE_TAG, &selected);
+        assert!(app.ai_cache.get(&t_key).is_none());
+        assert!(app.ai_cache.get(&req.cache_key).is_some());
+
+        if let Screen::Reader(ref s) = app.screen {
+            let text = s
+                .selection
+                .as_ref()
+                .unwrap()
+                .explain_text
+                .as_deref()
+                .unwrap();
+            assert!(!text.contains("MEM:"));
+            assert!(text.contains("# 已记词条\n- **cold shoulder**：刻意冷落"));
+            // Newly extracted term must NOT be duplicated in a second section.
+            assert_eq!(text.matches("硬着头皮扛下去").count(), 1);
+        } else {
+            panic!("expected Reader screen");
+        }
     }
 }
