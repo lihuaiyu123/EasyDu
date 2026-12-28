@@ -352,6 +352,25 @@ pub fn page_for_para(pages: &[Page], para_idx: usize) -> usize {
     best
 }
 
+pub fn page_for_para_offset(
+    pages: &[Page],
+    para_idx: usize,
+    para_byte_offset: usize,
+) -> usize {
+    if para_byte_offset == 0 {
+        return page_for_para(pages, para_idx);
+    }
+    let mut best: Option<usize> = None;
+    for (idx, page) in pages.iter().enumerate() {
+        for line in &page.lines {
+            if line.para_idx == para_idx && line.para_byte_start <= para_byte_offset {
+                best = Some(idx);
+            }
+        }
+    }
+    best.unwrap_or_else(|| page_for_para(pages, para_idx))
+}
+
 fn is_combining_mark(ch: char) -> bool {
     matches!(ch as u32, 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)
 }
@@ -1517,6 +1536,37 @@ mod tests {
             },
         ];
         assert_eq!(page_for_para(&pages, 0), 0);
+    }
+
+    #[test]
+    fn page_for_para_offset_restores_exact_page_and_mid_line_offset() {
+        let long_text = (0..120)
+            .map(|i| format!("word{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let paras = vec![para(&long_text)];
+        let settings = LayoutSettings {
+            font_size: 40.0,
+            line_height: 1.5,
+            side_margin: 80,
+        };
+        let pages = paginate_chapter_with_measure(&paras, 50, 260, 500, &settings, |s, sz| {
+            s.chars().count() as f32 * sz * 0.55
+        });
+        assert!(
+            pages.len() >= 2,
+            "expected multi-page paragraph, got {} pages",
+            pages.len()
+        );
+        let p1_start = pages[1].lines[0].para_byte_start;
+        assert!(p1_start > 0);
+        assert_eq!(page_for_para_offset(&pages, 0, 0), 0);
+        assert_eq!(page_for_para_offset(&pages, 0, p1_start), 1);
+        // Simulate a reflow offset strictly between the first line start and second line start of page 1.
+        if let Some(second_line) = pages[1].lines.get(1) {
+            let mid = (p1_start + second_line.para_byte_start) / 2;
+            assert_eq!(page_for_para_offset(&pages, 0, mid), 1);
+        }
     }
 
     #[test]

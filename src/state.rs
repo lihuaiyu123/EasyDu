@@ -114,6 +114,8 @@ impl LayoutSettings {
 pub struct BookProgress {
     pub chapter_idx: usize,
     pub para_idx: usize,
+    #[serde(default)]
+    pub para_byte_offset: usize,
     pub percent: u8,
     #[serde(default)]
     pub last_read_ts: u64,
@@ -337,6 +339,7 @@ mod tests {
             BookProgress {
                 chapter_idx: 3,
                 para_idx: 12,
+                para_byte_offset: 128,
                 percent: 42,
                 last_read_ts: 1_700_000_000,
             },
@@ -350,10 +353,15 @@ mod tests {
             Some(&BookProgress {
                 chapter_idx: 3,
                 para_idx: 12,
+                para_byte_offset: 128,
                 percent: 42,
                 last_read_ts: 1_700_000_000,
             })
         );
+        let legacy: BookProgress =
+            serde_json::from_str(r#"{"chapter_idx":1,"para_idx":5,"percent":20}"#)
+                .expect("legacy BookProgress JSON should deserialize");
+        assert_eq!(legacy.para_byte_offset, 0);
         let _ = fs::remove_file(&path);
     }
 

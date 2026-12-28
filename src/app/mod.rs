@@ -16,7 +16,7 @@ use crate::reader::{
     build_scrolled_lines, extract_before_after_context, extract_passage_context, extract_text_range,
     hit_test_visible_pos,
     hit_test_visible_pos_with_measure, hit_test_word, line_word_boxes, page_for_para,
-    page_visible_lines, paginate_chapter_with_images,
+    page_for_para_offset, page_visible_lines, paginate_chapter_with_images,
     paginate_chapter_with_measure_and_images, Page, TextPos,
     VisibleLine, WordHit,
 };
@@ -1780,6 +1780,7 @@ impl App {
             return UpdateResult::Redraw { flashing: false };
         };
         let para_idx = saved.map(|p| p.para_idx).unwrap_or(0);
+        let para_byte_offset = saved.map(|p| p.para_byte_offset).unwrap_or(0);
 
         let paragraphs = match book.load_chapter(chapter_idx) {
             Ok(p) => p,
@@ -1805,7 +1806,7 @@ impl App {
             fonts,
             &chapter_images,
         );
-        let page_idx = page_for_para(&pages, para_idx);
+        let page_idx = page_for_para_offset(&pages, para_idx, para_byte_offset);
 
         self.error_banner = None;
         self.turns_since_full_refresh = 0;
@@ -1944,11 +1945,16 @@ impl App {
         let Screen::Reader(ref s) = self.screen else {
             return;
         };
-        let para_idx = s
+        let (para_idx, para_byte_offset) = s
             .pages
             .get(s.page_idx)
-            .map(|p| p.first_para_idx)
-            .unwrap_or(0);
+            .map(|p| {
+                p.lines
+                    .first()
+                    .map(|l| (l.para_idx, l.para_byte_start))
+                    .unwrap_or((p.first_para_idx, 0))
+            })
+            .unwrap_or((0, 0));
         let percent = if let Some((cur, total)) = Self::book_page_position(s) {
             ((cur as f32 / total as f32) * 100.0)
                 .round()
@@ -1971,6 +1977,7 @@ impl App {
             BookProgress {
                 chapter_idx: s.chapter_idx,
                 para_idx,
+                para_byte_offset,
                 percent,
                 last_read_ts: now_ts,
             },
@@ -4007,11 +4014,16 @@ impl App {
         let height = self.height;
         let settings = self.state.settings.clone();
         if let Screen::Reader(ref mut s) = self.screen {
-            let old_para = s
+            let (old_para, old_byte_offset) = s
                 .pages
                 .get(s.page_idx)
-                .map(|p| p.first_para_idx)
-                .unwrap_or(0);
+                .map(|p| {
+                    p.lines
+                        .first()
+                        .map(|l| (l.para_idx, l.para_byte_start))
+                        .unwrap_or((p.first_para_idx, 0))
+                })
+                .unwrap_or((0, 0));
             let new_imgs =
                 Self::load_images_for_layout(&s.book, &s.paragraphs, width, height, &settings);
             let new_pages = Self::layout_paragraphs_with_images(
@@ -4022,7 +4034,7 @@ impl App {
                 fonts,
                 &new_imgs,
             );
-            let new_page_idx = page_for_para(&new_pages, old_para);
+            let new_page_idx = page_for_para_offset(&new_pages, old_para, old_byte_offset);
             s.chapter_images = new_imgs;
             s.pages = new_pages;
             s.page_idx = new_page_idx;
@@ -6930,6 +6942,7 @@ mod tests {
             BookProgress {
                 chapter_idx: 0,
                 para_idx: 0,
+                para_byte_offset: 0,
                 percent: 25,
                 last_read_ts: 200,
             },
@@ -6939,6 +6952,7 @@ mod tests {
             BookProgress {
                 chapter_idx: 0,
                 para_idx: 0,
+                para_byte_offset: 0,
                 percent: 10,
                 last_read_ts: 100,
             },
@@ -9516,5 +9530,47 @@ MEM: bite the bullet | g | 硬着头皮扛下去";
         } else {
             panic!("expected Reader screen");
         }
+    }
+
+    #[test]
+    fn record_progress_preserves_offset_within_multipage_paragraph() {
+        let mut app = mock_app(Vec::new());
+        let mut sess = mock_session();
+        let long_text = (0..1200)
+            .map(|i| format!("token{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        sess.paragraphs = vec![Paragraph {
+            text: long_text,
+            is_heading: false,
+            heading_level: 0,
+            anchors: Vec::new(),
+            image_path: None,
+        }];
+        sess.pages = app.layout_paragraphs(&sess.paragraphs, None);
+        assert!(
+            sess.pages.len() >= 2,
+            "expected multi-page paragraph, got {} pages",
+            sess.pages.len()
+        );
+        sess.page_idx = 1;
+        let book_key = sess.book.key.clone();
+        let pages_snapshot = sess.pages.clone();
+        let expected_offset = sess.pages[1].lines[0].para_byte_start;
+        assert!(expected_offset > 0);
+        app.screen = Screen::Reader(sess);
+
+        app.record_current_progress();
+
+        let saved = app
+            .state
+            .get_progress(&book_key)
+            .expect("progress should be saved");
+        assert_eq!(saved.para_idx, 0);
+        assert_eq!(saved.para_byte_offset, expected_offset);
+        assert_eq!(
+            page_for_para_offset(&pages_snapshot, saved.para_idx, saved.para_byte_offset),
+            1
+        );
     }
 }
