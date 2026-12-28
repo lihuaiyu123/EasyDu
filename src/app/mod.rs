@@ -1547,6 +1547,7 @@ impl App {
                 }
                 UpdateResult::None
             }
+            InputEvent::OrientationChanged { .. } => UpdateResult::None,
         }
     }
 
@@ -2158,6 +2159,7 @@ impl App {
                     UpdateResult::None
                 }
             }
+            InputEvent::OrientationChanged { .. } => UpdateResult::None,
         }
     }
 
@@ -2992,6 +2994,7 @@ impl App {
                 }
                 UpdateResult::None
             }
+            InputEvent::OrientationChanged { .. } => UpdateResult::None,
         }
     }
 

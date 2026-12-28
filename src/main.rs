@@ -24,7 +24,7 @@ use dict::DictEngine;
 use display::canvas::{Canvas, FontSet};
 use display::fbink::Framebuffer;
 use epub::{scan_books_cached, DEFAULT_LIBRARY_INDEX_PATH};
-use input::evdev::EvdevInput;
+use input::evdev::{EvdevInput, InputEvent};
 use screensaver::ScreensaverManager;
 use ssh::{SshService, SSH_PORT};
 use state::{AppState, DEFAULT_STATE_PATH};
@@ -375,6 +375,18 @@ fn run() -> Result<(), String> {
         }
         last_activity = Instant::now();
         sleep_triggered_at = None;
+
+        if let InputEvent::OrientationChanged { upside_down } = ev {
+            fb.set_rotated_180(upside_down);
+            app.render(&mut canvas, &fonts);
+            if draw_failed(
+                fb.draw_y8_mode(&canvas.pixels, width, height, RefreshMode::Gc16Partial),
+                &mut consecutive_draw_errors,
+            ) {
+                return Err("framebuffer draw failed repeatedly".into());
+            }
+            continue;
+        }
 
         match app.handle_event(ev, Some(&fonts)) {
             UpdateResult::None => {}

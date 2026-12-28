@@ -8,8 +8,13 @@ static int g_fbfd = -1;
 static unsigned char *g_fb_ptr = NULL;
 static size_t g_fb_size = 0;
 static FBInkState g_state;
+static int g_rotated_180 = 0;
 
 void easydu_fb_close(void);
+
+void easydu_fb_set_rotated_180(int rotated) {
+    g_rotated_180 = rotated ? 1 : 0;
+}
 
 int easydu_fb_open(int *width, int *height) {
     if (!width || !height) {
@@ -111,16 +116,34 @@ int easydu_fb_draw_y8_mode(const uint8_t *buf, int width, int height, int mode) 
         return -3;
     }
 
-    if (!g_state.inverted_grayscale) {
+    if (!g_rotated_180) {
+        if (!g_state.inverted_grayscale) {
+            for (int y = 0; y < height; y++) {
+                memcpy(g_fb_ptr + (size_t)y * stride, buf + (size_t)y * (size_t)width, (size_t)width);
+            }
+        } else {
+            for (int y = 0; y < height; y++) {
+                unsigned char *dst = g_fb_ptr + (size_t)y * stride;
+                const uint8_t *src = buf + (size_t)y * (size_t)width;
+                for (int x = 0; x < width; x++) {
+                    dst[x] = (unsigned char)(255u - src[x]);
+                }
+            }
+        }
+    } else if (!g_state.inverted_grayscale) {
         for (int y = 0; y < height; y++) {
-            memcpy(g_fb_ptr + (size_t)y * stride, buf + (size_t)y * (size_t)width, (size_t)width);
+            unsigned char *dst = g_fb_ptr + (size_t)(height - 1 - y) * stride;
+            const uint8_t *src = buf + (size_t)y * (size_t)width;
+            for (int x = 0; x < width; x++) {
+                dst[width - 1 - x] = src[x];
+            }
         }
     } else {
         for (int y = 0; y < height; y++) {
-            unsigned char *dst = g_fb_ptr + (size_t)y * stride;
+            unsigned char *dst = g_fb_ptr + (size_t)(height - 1 - y) * stride;
             const uint8_t *src = buf + (size_t)y * (size_t)width;
             for (int x = 0; x < width; x++) {
-                dst[x] = (unsigned char)(255u - src[x]);
+                dst[width - 1 - x] = (unsigned char)(255u - src[x]);
             }
         }
     }
@@ -166,18 +189,37 @@ static int draw_y8_region_with_wfm(const uint8_t *buf, int width, int height,
     }
 
     int end_y = top_y + region_h;
-    if (!g_state.inverted_grayscale) {
+    int phys_top_y = g_rotated_180 ? (height - end_y) : top_y;
+    if (!g_rotated_180) {
+        if (!g_state.inverted_grayscale) {
+            for (int y = top_y; y < end_y; y++) {
+                memcpy(g_fb_ptr + (size_t)y * stride,
+                       buf + (size_t)y * (size_t)width,
+                       (size_t)width);
+            }
+        } else {
+            for (int y = top_y; y < end_y; y++) {
+                unsigned char *dst = g_fb_ptr + (size_t)y * stride;
+                const uint8_t *src = buf + (size_t)y * (size_t)width;
+                for (int x = 0; x < width; x++) {
+                    dst[x] = (unsigned char)(255u - src[x]);
+                }
+            }
+        }
+    } else if (!g_state.inverted_grayscale) {
         for (int y = top_y; y < end_y; y++) {
-            memcpy(g_fb_ptr + (size_t)y * stride,
-                   buf + (size_t)y * (size_t)width,
-                   (size_t)width);
+            unsigned char *dst = g_fb_ptr + (size_t)(height - 1 - y) * stride;
+            const uint8_t *src = buf + (size_t)y * (size_t)width;
+            for (int x = 0; x < width; x++) {
+                dst[width - 1 - x] = src[x];
+            }
         }
     } else {
         for (int y = top_y; y < end_y; y++) {
-            unsigned char *dst = g_fb_ptr + (size_t)y * stride;
+            unsigned char *dst = g_fb_ptr + (size_t)(height - 1 - y) * stride;
             const uint8_t *src = buf + (size_t)y * (size_t)width;
             for (int x = 0; x < width; x++) {
-                dst[x] = (unsigned char)(255u - src[x]);
+                dst[width - 1 - x] = (unsigned char)(255u - src[x]);
             }
         }
     }
@@ -186,9 +228,9 @@ static int draw_y8_region_with_wfm(const uint8_t *buf, int width, int height,
     memset(&rcfg, 0, sizeof(rcfg));
     apply_refresh_mode(&rcfg, mode);
 
-    int rc = fbink_refresh(g_fbfd, (uint32_t)top_y, 0,
+    int rc = fbink_refresh(g_fbfd, (uint32_t)phys_top_y, 0,
                            (uint32_t)width, (uint32_t)region_h, &rcfg);
-    log_and_fence(mode, "region", top_y, region_h, rc);
+    log_and_fence(mode, "region", phys_top_y, region_h, rc);
     if (rc < 0) {
         fprintf(stderr, "[easydu-fb] fbink_refresh(region) failed: %d\n", rc);
         return rc;
@@ -209,5 +251,6 @@ void easydu_fb_close(void) {
         g_fbfd = -1;
         g_fb_ptr = NULL;
         g_fb_size = 0;
+        g_rotated_180 = 0;
     }
 }

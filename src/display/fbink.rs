@@ -58,6 +58,7 @@ mod platform {
 
     extern "C" {
         fn easydu_fb_open(width: *mut i32, height: *mut i32) -> i32;
+        fn easydu_fb_set_rotated_180(rotated: i32);
         fn easydu_fb_draw_y8_mode(buf: *const u8, width: i32, height: i32, mode: i32) -> i32;
         fn easydu_fb_draw_y8_region_mode(
             buf: *const u8,
@@ -106,6 +107,12 @@ mod platform {
 
         pub fn height(&self) -> usize {
             self.height
+        }
+
+        pub fn set_rotated_180(&mut self, rotated: bool) {
+            unsafe {
+                easydu_fb_set_rotated_180(if rotated { 1 } else { 0 });
+            }
         }
 
         fn check_len(&self, buf: &[u8], width: usize, height: usize) -> Result<(), String> {
@@ -218,6 +225,9 @@ mod platform {
         pub fn height(&self) -> usize {
             self.height
         }
+
+        #[allow(dead_code)]
+        pub fn set_rotated_180(&mut self, _rotated: bool) {}
 
         pub fn draw_y8_mode(
             &mut self,

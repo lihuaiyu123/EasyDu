@@ -28,6 +28,64 @@ pub enum InputEvent {
     KeyPrevPage,
     /// 下键 (KEY_PAGEDOWN = 109): 下一页
     KeyNextPage,
+    /// 重力感应竖屏 180° 切换（不含横屏）
+    OrientationChanged { upside_down: bool },
+}
+
+pub(crate) const EV_ABS_CODE: u16 = 0x03;
+pub(crate) const ABS_PRESSURE_CODE: u16 = 0x18;
+pub(crate) const OASIS_ORIENT_PORTRAIT_UP: i32 = 15;
+pub(crate) const OASIS_ORIENT_PORTRAIT_DOWN: i32 = 16;
+pub(crate) const KEY_PAGEUP_CODE: u16 = 104;
+pub(crate) const KEY_PAGEDOWN_CODE: u16 = 109;
+
+/// Decodes Kindle Oasis `bma_interrupt` portrait events; ignores landscape (17/18).
+pub(crate) fn decode_oasis_portrait_orientation(
+    ev_type: u16,
+    ev_code: u16,
+    ev_value: i32,
+) -> Option<bool> {
+    if ev_type != EV_ABS_CODE || ev_code != ABS_PRESSURE_CODE {
+        return None;
+    }
+    match ev_value {
+        OASIS_ORIENT_PORTRAIT_UP => Some(false),
+        OASIS_ORIENT_PORTRAIT_DOWN => Some(true),
+        _ => None,
+    }
+}
+
+pub(crate) fn transform_point_180(
+    x: i32,
+    y: i32,
+    screen_w: i32,
+    screen_h: i32,
+    rotated_180: bool,
+) -> (i32, i32) {
+    if rotated_180 && screen_w > 0 && screen_h > 0 {
+        (
+            (screen_w - 1 - x).clamp(0, screen_w - 1),
+            (screen_h - 1 - y).clamp(0, screen_h - 1),
+        )
+    } else {
+        (x, y)
+    }
+}
+
+pub(crate) fn map_page_key(code: u16, rotated_180: bool) -> Option<InputEvent> {
+    match code {
+        KEY_PAGEUP_CODE => Some(if rotated_180 {
+            InputEvent::KeyNextPage
+        } else {
+            InputEvent::KeyPrevPage
+        }),
+        KEY_PAGEDOWN_CODE => Some(if rotated_180 {
+            InputEvent::KeyPrevPage
+        } else {
+            InputEvent::KeyNextPage
+        }),
+        _ => None,
+    }
 }
 
 /// Release classification thresholds (px / ms).
@@ -77,7 +135,10 @@ pub(crate) fn classify_release(dx: i32, dy: i32, held_ms: u128) -> ReleaseKind {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::{classify_release, InputEvent, ReleaseKind, LONG_PRESS_MAX_MOVE_PX};
+    use super::{
+        classify_release, decode_oasis_portrait_orientation, map_page_key, transform_point_180,
+        InputEvent, ReleaseKind, LONG_PRESS_MAX_MOVE_PX,
+    };
     use std::collections::VecDeque;
     use std::ffi::CStr;
     use std::fs::{File, OpenOptions};
@@ -211,6 +272,8 @@ mod platform {
     pub struct EvdevInput {
         touch_file: File,
         keys_file: Option<File>,
+        gyro_file: Option<File>,
+        rotated_180: bool,
         touch_state: TouchState,
         pending_events: VecDeque<InputEvent>,
         screen_w: i32,
@@ -270,6 +333,7 @@ mod platform {
         pub fn open(screen_w: i32, screen_h: i32) -> Result<Self, String> {
             let mut touch_file: Option<(File, String, AbsRange, AbsRange)> = None;
             let mut keys_file: Option<(File, String)> = None;
+            let mut gyro_file: Option<(File, String)> = None;
 
             for idx in 0..24 {
                 let path = format!("/dev/input/event{idx}");
@@ -277,6 +341,12 @@ mod platform {
                     continue;
                 };
                 let name = device_name(&file);
+
+                if gyro_file.is_none() && name == "bma_interrupt" {
+                    eprintln!("[easydu] gyro device: {path} ({name})");
+                    gyro_file = Some((file, path));
+                    continue;
+                }
 
                 let mut ev_bits = [0u8; 4];
                 let ev_ok = unsafe {
@@ -341,10 +411,16 @@ mod platform {
             if keys.is_none() {
                 eprintln!("[easydu] warning: physical page-turn key device not found");
             }
+            let gyro = gyro_file.map(|(f, _)| f);
+            if gyro.is_none() {
+                eprintln!("[easydu] info: bma_interrupt gyro device not found");
+            }
 
             Ok(Self {
                 touch_file: touch,
                 keys_file: keys,
+                gyro_file: gyro,
+                rotated_180: false,
                 touch_state: TouchState {
                     current_slot: 0,
                     slots: [SlotState::default(); MAX_SLOTS],
@@ -436,8 +512,13 @@ mod platform {
                     events: libc::POLLIN,
                     revents: 0,
                 },
+                libc::pollfd {
+                    fd: self.gyro_file.as_ref().map(|f| f.as_raw_fd()).unwrap_or(-1),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
             ];
-            let nfds: libc::nfds_t = if self.keys_file.is_some() { 2 } else { 1 };
+            let nfds: libc::nfds_t = 3;
 
             loop {
                 let (lp_ev, lp_timeout_ms) = self.check_long_press_and_timeout();
@@ -475,7 +556,7 @@ mod platform {
                 if (fds[0].revents & err_mask) != 0 && (fds[0].revents & libc::POLLIN) == 0 {
                     return Err(format!("touch device poll error (revents={:#x})", fds[0].revents));
                 }
-                if nfds == 2 && (fds[1].revents & err_mask) != 0 && (fds[1].revents & libc::POLLIN) == 0 {
+                if (fds[1].revents & err_mask) != 0 && (fds[1].revents & libc::POLLIN) == 0 {
                     eprintln!(
                         "[easydu] warning: keys device poll error (revents={:#x}), disabling keys",
                         fds[1].revents
@@ -485,7 +566,22 @@ mod platform {
                     fds[1].revents = 0;
                     continue;
                 }
+                if (fds[2].revents & err_mask) != 0 && (fds[2].revents & libc::POLLIN) == 0 {
+                    eprintln!(
+                        "[easydu] warning: gyro device poll error (revents={:#x}), disabling gyro",
+                        fds[2].revents
+                    );
+                    self.gyro_file = None;
+                    fds[2].fd = -1;
+                    fds[2].revents = 0;
+                    continue;
+                }
 
+                if (fds[2].revents & libc::POLLIN) != 0 {
+                    if let Some(ev) = self.read_gyro_event()? {
+                        return Ok(Some(ev));
+                    }
+                }
                 if (fds[1].revents & libc::POLLIN) != 0 {
                     if let Some(ev) = self.read_key_event()? {
                         return Ok(Some(ev));
@@ -544,6 +640,20 @@ mod platform {
                     }
                 }
             }
+            if let Some(ref mut gf) = self.gyro_file {
+                let mut gyro_fd = libc::pollfd {
+                    fd: gf.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                while unsafe { libc::poll(&mut gyro_fd, 1, 0) } > 0
+                    && (gyro_fd.revents & libc::POLLIN) != 0
+                {
+                    if Self::read_raw(gf).is_err() {
+                        break;
+                    }
+                }
+            }
             for s in &mut self.touch_state.slots {
                 *s = SlotState::default();
             }
@@ -556,17 +666,34 @@ mod platform {
             Ok(unsafe { mem::transmute_copy(&buf) })
         }
 
+        fn read_gyro_event(&mut self) -> Result<Option<InputEvent>, String> {
+            let Some(ref mut file) = self.gyro_file else {
+                return Ok(None);
+            };
+            let ev = Self::read_raw(file)?;
+            if let Some(upside_down) =
+                decode_oasis_portrait_orientation(ev.type_, ev.code, ev.value)
+            {
+                if upside_down != self.rotated_180 {
+                    self.rotated_180 = upside_down;
+                    for s in &mut self.touch_state.slots {
+                        *s = SlotState::default();
+                    }
+                    self.pending_events.clear();
+                    eprintln!("[easydu] orientation changed: upside_down={upside_down}");
+                    return Ok(Some(InputEvent::OrientationChanged { upside_down }));
+                }
+            }
+            Ok(None)
+        }
+
         fn read_key_event(&mut self) -> Result<Option<InputEvent>, String> {
             let Some(ref mut file) = self.keys_file else {
                 return Ok(None);
             };
             let ev = Self::read_raw(file)?;
             if ev.type_ == EV_KEY && ev.value == 1 {
-                match ev.code {
-                    KEY_PAGEUP => return Ok(Some(InputEvent::KeyPrevPage)),
-                    KEY_PAGEDOWN => return Ok(Some(InputEvent::KeyNextPage)),
-                    _ => {}
-                }
+                return Ok(map_page_key(ev.code, self.rotated_180));
             }
             Ok(None)
         }
@@ -607,7 +734,9 @@ mod platform {
                             return Ok(());
                         }
                         let s = &mut ts.slots[ts.current_slot as usize];
-                        let x = ts.x_range.scale(ev.value, self.screen_w);
+                        let raw_x = ts.x_range.scale(ev.value, self.screen_w);
+                        let (x, _) =
+                            transform_point_180(raw_x, 0, self.screen_w, self.screen_h, self.rotated_180);
                         s.x = x;
                         s.has_x = true;
                         if !s.has_start_x {
@@ -620,7 +749,9 @@ mod platform {
                             return Ok(());
                         }
                         let s = &mut ts.slots[ts.current_slot as usize];
-                        let y = ts.y_range.scale(ev.value, self.screen_h);
+                        let raw_y = ts.y_range.scale(ev.value, self.screen_h);
+                        let (_, y) =
+                            transform_point_180(0, raw_y, self.screen_w, self.screen_h, self.rotated_180);
                         s.y = y;
                         s.has_y = true;
                         if !s.has_start_y {
@@ -927,5 +1058,43 @@ mod tests {
         assert_eq!(classify_release(10, 60, 100), ReleaseKind::SwipeDown);
         // Held long but moved too far for long-press: dead zone.
         assert_eq!(classify_release(45, 0, 900), ReleaseKind::None);
+    }
+
+    #[test]
+    fn oasis_portrait_orientation_decoding_ignores_landscape() {
+        assert_eq!(
+            decode_oasis_portrait_orientation(EV_ABS_CODE, ABS_PRESSURE_CODE, 15),
+            Some(false)
+        );
+        assert_eq!(
+            decode_oasis_portrait_orientation(EV_ABS_CODE, ABS_PRESSURE_CODE, 16),
+            Some(true)
+        );
+        // Landscape left/right must be ignored.
+        assert_eq!(
+            decode_oasis_portrait_orientation(EV_ABS_CODE, ABS_PRESSURE_CODE, 17),
+            None
+        );
+        assert_eq!(
+            decode_oasis_portrait_orientation(EV_ABS_CODE, ABS_PRESSURE_CODE, 18),
+            None
+        );
+        // Wrong event type or code must be ignored.
+        assert_eq!(decode_oasis_portrait_orientation(0x01, ABS_PRESSURE_CODE, 15), None);
+        assert_eq!(decode_oasis_portrait_orientation(EV_ABS_CODE, 0x35, 16), None);
+    }
+
+    #[test]
+    fn transform_180_and_page_key_swap() {
+        assert_eq!(transform_point_180(100, 200, 1264, 1680, false), (100, 200));
+        assert_eq!(transform_point_180(0, 0, 1264, 1680, true), (1263, 1679));
+        assert_eq!(transform_point_180(1263, 1679, 1264, 1680, true), (0, 0));
+        assert_eq!(transform_point_180(100, 200, 1264, 1680, true), (1163, 1479));
+
+        assert_eq!(map_page_key(KEY_PAGEUP_CODE, false), Some(InputEvent::KeyPrevPage));
+        assert_eq!(map_page_key(KEY_PAGEDOWN_CODE, false), Some(InputEvent::KeyNextPage));
+        assert_eq!(map_page_key(KEY_PAGEUP_CODE, true), Some(InputEvent::KeyNextPage));
+        assert_eq!(map_page_key(KEY_PAGEDOWN_CODE, true), Some(InputEvent::KeyPrevPage));
+        assert_eq!(map_page_key(999, true), None);
     }
 }
