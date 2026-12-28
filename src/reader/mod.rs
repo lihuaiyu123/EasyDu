@@ -2,6 +2,13 @@ use crate::display::canvas::{wrap_paragraph_lines, FontSet};
 use crate::epub::Paragraph;
 use crate::state::LayoutSettings;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedImage {
+    pub path: String,
+    pub width: i32,
+    pub height: i32,
+}
+
 #[derive(Debug, Clone)]
 pub struct RenderedLine {
     pub y: i32,
@@ -15,6 +22,7 @@ pub struct RenderedLine {
     pub is_heading: bool,
     pub heading_level: u8,
     pub is_last_in_para: bool,
+    pub image: Option<RenderedImage>,
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +66,7 @@ pub struct VisibleLine {
     pub line: RenderedLine,
 }
 
+#[allow(dead_code)]
 pub fn paginate_chapter(
     paragraphs: &[Paragraph],
     body_top: i32,
@@ -76,6 +85,7 @@ pub fn paginate_chapter(
     )
 }
 
+#[allow(dead_code)]
 pub fn paginate_chapter_with_measure<F>(
     paragraphs: &[Paragraph],
     body_top: i32,
@@ -97,6 +107,29 @@ where
     )
 }
 
+pub fn paginate_chapter_with_images<G>(
+    paragraphs: &[Paragraph],
+    body_top: i32,
+    body_height: i32,
+    body_width: i32,
+    settings: &LayoutSettings,
+    fonts: &FontSet,
+    image_size: G,
+) -> Vec<Page>
+where
+    G: Fn(&str) -> Option<(i32, i32)>,
+{
+    paginate_chapter_inner(
+        paragraphs,
+        body_top,
+        body_height,
+        body_width,
+        settings,
+        |s, sz, bold| fonts.measure_text_styled(s, sz, bold),
+        image_size,
+    )
+}
+
 pub fn paginate_chapter_with_styled_measure<F>(
     paragraphs: &[Paragraph],
     body_top: i32,
@@ -107,6 +140,54 @@ pub fn paginate_chapter_with_styled_measure<F>(
 ) -> Vec<Page>
 where
     F: Fn(&str, f32, bool) -> f32,
+{
+    paginate_chapter_inner(
+        paragraphs,
+        body_top,
+        body_height,
+        body_width,
+        settings,
+        measure,
+        |_| None,
+    )
+}
+
+pub fn paginate_chapter_with_measure_and_images<F, G>(
+    paragraphs: &[Paragraph],
+    body_top: i32,
+    body_height: i32,
+    body_width: i32,
+    settings: &LayoutSettings,
+    measure: F,
+    image_size: G,
+) -> Vec<Page>
+where
+    F: Fn(&str, f32) -> f32,
+    G: Fn(&str) -> Option<(i32, i32)>,
+{
+    paginate_chapter_inner(
+        paragraphs,
+        body_top,
+        body_height,
+        body_width,
+        settings,
+        |s, sz, _bold| measure(s, sz),
+        image_size,
+    )
+}
+
+fn paginate_chapter_inner<F, G>(
+    paragraphs: &[Paragraph],
+    body_top: i32,
+    body_height: i32,
+    body_width: i32,
+    settings: &LayoutSettings,
+    measure: F,
+    image_size: G,
+) -> Vec<Page>
+where
+    F: Fn(&str, f32, bool) -> f32,
+    G: Fn(&str) -> Option<(i32, i32)>,
 {
     let body_size = settings.font_size;
     let h1_size = (body_size * 1.42).round().min(72.0);
@@ -129,6 +210,40 @@ where
     let mut cursor_y = body_top;
 
     for (para_idx, para) in paragraphs.iter().enumerate() {
+        if let Some(ref img_path) = para.image_path {
+            if let Some((img_w, img_h)) = image_size(img_path) {
+                if img_w > 0 && img_h > 0 {
+                    if !cur_lines.is_empty() && cursor_y + img_h > max_y {
+                        pages.push(Page {
+                            lines: std::mem::take(&mut cur_lines),
+                            first_para_idx: cur_first_para,
+                        });
+                        cursor_y = body_top;
+                    }
+                    if cur_lines.is_empty() {
+                        cur_first_para = para_idx;
+                    }
+                    cur_lines.push(RenderedLine {
+                        y: cursor_y,
+                        text: String::new(),
+                        font_size: body_size,
+                        line_height: img_h,
+                        para_idx,
+                        para_byte_start: 0,
+                        is_heading: false,
+                        heading_level: 0,
+                        is_last_in_para: true,
+                        image: Some(RenderedImage {
+                            path: img_path.clone(),
+                            width: img_w,
+                            height: img_h,
+                        }),
+                    });
+                    cursor_y += img_h + para_gap;
+                }
+            }
+            continue;
+        }
         let level = if para.heading_level > 0 {
             para.heading_level
         } else if para.is_heading {
@@ -193,6 +308,7 @@ where
                 is_heading: is_bold,
                 heading_level: level,
                 is_last_in_para: idx + 1 == line_count,
+                image: None,
             });
             cursor_y += step;
         }
@@ -947,6 +1063,7 @@ mod tests {
                 is_heading: i == 0,
                 heading_level: if i == 0 { 1 } else { 0 },
                 anchors: Vec::new(),
+                image_path: None,
             })
             .collect();
 
@@ -991,6 +1108,7 @@ mod tests {
             is_heading: false,
             heading_level: 0,
             anchors: Vec::new(),
+            image_path: None,
         }];
         let settings = LayoutSettings::default();
         let pages = paginate_chapter_with_measure(
@@ -1016,6 +1134,7 @@ mod tests {
             is_heading: false,
             heading_level: 0,
             anchors: Vec::new(),
+            image_path: None,
         }
     }
 
@@ -1096,6 +1215,7 @@ mod tests {
             is_heading: false,
             heading_level: 0,
             anchors: Vec::new(),
+            image_path: None,
         }];
         let settings = LayoutSettings {
             font_size: 38.0,
@@ -1123,6 +1243,7 @@ mod tests {
                 is_heading: false,
                 heading_level: 0,
                 anchors: Vec::new(),
+                image_path: None,
             })
             .collect();
         let settings = LayoutSettings {
@@ -1200,6 +1321,7 @@ mod tests {
                     is_heading: false,
                     heading_level: 0,
                     is_last_in_para: true,
+                    image: None,
                 },
             },
             VisibleLine {
@@ -1215,6 +1337,7 @@ mod tests {
                     is_heading: false,
                     heading_level: 0,
                     is_last_in_para: true,
+                    image: None,
                 },
             },
             VisibleLine {
@@ -1230,6 +1353,7 @@ mod tests {
                     is_heading: false,
                     heading_level: 0,
                     is_last_in_para: true,
+                    image: None,
                 },
             },
         ];
@@ -1251,5 +1375,44 @@ mod tests {
             },
         ];
         assert_eq!(page_for_para(&pages, 0), 0);
+    }
+
+    #[test]
+    fn paginate_with_images_wraps_to_next_page_when_tall() {
+        let paras = vec![
+            para("Intro paragraph."),
+            Paragraph {
+                text: String::new(),
+                is_heading: false,
+                heading_level: 0,
+                anchors: Vec::new(),
+                image_path: Some("images/fig1.png".to_string()),
+            },
+            para("Outro paragraph."),
+        ];
+        let settings = LayoutSettings {
+            font_size: 40.0,
+            line_height: 1.5,
+            side_margin: 80,
+        };
+        let pages = paginate_chapter_with_measure_and_images(
+            &paras,
+            50,
+            260,
+            900,
+            &settings,
+            |s, sz| s.chars().count() as f32 * sz * 0.55,
+            |path| (path == "images/fig1.png").then_some((400, 220)),
+        );
+        // Page 1: Intro; Page 2: tall image; Page 3: Outro
+        assert_eq!(pages.len(), 3);
+        let img_line = pages[1]
+            .lines
+            .iter()
+            .find(|l| l.image.is_some())
+            .expect("image line on page 2");
+        assert_eq!(img_line.image.as_ref().unwrap().width, 400);
+        assert_eq!(img_line.image.as_ref().unwrap().height, 220);
+        assert_eq!(pages[2].lines[0].text, "Outro paragraph.");
     }
 }

@@ -430,6 +430,16 @@ fn run() -> Result<(), String> {
                     let (tx, rx) = std::sync::mpsc::channel();
                     ai_rx = Some(rx);
                     std::thread::spawn(move || {
+                        #[cfg(target_os = "linux")]
+                        if !device::has_network_route() {
+                            let msg = if device::get_wifi_enabled() == Some(false) {
+                                "Wi-Fi 已关闭，请在「设置」中开启 Wi-Fi 后重试".to_string()
+                            } else {
+                                "当前未连接网络，请检查 Wi-Fi 连接后重试".to_string()
+                            };
+                            let _ = tx.send((req.request_id, req.cache_key, Err(msg)));
+                            return;
+                        }
                         let resp = match req.kind {
                             AiRequestKind::WordExplain => query_deepseek(
                                 &ai_config,

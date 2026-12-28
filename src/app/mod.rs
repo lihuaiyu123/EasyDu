@@ -9,10 +9,13 @@ use crate::display::canvas::{wrap_paragraph_lines, wrap_rich_spans, Canvas, Font
 use crate::display::fbink::RefreshMode;
 use crate::epub::{BookEntry, EpubBook, Paragraph, TocItem};
 use crate::input::evdev::InputEvent;
+#[cfg(test)]
+use crate::reader::paginate_chapter_with_measure;
 use crate::reader::{
     build_scrolled_lines, extract_passage_context, extract_text_range, hit_test_visible_pos,
     hit_test_visible_pos_with_measure, hit_test_word, line_word_boxes, page_for_para,
-    page_visible_lines, paginate_chapter, paginate_chapter_with_measure, Page, TextPos,
+    page_visible_lines, paginate_chapter_with_images,
+    paginate_chapter_with_measure_and_images, Page, TextPos,
     VisibleLine, WordHit,
 };
 use crate::ssh::SshSettings;
@@ -157,8 +160,9 @@ const BRIGHTNESS_MINUS_X: i32 = 280;
 /// that opens the menu at the top can never land on it.
 /// Rendering, tap handling and the refresh band all derive the
 /// brightness row's y from these constants.
-const QUICK_MENU_NIGHT_ROW: i32 = 0;
-const QUICK_MENU_BRIGHTNESS_ROW: i32 = 1;
+const QUICK_MENU_WIFI_ROW: i32 = 0;
+const QUICK_MENU_NIGHT_ROW: i32 = 1;
+const QUICK_MENU_BRIGHTNESS_ROW: i32 = 2;
 
 fn quick_menu_row_y(row: i32) -> i32 {
     TOP_BAR_H + row * OVERLAY_ROW_H
@@ -340,6 +344,7 @@ pub struct ReaderSession {
     pub jump_back: Option<(usize, usize)>,
     pub word_card: Option<WordCard>,
     pub selection: Option<TextSelection>,
+    pub chapter_images: HashMap<String, crate::epub::DecodedImage>,
 }
 
 pub enum Screen {
@@ -420,6 +425,7 @@ pub struct App {
     next_ai_request_id: u64,
     active_ai_request_id: Option<u64>,
     cached_battery: Option<(Option<u8>, std::time::Instant)>,
+    pub wifi_enabled: Option<bool>,
     pub ssh_settings: SshSettings,
     pub ssh_enabled_requested: bool,
     pub ssh_running: bool,
@@ -528,6 +534,7 @@ impl App {
             next_ai_request_id: 1,
             active_ai_request_id: None,
             cached_battery: None,
+            wifi_enabled: device::get_wifi_enabled(),
             ssh_settings: SshSettings::load(),
             ssh_enabled_requested: false,
             ssh_running: false,
@@ -916,7 +923,7 @@ impl App {
             },
             Screen::Reader(ref sess) => match sess.menu_state {
                 ReaderMenuState::Closed => 0,
-                ReaderMenuState::TopBar => TOP_BAR_H + 6 * OVERLAY_ROW_H,
+                ReaderMenuState::TopBar => TOP_BAR_H + 7 * OVERLAY_ROW_H,
                 ReaderMenuState::Settings => TOP_BAR_H + 560 + 2 * OVERLAY_ROW_H,
                 ReaderMenuState::DisplaySettings => TOP_BAR_H + 640,
                 ReaderMenuState::Toc { .. } => TOP_BAR_H + self.toc_panel_height(),
@@ -1279,6 +1286,14 @@ impl App {
                     }
                     let row = (y - TOP_BAR_H).div_euclid(OVERLAY_ROW_H);
                     match row {
+                        QUICK_MENU_WIFI_ROW => {
+                            self.toggle_wifi();
+                            return UpdateResult::Redraw { flashing: false };
+                        }
+                        QUICK_MENU_NIGHT_ROW => {
+                            self.toggle_night_mode();
+                            return UpdateResult::Redraw { flashing: true };
+                        }
                         QUICK_MENU_BRIGHTNESS_ROW => {
                             // Require the tap clearly inside the row's
                             // control band (user-local guard against
@@ -1289,16 +1304,11 @@ impl App {
                             }
                             if !self.handle_brightness_row_tap(x) { return UpdateResult::None; }
                         }
-                        QUICK_MENU_NIGHT_ROW => {
-                            self.toggle_night_mode();
-                            return UpdateResult::Redraw { flashing: true };
-                        }
-                        2 => {
+                        3 => {
                             self.state.library_sort = match self.state.library_sort { LibrarySortMode::Recent => LibrarySortMode::Title, LibrarySortMode::Title => LibrarySortMode::Recent };
                             self.sort_books();
                             self.save_state();
                         }
-                        3 => self.library_menu = LibraryMenuState::CityPicker { province_idx: None, city_idx: None, page: 0, return_to_settings: false },
                         4 => { self.ssh_enabled_requested = !self.ssh_enabled_requested; return UpdateResult::SshChanged; }
                         5 => self.library_menu = LibraryMenuState::Settings,
                         6 => { self.save_state(); return UpdateResult::Exit; }
@@ -1348,6 +1358,7 @@ impl App {
                 // the dropdown directly (Kindle-like). Cover taps below
                 // are unaffected.
                 if y >= 0 && y < TOP_BAR_H {
+                    self.wifi_enabled = device::get_wifi_enabled();
                     self.library_menu = LibraryMenuState::Quick;
                     return UpdateResult::Redraw { flashing: false };
                 }
@@ -1406,21 +1417,12 @@ impl App {
                 }
             }
             1 => {
-                self.library_menu = LibraryMenuState::CityPicker {
-                    province_idx: None,
-                    city_idx: None,
-                    page: 0,
-                    return_to_settings: true,
-                };
-                return UpdateResult::Redraw { flashing: false };
-            }
-            2 => {
                 if x >= plus_x0 {
                     self.ssh_enabled_requested = !self.ssh_enabled_requested;
                     return UpdateResult::SshChanged;
                 }
             }
-            3 => {
+            2 => {
                 if x >= plus_x0 {
                     self.ssh_password_entry = Some(SshPasswordEntry {
                         first: String::new(),
@@ -1432,11 +1434,20 @@ impl App {
                     return UpdateResult::Redraw { flashing: false };
                 }
             }
-            4 => {
+            3 => {
                 if x >= plus_x0 {
                     self.ssh_settings.allow_passwordless = !self.ssh_settings.allow_passwordless;
                     return self.save_ssh_settings();
                 }
+            }
+            4 => {
+                self.library_menu = LibraryMenuState::CityPicker {
+                    province_idx: None,
+                    city_idx: None,
+                    page: 0,
+                    return_to_settings: true,
+                };
+                return UpdateResult::Redraw { flashing: false };
             }
             _ => {}
         }
@@ -1619,7 +1630,21 @@ impl App {
             }
         };
 
-        let pages = self.layout_paragraphs(&paragraphs, fonts);
+        let chapter_images = Self::load_images_for_layout(
+            &book,
+            &paragraphs,
+            self.width,
+            self.height,
+            &self.state.settings,
+        );
+        let pages = Self::layout_paragraphs_with_images(
+            self.width,
+            self.height,
+            &self.state.settings,
+            &paragraphs,
+            fonts,
+            &chapter_images,
+        );
         let page_idx = page_for_para(&pages, para_idx);
 
         self.error_banner = None;
@@ -1637,6 +1662,7 @@ impl App {
             jump_back: None,
             word_card: None,
             selection: None,
+            chapter_images,
         });
         if self.state.progress_mode != ProgressMode::ChapterPage {
             self.ensure_book_page_counts(fonts);
@@ -1647,6 +1673,53 @@ impl App {
         }
     }
 
+    fn load_images_for_layout(
+        book: &EpubBook,
+        paragraphs: &[Paragraph],
+        width: i32,
+        height: i32,
+        settings: &LayoutSettings,
+    ) -> HashMap<String, crate::epub::DecodedImage> {
+        let body_width = (width - settings.side_margin * 2).max(100);
+        let body_height = (height - READER_TOP_PAD - READER_FOOTER_H - READER_BOTTOM_PAD).max(100);
+        let max_img_h = ((body_height as f32) * 0.72).round() as i32;
+        book.load_chapter_images(paragraphs, body_width, max_img_h)
+    }
+
+    fn layout_paragraphs_with_images(
+        width: i32,
+        height: i32,
+        settings: &LayoutSettings,
+        paragraphs: &[Paragraph],
+        fonts: Option<&FontSet>,
+        images: &HashMap<String, crate::epub::DecodedImage>,
+    ) -> Vec<Page> {
+        let body_top = READER_TOP_PAD;
+        let body_height = height - READER_TOP_PAD - READER_FOOTER_H - READER_BOTTOM_PAD;
+        let body_width = width - settings.side_margin * 2;
+        let img_size = |path: &str| images.get(path).map(|d| (d.width, d.height));
+        match fonts {
+            Some(f) => paginate_chapter_with_images(
+                paragraphs,
+                body_top,
+                body_height,
+                body_width,
+                settings,
+                f,
+                img_size,
+            ),
+            None => paginate_chapter_with_measure_and_images(
+                paragraphs,
+                body_top,
+                body_height,
+                body_width,
+                settings,
+                |s, sz| s.chars().count() as f32 * sz * 0.55,
+                img_size,
+            ),
+        }
+    }
+
     fn layout_paragraphs_with(
         width: i32,
         height: i32,
@@ -1654,20 +1727,8 @@ impl App {
         paragraphs: &[Paragraph],
         fonts: Option<&FontSet>,
     ) -> Vec<Page> {
-        let body_top = READER_TOP_PAD;
-        let body_height = height - READER_TOP_PAD - READER_FOOTER_H - READER_BOTTOM_PAD;
-        let body_width = width - settings.side_margin * 2;
-        match fonts {
-            Some(f) => paginate_chapter(paragraphs, body_top, body_height, body_width, settings, f),
-            None => paginate_chapter_with_measure(
-                paragraphs,
-                body_top,
-                body_height,
-                body_width,
-                settings,
-                |s, sz| s.chars().count() as f32 * sz * 0.55,
-            ),
-        }
+        let empty = HashMap::new();
+        Self::layout_paragraphs_with_images(width, height, settings, paragraphs, fonts, &empty)
     }
 
     fn layout_paragraphs(&self, paragraphs: &[Paragraph], fonts: Option<&FontSet>) -> Vec<Page> {
@@ -1926,6 +1987,7 @@ impl App {
                     self.save_state();
                     UpdateResult::Redraw { flashing: false }
                 } else if self.is_reader_menu_tap(x, y) {
+                    self.wifi_enabled = device::get_wifi_enabled();
                     if let Screen::Reader(ref mut s) = self.screen {
                         s.menu_state = ReaderMenuState::TopBar;
                     }
@@ -3250,7 +3312,7 @@ impl App {
         match menu_state {
             ReaderMenuState::Closed => UpdateResult::None,
             ReaderMenuState::TopBar => {
-                let panel_bottom = TOP_BAR_H + 6 * OVERLAY_ROW_H;
+                let panel_bottom = TOP_BAR_H + 7 * OVERLAY_ROW_H;
                 if y >= panel_bottom {
                     if let Screen::Reader(ref mut s) = self.screen {
                         s.menu_state = ReaderMenuState::Closed;
@@ -3259,6 +3321,14 @@ impl App {
                 }
                 let row = (y - TOP_BAR_H).div_euclid(OVERLAY_ROW_H);
                 match row {
+                    QUICK_MENU_WIFI_ROW => {
+                        self.toggle_wifi();
+                        return UpdateResult::Redraw { flashing: false };
+                    }
+                    QUICK_MENU_NIGHT_ROW => {
+                        self.toggle_night_mode();
+                        return UpdateResult::Redraw { flashing: true };
+                    }
                     QUICK_MENU_BRIGHTNESS_ROW => {
                         let row_y = quick_menu_brightness_row_y();
                         if y < row_y + 12 || y > row_y + OVERLAY_ROW_H - 12 {
@@ -3266,17 +3336,13 @@ impl App {
                         }
                         if !self.handle_brightness_row_tap(x) { return UpdateResult::None; }
                     }
-                    QUICK_MENU_NIGHT_ROW => {
-                        self.toggle_night_mode();
-                        return UpdateResult::Redraw { flashing: true };
-                    }
-                    2 | 4 => {
+                    3 | 5 => {
                         if let Screen::Reader(ref mut s) = self.screen {
                             s.menu_state = ReaderMenuState::Settings;
                         }
                     }
-                    3 => self.open_reader_toc(fonts),
-                    5 => {
+                    4 => self.open_reader_toc(fonts),
+                    6 => {
                         self.record_current_progress();
                         self.save_state();
                         return UpdateResult::Exit;
@@ -3292,6 +3358,12 @@ impl App {
                 self.handle_city_picker_tap(x, y, province_idx, city_idx, page)
             }
         }
+    }
+
+    fn toggle_wifi(&mut self) {
+        let next = !self.wifi_enabled.unwrap_or(false);
+        device::set_wifi_enabled(next);
+        self.wifi_enabled = Some(next);
     }
 
     fn handle_reader_settings_tap(
@@ -3591,11 +3663,27 @@ impl App {
                     return UpdateResult::Redraw { flashing: false };
                 }
                 let loaded = match self.screen {
-                    Screen::Reader(ref s) => s.book.load_chapter(ch_idx),
+                    Screen::Reader(ref s) => s.book.load_chapter(ch_idx).map(|paras| {
+                        let imgs = Self::load_images_for_layout(
+                            &s.book,
+                            &paras,
+                            self.width,
+                            self.height,
+                            &self.state.settings,
+                        );
+                        (paras, imgs)
+                    }),
                     _ => return UpdateResult::None,
                 };
-                if let Ok(paras) = loaded {
-                    let pages = self.layout_paragraphs(&paras, fonts);
+                if let Ok((paras, imgs)) = loaded {
+                    let pages = Self::layout_paragraphs_with_images(
+                        self.width,
+                        self.height,
+                        &self.state.settings,
+                        &paras,
+                        fonts,
+                        &imgs,
+                    );
                     let target_page = anchor
                         .as_deref()
                         .and_then(|a| Self::find_anchor_page(&paras, &pages, a))
@@ -3606,6 +3694,7 @@ impl App {
                         s.paragraphs = paras;
                         s.pages = pages;
                         s.page_idx = target_page;
+                        s.chapter_images = imgs;
                         s.menu_state = ReaderMenuState::Closed;
                     }
                     self.error_banner = None;
@@ -3650,17 +3739,34 @@ impl App {
             return UpdateResult::Redraw { flashing: false };
         }
         let loaded = match self.screen {
-            Screen::Reader(ref s) => s.book.load_chapter(target_ch),
+            Screen::Reader(ref s) => s.book.load_chapter(target_ch).map(|paras| {
+                let imgs = Self::load_images_for_layout(
+                    &s.book,
+                    &paras,
+                    self.width,
+                    self.height,
+                    &self.state.settings,
+                );
+                (paras, imgs)
+            }),
             _ => return UpdateResult::None,
         };
-        if let Ok(paras) = loaded {
-            let pages = self.layout_paragraphs(&paras, fonts);
+        if let Ok((paras, imgs)) = loaded {
+            let pages = Self::layout_paragraphs_with_images(
+                self.width,
+                self.height,
+                &self.state.settings,
+                &paras,
+                fonts,
+                &imgs,
+            );
             let target_page = page_for_para(&pages, target_para);
             if let Screen::Reader(ref mut s) = self.screen {
                 s.chapter_idx = target_ch;
                 s.paragraphs = paras;
                 s.pages = pages;
                 s.page_idx = target_page;
+                s.chapter_images = imgs;
                 s.menu_state = ReaderMenuState::Closed;
             }
             self.error_banner = None;
@@ -3695,9 +3801,18 @@ impl App {
                 .get(s.page_idx)
                 .map(|p| p.first_para_idx)
                 .unwrap_or(0);
-            let new_pages =
-                Self::layout_paragraphs_with(width, height, &settings, &s.paragraphs, fonts);
+            let new_imgs =
+                Self::load_images_for_layout(&s.book, &s.paragraphs, width, height, &settings);
+            let new_pages = Self::layout_paragraphs_with_images(
+                width,
+                height,
+                &settings,
+                &s.paragraphs,
+                fonts,
+                &new_imgs,
+            );
             let new_page_idx = page_for_para(&new_pages, old_para);
+            s.chapter_images = new_imgs;
             s.pages = new_pages;
             s.page_idx = new_page_idx;
             s.book_page_counts = None;
@@ -3736,18 +3851,35 @@ impl App {
 
         if let Some(target_ch) = need_prev_chapter {
             let loaded = match self.screen {
-                Screen::Reader(ref s) => s.book.load_chapter(target_ch),
+                Screen::Reader(ref s) => s.book.load_chapter(target_ch).map(|paras| {
+                    let imgs = Self::load_images_for_layout(
+                        &s.book,
+                        &paras,
+                        self.width,
+                        self.height,
+                        &self.state.settings,
+                    );
+                    (paras, imgs)
+                }),
                 _ => return UpdateResult::None,
             };
             match loaded {
-                Ok(paras) => {
-                    let pages = self.layout_paragraphs(&paras, fonts);
+                Ok((paras, imgs)) => {
+                    let pages = Self::layout_paragraphs_with_images(
+                        self.width,
+                        self.height,
+                        &self.state.settings,
+                        &paras,
+                        fonts,
+                        &imgs,
+                    );
                     let last = pages.len().saturating_sub(1);
                     if let Screen::Reader(ref mut s) = self.screen {
                         s.chapter_idx = target_ch;
                         s.paragraphs = paras;
                         s.pages = pages;
                         s.page_idx = last;
+                        s.chapter_images = imgs;
                     }
                     self.error_banner = None;
                     self.record_current_progress();
@@ -3795,17 +3927,34 @@ impl App {
 
         if let Some(target_ch) = need_next_chapter {
             let loaded = match self.screen {
-                Screen::Reader(ref s) => s.book.load_chapter(target_ch),
+                Screen::Reader(ref s) => s.book.load_chapter(target_ch).map(|paras| {
+                    let imgs = Self::load_images_for_layout(
+                        &s.book,
+                        &paras,
+                        self.width,
+                        self.height,
+                        &self.state.settings,
+                    );
+                    (paras, imgs)
+                }),
                 _ => return UpdateResult::None,
             };
             match loaded {
-                Ok(paras) => {
-                    let pages = self.layout_paragraphs(&paras, fonts);
+                Ok((paras, imgs)) => {
+                    let pages = Self::layout_paragraphs_with_images(
+                        self.width,
+                        self.height,
+                        &self.state.settings,
+                        &paras,
+                        fonts,
+                        &imgs,
+                    );
                     if let Screen::Reader(ref mut s) = self.screen {
                         s.chapter_idx = target_ch;
                         s.paragraphs = paras;
                         s.pages = pages;
                         s.page_idx = 0;
+                        s.chapter_images = imgs;
                     }
                     self.error_banner = None;
                     self.record_current_progress();
@@ -4096,6 +4245,24 @@ impl App {
         canvas.draw_text_line(fonts, MENU_SIDE_MARGIN + 104, ry + 66, &format!("{step}/{BRIGHTNESS_STEPS}"), 32.0, COLOR_GRAY);
     }
 
+    fn render_wifi_row(&self, canvas: &mut Canvas, fonts: &FontSet, ry: i32) {
+        let switch_w = 210;
+        let switch_x = self.width - MENU_SIDE_MARGIN - switch_w;
+        let btn_y = ry + (OVERLAY_ROW_H - OVERLAY_BTN_H) / 2;
+        canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, ry + 68, "Wi-Fi", 38.0, COLOR_BLACK);
+        canvas.draw_rect_border(switch_x, btn_y, switch_w, OVERLAY_BTN_H, 2, COLOR_BLACK);
+        canvas.draw_text_centered(
+            fonts,
+            switch_x,
+            btn_y,
+            switch_w,
+            OVERLAY_BTN_H,
+            if self.wifi_enabled.unwrap_or(false) { "● 开启" } else { "○ 关闭" },
+            34.0,
+            COLOR_BLACK,
+        );
+    }
+
     fn render_night_row(&self, canvas: &mut Canvas, fonts: &FontSet, ry: i32) {
         let switch_w = 210;
         let switch_x = self.width - MENU_SIDE_MARGIN - switch_w;
@@ -4132,18 +4299,15 @@ impl App {
         for row in 0..7 {
             let ry = quick_menu_row_y(row);
             match row {
-                QUICK_MENU_BRIGHTNESS_ROW => self.render_brightness_row(canvas, fonts, ry),
+                QUICK_MENU_WIFI_ROW => self.render_wifi_row(canvas, fonts, ry),
                 QUICK_MENU_NIGHT_ROW => self.render_night_row(canvas, fonts, ry),
-                2 => {
+                QUICK_MENU_BRIGHTNESS_ROW => self.render_brightness_row(canvas, fonts, ry),
+                3 => {
                     let value = match self.state.library_sort {
                         LibrarySortMode::Recent => "最近阅读",
                         LibrarySortMode::Title => "书名",
                     };
                     self.render_menu_link_row(canvas, fonts, ry, "排序方式", Some(value));
-                }
-                3 => {
-                    let city = self.screensaver_city.clone();
-                    self.render_menu_link_row(canvas, fonts, ry, "屏保", Some(&city));
                 }
                 4 => {
                     let btn_y = ry + (OVERLAY_ROW_H - OVERLAY_BTN_H) / 2;
@@ -4204,7 +4368,6 @@ impl App {
         };
         let rows = [
             ("休眠时间", sleep),
-            ("屏保地点", self.screensaver_city.clone()),
             (
                 "SSH 服务",
                 if self.ssh_running {
@@ -4229,6 +4392,7 @@ impl App {
                     "关闭".to_string()
                 },
             ),
+            ("屏保地点", self.screensaver_city.clone()),
         ];
         for (idx, (label, value)) in rows.iter().enumerate() {
             let ry = y + 104 + idx as i32 * OVERLAY_ROW_H;
@@ -4295,22 +4459,22 @@ impl App {
                     COLOR_BLACK,
                 );
                 let action = match idx {
-                    1 => "选择",
-                    2 => {
+                    1 => {
                         if self.ssh_enabled_requested {
                             "关闭"
                         } else {
                             "开启"
                         }
                     }
-                    3 => "设置",
-                    _ => {
+                    2 => "设置",
+                    3 => {
                         if self.ssh_settings.allow_passwordless {
                             "关闭"
                         } else {
                             "开启"
                         }
                     }
+                    _ => "选择",
                 };
                 canvas.draw_text_centered(
                     fonts,
@@ -4416,14 +4580,27 @@ impl App {
                     if seam && vl.line.y - 7 >= y0 && vl.line.y - 7 < y1 {
                         canvas.draw_hline(margin, vl.line.y - 7, body_w, 1, COLOR_LIGHT_GRAY);
                     }
-                    Self::draw_justified_line(
-                        canvas,
-                        fonts,
-                        &vl.line,
-                        margin,
-                        body_w,
-                        Some((sel_a, sel_b, vl.page_idx, vl.line_idx)),
-                    );
+                    if let Some(ref img) = vl.line.image {
+                        if let Some(decoded) = s.chapter_images.get(&img.path) {
+                            let ix = margin + ((body_w - decoded.width) / 2).max(0);
+                            canvas.blit_y8(
+                                ix,
+                                vl.line.y,
+                                &decoded.pixels,
+                                decoded.width,
+                                decoded.height,
+                            );
+                        }
+                    } else {
+                        Self::draw_justified_line(
+                            canvas,
+                            fonts,
+                            &vl.line,
+                            margin,
+                            body_w,
+                            Some((sel_a, sel_b, vl.page_idx, vl.line_idx)),
+                        );
+                    }
                 }
             }
         }
@@ -4474,18 +4651,52 @@ impl App {
                         }
                     }
                     prev_page = Some(vl.page_idx);
-                    Self::draw_justified_line(
-                        canvas,
-                        fonts,
-                        &vl.line,
-                        margin,
-                        body_w,
-                        Some((sel_a, sel_b, vl.page_idx, vl.line_idx)),
-                    );
+                    if let Some(ref img) = vl.line.image {
+                        if let Some(decoded) = s.chapter_images.get(&img.path) {
+                            let ix = margin + ((body_w - decoded.width) / 2).max(0);
+                            canvas.blit_y8(
+                                ix,
+                                vl.line.y,
+                                &decoded.pixels,
+                                decoded.width,
+                                decoded.height,
+                            );
+                        }
+                    } else {
+                        Self::draw_justified_line(
+                            canvas,
+                            fonts,
+                            &vl.line,
+                            margin,
+                            body_w,
+                            Some((sel_a, sel_b, vl.page_idx, vl.line_idx)),
+                        );
+                    }
                 }
             } else if let Some(page) = s.pages.get(s.page_idx) {
                 for line in &page.lines {
-                    Self::draw_justified_line(canvas, fonts, line, margin, body_w, None);
+                    if let Some(ref img) = line.image {
+                        if let Some(decoded) = s.chapter_images.get(&img.path) {
+                            let ix = margin + ((body_w - decoded.width) / 2).max(0);
+                            canvas.blit_y8(
+                                ix,
+                                line.y,
+                                &decoded.pixels,
+                                decoded.width,
+                                decoded.height,
+                            );
+                            canvas.draw_rect_border(
+                                ix,
+                                line.y,
+                                decoded.width,
+                                decoded.height,
+                                1,
+                                COLOR_LIGHT_GRAY,
+                            );
+                        }
+                    } else {
+                        Self::draw_justified_line(canvas, fonts, line, margin, body_w, None);
+                    }
                 }
             }
 
@@ -5414,16 +5625,17 @@ impl App {
     }
 
     fn render_reader_quick_menu(&self, canvas: &mut Canvas, fonts: &FontSet) {
-        self.render_dropdown_shell(canvas, 6);
-        for row in 0..6 {
+        self.render_dropdown_shell(canvas, 7);
+        for row in 0..7 {
             let ry = quick_menu_row_y(row);
             match row {
-                QUICK_MENU_BRIGHTNESS_ROW => self.render_brightness_row(canvas, fonts, ry),
+                QUICK_MENU_WIFI_ROW => self.render_wifi_row(canvas, fonts, ry),
                 QUICK_MENU_NIGHT_ROW => self.render_night_row(canvas, fonts, ry),
-                2 => self.render_menu_link_row(canvas, fonts, ry, "字号与版式", Some("A")),
-                3 => self.render_menu_link_row(canvas, fonts, ry, "目录", None),
-                4 => self.render_menu_link_row(canvas, fonts, ry, "设置", None),
-                5 => {
+                QUICK_MENU_BRIGHTNESS_ROW => self.render_brightness_row(canvas, fonts, ry),
+                3 => self.render_menu_link_row(canvas, fonts, ry, "字号与版式", Some("A")),
+                4 => self.render_menu_link_row(canvas, fonts, ry, "目录", None),
+                5 => self.render_menu_link_row(canvas, fonts, ry, "设置", None),
+                6 => {
                     canvas.draw_text_line(fonts, MENU_SIDE_MARGIN, ry + 68, "退出 EasyDu", 38.0, COLOR_BLACK);
                 }
                 _ => {}
@@ -6296,6 +6508,7 @@ mod tests {
                 is_heading: i == 0,
                 heading_level: if i == 0 { 1 } else { 0 },
                 anchors: Vec::new(),
+                image_path: None,
             })
             .collect();
         let settings = LayoutSettings::default();
@@ -6320,6 +6533,7 @@ mod tests {
             jump_back: None,
             word_card: None,
             selection: None,
+            chapter_images: HashMap::new(),
         }
     }
 
@@ -6653,12 +6867,12 @@ mod tests {
         );
         assert_eq!(app.frontlight, 13);
 
-        // Tap 字号与版式 (dropdown row 2) -> reading Settings
+        // Tap 字号与版式 (dropdown row 3) -> reading Settings
         assert_eq!(
             app.handle_event(
                 InputEvent::Tap {
                     x: 600,
-                    y: TOP_BAR_H + 2 * OVERLAY_ROW_H + 50,
+                    y: TOP_BAR_H + 3 * OVERLAY_ROW_H + 50,
                 },
                 None
             ),
@@ -6735,7 +6949,7 @@ mod tests {
         app.library_menu = LibraryMenuState::Quick;
         let sort_before = app.state.library_sort;
         app.handle_event(
-            InputEvent::Tap { x: 600, y: TOP_BAR_H + 2 * OVERLAY_ROW_H + 50 },
+            InputEvent::Tap { x: 600, y: TOP_BAR_H + 3 * OVERLAY_ROW_H + 50 },
             None,
         );
         assert_ne!(app.state.library_sort, sort_before);
@@ -6762,7 +6976,7 @@ mod tests {
         sess.menu_state = ReaderMenuState::TopBar;
         app.screen = Screen::Reader(sess);
         app.handle_event(
-            InputEvent::Tap { x: 600, y: TOP_BAR_H + 3 * OVERLAY_ROW_H + 50 },
+            InputEvent::Tap { x: 600, y: TOP_BAR_H + 4 * OVERLAY_ROW_H + 50 },
             None,
         );
         assert!(matches!(
@@ -6788,7 +7002,7 @@ mod tests {
         }
         assert_eq!(
             app.handle_event(
-                InputEvent::Tap { x: 600, y: TOP_BAR_H + 5 * OVERLAY_ROW_H + 50 },
+                InputEvent::Tap { x: 600, y: TOP_BAR_H + 6 * OVERLAY_ROW_H + 50 },
                 None
             ),
             UpdateResult::Exit
@@ -8116,13 +8330,13 @@ mod tests {
         let mut app = mock_app(Vec::new());
         app.library_menu = LibraryMenuState::Settings;
 
-        // Tap row 1 ("屏保地点") right side -> opens province picker
+        // Tap row 4 ("屏保地点") right side -> opens province picker
         let (_, _, _, _, plus_x0, plus_x1) = app.settings_row_control_bounds();
         assert_eq!(
             app.handle_event(
                 InputEvent::Tap {
                     x: (plus_x0 + plus_x1) / 2,
-                    y: TOP_BAR_H + 104 + OVERLAY_ROW_H + 50,
+                    y: TOP_BAR_H + 104 + 4 * OVERLAY_ROW_H + 50,
                 },
                 None
             ),
@@ -8337,7 +8551,7 @@ mod tests {
     #[test]
     fn reader_center_tap_inert_top_middle_opens_brightness_second_row() {
         // Brightness row sits one full row below the title bar.
-        assert_eq!(QUICK_MENU_BRIGHTNESS_ROW, 1);
+        assert_eq!(QUICK_MENU_BRIGHTNESS_ROW, 2);
         assert!(quick_menu_brightness_row_y() - TOP_BAR_H >= 100);
 
         let mut app = mock_app(Vec::new());
@@ -8424,7 +8638,7 @@ mod tests {
         app.library_menu = LibraryMenuState::Quick;
         let sort_before = app.state.library_sort;
         app.handle_event(
-            InputEvent::LongPress { x: 600, y: TOP_BAR_H + 2 * OVERLAY_ROW_H + 50 },
+            InputEvent::LongPress { x: 600, y: TOP_BAR_H + 3 * OVERLAY_ROW_H + 50 },
             None,
         );
         assert_ne!(app.state.library_sort, sort_before);
@@ -8437,7 +8651,7 @@ mod tests {
         sess.menu_state = ReaderMenuState::TopBar;
         app.screen = Screen::Reader(sess);
         app.handle_event(
-            InputEvent::LongPress { x: 600, y: TOP_BAR_H + 2 * OVERLAY_ROW_H + 50 },
+            InputEvent::LongPress { x: 600, y: TOP_BAR_H + 3 * OVERLAY_ROW_H + 50 },
             None,
         );
         assert!(matches!(
@@ -8890,5 +9104,23 @@ mod tests {
         let res = app.handle_event(InputEvent::Tap { x: 1100, y: row5_y }, None);
         assert_eq!(res, UpdateResult::Redraw { flashing: false });
         assert!(app.state.show_footer_status);
+    }
+
+    #[test]
+    fn wifi_toggle_in_reader_and_library_quick_menu() {
+        let mut app = mock_app(Vec::new());
+        app.wifi_enabled = Some(false);
+        app.library_menu = LibraryMenuState::Quick;
+        let wifi_y = quick_menu_row_y(QUICK_MENU_WIFI_ROW) + 50;
+        let res = app.handle_event(InputEvent::Tap { x: 1100, y: wifi_y }, None);
+        assert_eq!(res, UpdateResult::Redraw { flashing: false });
+        assert_eq!(app.wifi_enabled, Some(true));
+
+        let mut sess = mock_session();
+        sess.menu_state = ReaderMenuState::TopBar;
+        app.screen = Screen::Reader(sess);
+        let res = app.handle_event(InputEvent::Tap { x: 1100, y: wifi_y }, None);
+        assert_eq!(res, UpdateResult::Redraw { flashing: false });
+        assert_eq!(app.wifi_enabled, Some(false));
     }
 }

@@ -52,6 +52,15 @@ pub struct Paragraph {
     /// 0 = body, 1 = major heading (h1 / chapter title), 2 = subheading (h2..h6 / subhead)
     pub heading_level: u8,
     pub anchors: Vec<String>,
+    /// Optional resolved ZIP entry path for an inline or SVG image paragraph.
+    pub image_path: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedImage {
+    pub width: i32,
+    pub height: i32,
+    pub pixels: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1672,7 +1681,11 @@ impl EpubBook {
         let file = File::open(&self.path).map_err(|e| format!("open epub: {e}"))?;
         let mut archive = ZipArchive::new(file).map_err(|e| format!("zip open: {e}"))?;
         let html = read_zip_text(&mut archive, entry_path)?;
-        let mut paras = parse_xhtml_paragraphs(&html);
+        let base_dir = entry_path
+            .rsplit_once('/')
+            .map(|(d, _)| d)
+            .unwrap_or("");
+        let mut paras = parse_xhtml_paragraphs_with_base(&html, base_dir);
         apply_toc_headings(&mut paras, &self.toc, chapter_idx);
         if paras.is_empty() {
             Ok(vec![Paragraph {
@@ -1680,17 +1693,123 @@ impl EpubBook {
                 is_heading: false,
                 heading_level: 0,
                 anchors: Vec::new(),
+                image_path: None,
             }])
         } else {
             Ok(paras)
         }
     }
+
+    pub fn load_chapter_images(
+        &self,
+        paragraphs: &[Paragraph],
+        max_w: i32,
+        max_h: i32,
+    ) -> std::collections::HashMap<String, DecodedImage> {
+        let mut out = std::collections::HashMap::new();
+        if max_w <= 0 || max_h <= 0 {
+            return out;
+        }
+        let mut paths = Vec::new();
+        let mut seen = HashSet::new();
+        for p in paragraphs {
+            if let Some(ref img_path) = p.image_path {
+                if seen.insert(img_path.as_str()) {
+                    paths.push(img_path.as_str());
+                    if paths.len() >= 24 {
+                        break;
+                    }
+                }
+            }
+        }
+        if paths.is_empty() {
+            return out;
+        }
+        let Ok(file) = File::open(&self.path) else {
+            return out;
+        };
+        let Ok(mut archive) = ZipArchive::new(file) else {
+            return out;
+        };
+        let mut names_lower: Option<std::collections::HashMap<String, String>> = None;
+        for &path in &paths {
+            let mut bytes = Vec::new();
+            let read_ok = read_zip_bytes_limited(&mut archive, path, 10 * 1024 * 1024, &mut bytes);
+            if !read_ok {
+                let map = names_lower.get_or_insert_with(|| {
+                    let mut m = std::collections::HashMap::new();
+                    for i in 0..archive.len() {
+                        if let Ok(entry) = archive.by_index(i) {
+                            let n = entry.name().to_string();
+                            m.insert(n.to_ascii_lowercase(), n);
+                        }
+                    }
+                    m
+                });
+                if let Some(real) = map.get(&path.to_ascii_lowercase()) {
+                    bytes.clear();
+                    if !read_zip_bytes_limited(&mut archive, real, 10 * 1024 * 1024, &mut bytes) {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
+            let Ok(img) = image::load_from_memory(&bytes) else {
+                continue;
+            };
+            let (orig_w, orig_h) = (img.width(), img.height());
+            if orig_w == 0 || orig_h == 0 {
+                continue;
+            }
+            let resized = if orig_w > max_w as u32 || orig_h > max_h as u32 {
+                let scale = (max_w as f32 / orig_w as f32).min(max_h as f32 / orig_h as f32);
+                let nw = ((orig_w as f32 * scale).round() as u32).clamp(1, max_w as u32);
+                let nh = ((orig_h as f32 * scale).round() as u32).clamp(1, max_h as u32);
+                img.resize_exact(nw, nh, image::imageops::FilterType::Triangle)
+            } else {
+                img
+            };
+            let luma = resized.to_luma8();
+            let w = luma.width() as i32;
+            let h = luma.height() as i32;
+            out.insert(
+                path.to_string(),
+                DecodedImage {
+                    width: w,
+                    height: h,
+                    pixels: luma.into_raw(),
+                },
+            );
+        }
+        out
+    }
+}
+
+fn read_zip_bytes_limited(
+    archive: &mut ZipArchive<File>,
+    path: &str,
+    limit: usize,
+    out: &mut Vec<u8>,
+) -> bool {
+    let Ok(entry) = archive.by_name(path) else {
+        return false;
+    };
+    if entry.size() > limit as u64 {
+        return false;
+    }
+    let mut reader = entry.take((limit + 1) as u64);
+    if reader.read_to_end(out).is_err() || out.len() > limit {
+        out.clear();
+        return false;
+    }
+    true
 }
 
 fn is_skip_tag(tag: &[u8]) -> bool {
     matches!(
         tag,
-        b"head" | b"style" | b"script" | b"title" | b"svg" | b"noscript"
+        b"head" | b"style" | b"script" | b"title" | b"noscript" | b"defs"
     )
 }
 
@@ -1938,11 +2057,71 @@ fn flush_paragraph(
             is_heading: final_level > 0,
             heading_level: final_level,
             anchors: std::mem::take(pending_anchors),
+            image_path: None,
         });
     }
 }
 
+fn extract_image_src(
+    tag: &[u8],
+    e: &quick_xml::events::BytesStart<'_>,
+    base_dir: &str,
+) -> Option<String> {
+    if tag != b"img" && tag != b"image" {
+        return None;
+    }
+    let mut raw: Option<String> = None;
+    for attr in e.attributes().flatten() {
+        let key = attr.key.as_ref();
+        let is_src = if tag == b"img" {
+            key.eq_ignore_ascii_case(b"src")
+        } else {
+            key.eq_ignore_ascii_case(b"href") || key.eq_ignore_ascii_case(b"xlink:href")
+        };
+        if is_src {
+            if let Ok(val) = attr.unescape_value() {
+                let s = val.trim();
+                if !s.is_empty() {
+                    raw = Some(s.to_string());
+                    break;
+                }
+            }
+        }
+    }
+    let raw = raw?;
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("data:")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+    {
+        return None;
+    }
+    let stripped = raw
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if stripped.is_empty() {
+        return None;
+    }
+    let decoded = percent_decode(stripped);
+    let resolved = resolve_relative_path(base_dir, &decoded);
+    if resolved.is_empty() {
+        None
+    } else {
+        Some(resolved)
+    }
+}
+
+#[cfg(test)]
 pub fn parse_xhtml_paragraphs(html: &str) -> Vec<Paragraph> {
+    parse_xhtml_paragraphs_with_base(html, "")
+}
+
+pub fn parse_xhtml_paragraphs_with_base(html: &str, base_dir: &str) -> Vec<Paragraph> {
     let mut reader = xml_reader(html, false);
     let mut guard = XmlGuard::new("chapter XHTML");
 
@@ -2019,6 +2198,27 @@ pub fn parse_xhtml_paragraphs(html: &str) -> Vec<Paragraph> {
                         current_from_heuristic = false;
                     }
                     collect_element_anchors(&tag, e, &mut pending_anchors);
+                } else if tag == b"img" || tag == b"image" {
+                    flush_paragraph(
+                        &mut current,
+                        current_heading_level,
+                        current_from_heuristic,
+                        saw_any_text && all_text_bold,
+                        &mut pending_anchors,
+                        &mut paragraphs,
+                    );
+                    saw_any_text = false;
+                    all_text_bold = true;
+                    collect_element_anchors(&tag, e, &mut pending_anchors);
+                    if let Some(img_path) = extract_image_src(&tag, e, base_dir) {
+                        paragraphs.push(Paragraph {
+                            text: String::new(),
+                            is_heading: false,
+                            heading_level: 0,
+                            anchors: std::mem::take(&mut pending_anchors),
+                            image_path: Some(img_path),
+                        });
+                    }
                 } else {
                     collect_element_anchors(&tag, e, &mut pending_anchors);
                 }
@@ -2052,6 +2252,27 @@ pub fn parse_xhtml_paragraphs(html: &str) -> Vec<Paragraph> {
                     }
                 }
                 collect_element_anchors(&tag, e, &mut pending_anchors);
+                if tag == b"img" || tag == b"image" {
+                    flush_paragraph(
+                        &mut current,
+                        current_heading_level,
+                        current_from_heuristic,
+                        saw_any_text && all_text_bold,
+                        &mut pending_anchors,
+                        &mut paragraphs,
+                    );
+                    saw_any_text = false;
+                    all_text_bold = true;
+                    if let Some(img_path) = extract_image_src(&tag, e, base_dir) {
+                        paragraphs.push(Paragraph {
+                            text: String::new(),
+                            is_heading: false,
+                            heading_level: 0,
+                            anchors: std::mem::take(&mut pending_anchors),
+                            image_path: Some(img_path),
+                        });
+                    }
+                }
             }
             Ok(Event::End(ref e)) => {
                 let tag = local_name(e.name().as_ref()).to_ascii_lowercase();
@@ -2574,5 +2795,31 @@ mod tests {
             .find(|p| p.text == "Short dialogue")
             .expect("dialogue paragraph");
         assert!(!dialogue.is_heading, "short paragraph after <b><br></b> must not become heading");
+    }
+
+    #[test]
+    fn parses_inline_and_svg_images_and_skips_remote_or_data() {
+        let html = r#"<html><body>
+            <p>Before</p>
+            <p><img src="../images/fig1.png?v=1#top" alt="fig"/></p>
+            <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+                <image xlink:href="cover.jpg"/>
+            </svg>
+            <img src="data:image/png;base64,AAAA"/>
+            <img src="https://example.com/a.png"/>
+            <p>After</p>
+        </body></html>"#;
+        let paras = parse_xhtml_paragraphs_with_base(html, "OEBPS/text");
+        let imgs: Vec<&str> = paras
+            .iter()
+            .filter_map(|p| p.image_path.as_deref())
+            .collect();
+        assert_eq!(imgs, vec!["OEBPS/images/fig1.png", "OEBPS/text/cover.jpg"]);
+        let texts: Vec<&str> = paras
+            .iter()
+            .filter(|p| p.image_path.is_none())
+            .map(|p| p.text.as_str())
+            .collect();
+        assert_eq!(texts, vec!["Before", "After"]);
     }
 }
