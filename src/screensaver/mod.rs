@@ -330,6 +330,7 @@ pub struct ScreensaverManager {
     /// hammering the network or giving up until tomorrow.
     weather_failures: u32,
     next_weather_retry: Option<Instant>,
+    wifi_before_sleep: Option<bool>,
 }
 
 impl ScreensaverManager {
@@ -354,6 +355,7 @@ impl ScreensaverManager {
             pending_alarm_day: None,
             weather_failures: 0,
             next_weather_retry: None,
+            wifi_before_sleep: None,
         }
     }
 
@@ -498,6 +500,10 @@ impl ScreensaverManager {
         if !due || already {
             return;
         }
+        #[cfg(target_os = "linux")]
+        if !device::has_network_route() {
+            return;
+        }
         self.state.attempt_day = Some(day);
         self.state.attempt_location = Some(loc.clone());
         self.save_state();
@@ -605,6 +611,7 @@ impl ScreensaverManager {
             // main redraws the reader on wake.
             return Ok(());
         }
+        self.wifi_before_sleep = device::get_wifi_enabled();
         self.poll_background_weather();
         let next = self.thoughts.next_thought().clone();
         self.draw_current(canvas, fonts, fb, Some(&next))?;
@@ -645,7 +652,15 @@ impl ScreensaverManager {
             device::trigger_sleep();
             return false;
         }
-        eprintln!("[easydu] RTC alarm wakeup cycle started");
+        let wifi_was_on = self
+            .wifi_before_sleep
+            .take()
+            .or_else(device::get_wifi_enabled)
+            .unwrap_or(false);
+        eprintln!(
+            "[easydu] RTC alarm wakeup cycle started (wifi_was_on={wifi_was_on}, wake_wifi={})",
+            self.config.wake_wifi
+        );
         device::set_frontlight(0);
         if let Some(day) = self.pending_alarm_day.take() {
             self.state.last_alarm_day = Some(day);
@@ -653,7 +668,6 @@ impl ScreensaverManager {
         self.pending_alarm_epoch = None;
         self.save_state();
 
-        let wifi_was_on = device::get_wifi_enabled().unwrap_or(false);
         let done = Arc::new(AtomicBool::new(false));
         let emergency_slept = Arc::new(AtomicBool::new(false));
         let done_wd = Arc::clone(&done);
@@ -674,29 +688,125 @@ impl ScreensaverManager {
         });
 
         let start = Instant::now();
-        let budget = Duration::from_secs(35);
+        let budget = Duration::from_secs(40);
         let deadline = start + budget;
+        let wifi_deadline = start + Duration::from_secs(32);
         let mut turned_wifi_on = false;
         let mut user_woke = false;
+        let mut expect_self_wake_until: Option<Instant> = None;
+        let mut saw_self_out = false;
+        let mut saw_self_resuming = false;
+        let mut entered_active = false;
+        let mut user_suspended = false;
+
+        let poll_power_events = |expect_until: Option<Instant>,
+                                 saw_out: &mut bool,
+                                 saw_resuming: &mut bool,
+                                 entered_active: bool,
+                                 user_suspended: &mut bool|
+         -> bool {
+            while let Ok(ev) = power_rx.try_recv() {
+                match ev {
+                    crate::device::PowerEvent::GoingToScreenSaver => {
+                        if entered_active {
+                            *user_suspended = true;
+                        }
+                    }
+                    crate::device::PowerEvent::OutOfScreenSaver => {
+                        let in_self_window = expect_until.is_some_and(|u| Instant::now() <= u);
+                        if in_self_window && !*saw_out && !*user_suspended {
+                            *saw_out = true;
+                            device::set_frontlight(0);
+                        } else {
+                            return true;
+                        }
+                    }
+                    crate::device::PowerEvent::Resuming => {
+                        let in_self_window = expect_until.is_some_and(|u| Instant::now() <= u);
+                        if in_self_window && !*saw_resuming && !*user_suspended {
+                            *saw_resuming = true;
+                            device::set_frontlight(0);
+                        } else {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        };
 
         if self.config.weather && is_configured(&self.config) {
             if !device::has_network_route() && (wifi_was_on || self.config.wake_wifi) {
-                if !wifi_was_on {
-                    device::set_wifi_enabled(true);
-                    turned_wifi_on = true;
-                }
-                let wifi_deadline = start + Duration::from_secs(20);
-                while Instant::now() < wifi_deadline && !device::has_network_route() {
-                    if check_user_wake() {
-                        user_woke = true;
-                        break;
-                    }
+                if device::get_powerd_state().as_deref() != Some("active") {
                     device::set_frontlight(0);
-                    thread::sleep(Duration::from_millis(500));
+                    expect_self_wake_until = Some(Instant::now() + Duration::from_secs(4));
+                    eprintln!("[easydu] RTC wakeup: requesting active state for Wi-Fi");
+                    device::toggle_power_button();
+                    let active_deadline = Instant::now() + Duration::from_secs(5);
+                    while Instant::now() < active_deadline {
+                        device::set_frontlight(0);
+                        if poll_power_events(
+                            expect_self_wake_until,
+                            &mut saw_self_out,
+                            &mut saw_self_resuming,
+                            entered_active,
+                            &mut user_suspended,
+                        ) {
+                            user_woke = true;
+                            break;
+                        }
+                        if user_suspended {
+                            break;
+                        }
+                        if device::get_powerd_state().as_deref() == Some("active") {
+                            entered_active = true;
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                } else {
+                    entered_active = true;
+                }
+
+                if !user_woke && !user_suspended {
+                    if !wifi_was_on {
+                        device::set_wifi_enabled(true);
+                        turned_wifi_on = true;
+                    }
+                    while Instant::now() < wifi_deadline && !device::has_network_route() {
+                        if poll_power_events(
+                            expect_self_wake_until,
+                            &mut saw_self_out,
+                            &mut saw_self_resuming,
+                            entered_active,
+                            &mut user_suspended,
+                        ) {
+                            user_woke = true;
+                            break;
+                        }
+                        if user_suspended {
+                            break;
+                        }
+                        device::set_frontlight(0);
+                        thread::sleep(Duration::from_millis(500));
+                    }
+                    if !user_woke && !user_suspended && !device::has_network_route() {
+                        eprintln!(
+                            "[easydu] RTC wakeup: Wi-Fi/route timeout after {}s (cmState={:?}, powerd={:?})",
+                            start.elapsed().as_secs(),
+                            device::get_wifi_cm_state(),
+                            device::get_powerd_state()
+                        );
+                    }
                 }
             }
 
-            if !user_woke && device::has_network_route() && start.elapsed() < budget {
+            if !user_woke
+                && !user_suspended
+                && device::has_network_route()
+                && start.elapsed() < budget
+            {
                 let now = now_unix();
                 let day = day_at(now, self.config.utc_offset);
                 let loc = location_key(&self.config);
@@ -713,9 +823,16 @@ impl ScreensaverManager {
         }
 
         done.store(true, Ordering::SeqCst);
-        self.schedule_daily_alarm();
 
-        if user_woke || check_user_wake() {
+        if user_woke
+            || poll_power_events(
+                expect_self_wake_until,
+                &mut saw_self_out,
+                &mut saw_self_resuming,
+                entered_active,
+                &mut user_suspended,
+            )
+        {
             eprintln!("[easydu] RTC wakeup interrupted by user wake");
             return true;
         }
@@ -724,10 +841,25 @@ impl ScreensaverManager {
             return false;
         }
 
+        if !user_suspended {
+            device::trigger_sleep();
+            let sleep_deadline = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < sleep_deadline {
+                device::set_frontlight(0);
+                while let Ok(ev) = power_rx.try_recv() {
+                    if matches!(ev, crate::device::PowerEvent::GoingToScreenSaver) {
+                        user_suspended = true;
+                    }
+                }
+                if user_suspended || device::get_powerd_state().as_deref() != Some("active") {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(150));
+            }
+        }
         let cur = self.thoughts.current().cloned();
         let _ = self.draw_current(canvas, fonts, fb, cur.as_ref());
         device::set_frontlight(0);
-        device::trigger_sleep();
         eprintln!("[easydu] RTC alarm wakeup cycle finished");
         false
     }
@@ -875,6 +1007,7 @@ mod tests {
             pending_alarm_day: Some(1),
             weather_failures: 0,
             next_weather_retry: None,
+            wifi_before_sleep: None,
         };
         assert!(!mgr.config.enabled);
         // Due alarm must still surface so on_rtc_alarm_wake can
@@ -902,6 +1035,7 @@ mod tests {
             pending_alarm_day: None,
             weather_failures: 0,
             next_weather_retry: None,
+            wifi_before_sleep: None,
         };
         mgr.state.attempt_day = Some(1);
         mgr.state.attempt_location = Some("loc".to_string());

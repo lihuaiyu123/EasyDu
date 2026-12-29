@@ -461,21 +461,58 @@ pub fn get_wifi_enabled() -> Option<bool> {
 #[cfg(target_os = "linux")]
 pub fn set_wifi_enabled(enable: bool) {
     let val = if enable { "1" } else { "0" };
-    let _ = run_command_timeout(
-        "lipc-set-prop",
-        &["com.lab126.wifid", "enable", val],
-        LIPC_TIMEOUT,
-    );
-    let _ = run_command_timeout(
-        "lipc-set-prop",
-        &["com.lab126.cmd", "wirelessEnable", val],
-        LIPC_TIMEOUT,
-    );
+    for (target, prop) in [
+        ("com.lab126.wifid", "enable"),
+        ("com.lab126.cmd", "wirelessEnable"),
+    ] {
+        match run_command_timeout("lipc-set-prop", &["-i", target, prop, val], LIPC_TIMEOUT) {
+            Some(output) if output.status.success() => {}
+            Some(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let detail = stderr.trim();
+                if detail.is_empty() {
+                    eprintln!(
+                        "[easydu] warning: lipc-set-prop -i {target} {prop} {val} exited with {}",
+                        output.status
+                    );
+                } else {
+                    eprintln!(
+                        "[easydu] warning: lipc-set-prop -i {target} {prop} {val} failed ({}): {detail}",
+                        output.status
+                    );
+                }
+            }
+            None => {
+                eprintln!(
+                    "[easydu] warning: lipc-set-prop -i {target} {prop} {val} failed to run or timed out"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
 #[allow(dead_code)]
 pub fn set_wifi_enabled(_enable: bool) {}
+
+#[cfg(target_os = "linux")]
+pub fn get_wifi_cm_state() -> Option<String> {
+    let output = run_command_timeout(
+        "lipc-get-prop",
+        &["com.lab126.wifid", "cmState"],
+        LIPC_TIMEOUT,
+    )?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn get_wifi_cm_state() -> Option<String> {
+    None
+}
 
 #[cfg(target_os = "linux")]
 pub fn has_network_route() -> bool {
@@ -569,15 +606,50 @@ pub fn reset_screensaver_timeout() {
 pub fn reset_screensaver_timeout() {}
 
 #[cfg(target_os = "linux")]
+pub fn toggle_power_button() -> bool {
+    match run_command_timeout(
+        "lipc-set-prop",
+        &["-i", "com.lab126.powerd", "powerButton", "1"],
+        LIPC_TIMEOUT,
+    ) {
+        Some(output) if output.status.success() => true,
+        Some(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            if detail.is_empty() {
+                eprintln!(
+                    "[easydu] warning: lipc-set-prop -i com.lab126.powerd powerButton 1 exited with {}",
+                    output.status
+                );
+            } else {
+                eprintln!(
+                    "[easydu] warning: lipc-set-prop -i com.lab126.powerd powerButton 1 failed ({}): {detail}",
+                    output.status
+                );
+            }
+            false
+        }
+        None => {
+            eprintln!(
+                "[easydu] warning: lipc-set-prop -i com.lab126.powerd powerButton 1 failed to run or timed out"
+            );
+            false
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn toggle_power_button() -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
 pub fn trigger_sleep() {
     let is_active = get_powerd_state().as_deref() == Some("active");
     if is_active {
         eprintln!("[easydu] requesting native powerd sleep");
-        let _ = run_command_timeout(
-            "lipc-set-prop",
-            &["com.lab126.powerd", "powerButton", "1"],
-            LIPC_TIMEOUT,
-        );
+        let _ = toggle_power_button();
     }
 }
 
