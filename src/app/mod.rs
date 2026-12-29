@@ -22,6 +22,7 @@ use crate::reader::{
 };
 use crate::ssh::SshSettings;
 use crate::state::{AppState, BookProgress, LayoutSettings, LibrarySortMode, ProgressMode};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
@@ -355,10 +356,18 @@ pub struct ReaderSession {
     pub toc_expanded: HashSet<usize>,
     pub toc_pending_scroll_px: Option<i32>,
     pub book_page_counts: Option<Vec<usize>>,
+    pub book_toc_offsets: Option<Vec<usize>>,
     pub jump_back: Option<(usize, usize)>,
     pub word_card: Option<WordCard>,
     pub selection: Option<TextSelection>,
     pub chapter_images: HashMap<String, crate::epub::DecodedImage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PageCacheEntry {
+    counts: Vec<usize>,
+    #[serde(default)]
+    toc_offsets: Vec<usize>,
 }
 
 pub enum Screen {
@@ -437,7 +446,7 @@ pub struct App {
     /// EPUBs; main clears this after the first draw and idle-time
     /// warming fills covers in (user-local startup optimization).
     pub defer_cover_decode: bool,
-    page_cache: HashMap<String, Vec<usize>>,
+    page_cache: HashMap<String, PageCacheEntry>,
     page_cache_path: Option<PathBuf>,
     turns_since_full_refresh: u32,
     pub screensaver_city: String,
@@ -609,14 +618,14 @@ impl App {
         y >= 0 && y < TOP_BAR_H
     }
 
-    fn load_page_cache(path: &std::path::Path) -> HashMap<String, Vec<usize>> {
+    fn load_page_cache(path: &std::path::Path) -> HashMap<String, PageCacheEntry> {
         if fs::metadata(path).map(|m| m.len() > 4 * 1024 * 1024).unwrap_or(false) {
             return HashMap::new();
         }
         let Ok(raw) = fs::read_to_string(path) else {
             return HashMap::new();
         };
-        let mut cache: HashMap<String, Vec<usize>> =
+        let mut cache: HashMap<String, PageCacheEntry> =
             serde_json::from_str(&raw).unwrap_or_default();
         // Bound growth from orphaned keys (replaced books, layout
         // changes): keep an arbitrary subset, counts recompute.
@@ -660,7 +669,7 @@ impl App {
             Err(_) => String::new(),
         };
         format!(
-            "{book_key}|{fingerprint}|{:.1}|{:.2}|{}|{body_width}x{body_height}|v3",
+            "{book_key}|{fingerprint}|{:.1}|{:.2}|{}|{body_width}x{body_height}|v4",
             self.state.settings.font_size,
             self.state.settings.line_height,
             self.state.settings.side_margin
@@ -671,12 +680,13 @@ impl App {
     /// instead of freezing the UI laying out every chapter.
     /// Main draws a notice, then calls `compute_pending_page_counts`.
     fn ensure_book_page_counts(&mut self, _fonts: Option<&FontSet>) {
-        let (book_key, book_path, ch_count, needs_compute) = match self.screen {
+        let (book_key, book_path, ch_count, toc_len, needs_compute) = match self.screen {
             Screen::Reader(ref s) => (
                 s.book.key.clone(),
                 s.book.path.clone(),
                 s.book.chapter_count(),
-                s.book_page_counts.is_none(),
+                s.book.toc.len(),
+                s.book_page_counts.is_none() || s.book_toc_offsets.is_none(),
             ),
             _ => return,
         };
@@ -685,9 +695,10 @@ impl App {
         }
         let cache_key = self.page_cache_key(&book_key, &book_path);
         if let Some(cached) = self.page_cache.get(&cache_key).cloned() {
-            if cached.len() == ch_count {
+            if cached.counts.len() == ch_count && cached.toc_offsets.len() == toc_len {
                 if let Screen::Reader(ref mut s) = self.screen {
-                    s.book_page_counts = Some(cached);
+                    s.book_page_counts = Some(cached.counts);
+                    s.book_toc_offsets = Some(cached.toc_offsets);
                 }
                 return;
             }
@@ -706,21 +717,58 @@ impl App {
             return;
         }
         self.pending_page_counts = false;
-        let (book_key, book_path, ch_count) = match self.screen {
-            Screen::Reader(ref s) if s.book_page_counts.is_none() => {
-                (s.book.key.clone(), s.book.path.clone(), s.book.chapter_count())
+        let (book_key, book_path, ch_count, toc_by_chapter, toc_len) = match self.screen {
+            Screen::Reader(ref s)
+                if s.book_page_counts.is_none() || s.book_toc_offsets.is_none() =>
+            {
+                let mut grouped: HashMap<usize, Vec<(usize, Option<String>)>> = HashMap::new();
+                for (toc_idx, item) in s.book.toc.iter().enumerate() {
+                    grouped
+                        .entry(item.chapter_idx)
+                        .or_default()
+                        .push((toc_idx, item.anchor.clone()));
+                }
+                (
+                    s.book.key.clone(),
+                    s.book.path.clone(),
+                    s.book.chapter_count(),
+                    grouped,
+                    s.book.toc.len(),
+                )
             }
             _ => return,
         };
         let cache_key = self.page_cache_key(&book_key, &book_path);
 
         let mut counts = Vec::with_capacity(ch_count);
+        let mut toc_offsets = vec![0usize; toc_len];
         let mut load_failed = false;
         for ch_idx in 0..ch_count {
             let page_cnt = match self.screen {
-                Screen::Reader(ref s) if ch_idx == s.chapter_idx => s.pages.len().max(1),
+                Screen::Reader(ref s) if ch_idx == s.chapter_idx => {
+                    if let Some(entries) = toc_by_chapter.get(&ch_idx) {
+                        for (toc_idx, anchor) in entries {
+                            toc_offsets[*toc_idx] = anchor
+                                .as_deref()
+                                .and_then(|a| Self::find_anchor_page(&s.paragraphs, &s.pages, a))
+                                .unwrap_or(0);
+                        }
+                    }
+                    s.pages.len().max(1)
+                }
                 Screen::Reader(ref s) => match s.book.load_chapter(ch_idx) {
-                    Ok(paras) => self.layout_paragraphs(&paras, fonts).len().max(1),
+                    Ok(paras) => {
+                        let pages = self.layout_paragraphs(&paras, fonts);
+                        if let Some(entries) = toc_by_chapter.get(&ch_idx) {
+                            for (toc_idx, anchor) in entries {
+                                toc_offsets[*toc_idx] = anchor
+                                    .as_deref()
+                                    .and_then(|a| Self::find_anchor_page(&paras, &pages, a))
+                                    .unwrap_or(0);
+                            }
+                        }
+                        pages.len().max(1)
+                    }
                     Err(_) => {
                         load_failed = true;
                         1
@@ -735,11 +783,18 @@ impl App {
         // in memory for this session but never persist them, or the
         // wrong total would stick in pagecache.json forever.
         if !load_failed {
-            self.page_cache.insert(cache_key, counts.clone());
+            self.page_cache.insert(
+                cache_key,
+                PageCacheEntry {
+                    counts: counts.clone(),
+                    toc_offsets: toc_offsets.clone(),
+                },
+            );
             self.save_page_cache();
         }
         if let Screen::Reader(ref mut s) = self.screen {
             s.book_page_counts = Some(counts);
+            s.book_toc_offsets = Some(toc_offsets);
         }
         self.record_current_progress();
     }
@@ -1820,6 +1875,7 @@ impl App {
             toc_expanded: HashSet::new(),
             toc_pending_scroll_px: None,
             book_page_counts: None,
+            book_toc_offsets: None,
             jump_back: None,
             word_card: None,
             selection: None,
@@ -3071,7 +3127,7 @@ impl App {
         Some(page_for_para(pages, para_idx))
     }
 
-    fn toc_item_book_page(s: &ReaderSession, item: &TocItem) -> usize {
+    fn toc_item_book_page(s: &ReaderSession, toc_idx: usize, item: &TocItem) -> usize {
         if let Some(ref counts) = s.book_page_counts {
             if !counts.is_empty() {
                 let before: usize = counts.iter().take(item.chapter_idx).sum();
@@ -3081,7 +3137,10 @@ impl App {
                         .and_then(|a| Self::find_anchor_page(&s.paragraphs, &s.pages, a))
                         .unwrap_or(0)
                 } else {
-                    0
+                    s.book_toc_offsets
+                        .as_ref()
+                        .and_then(|v| v.get(toc_idx).copied())
+                        .unwrap_or(0)
                 };
                 let total: usize = counts.iter().sum::<usize>().max(1);
                 return (before + offset + 1).min(total);
@@ -4039,6 +4098,7 @@ impl App {
             s.pages = new_pages;
             s.page_idx = new_page_idx;
             s.book_page_counts = None;
+            s.book_toc_offsets = None;
         } else {
             return;
         }
@@ -6612,7 +6672,7 @@ impl App {
                 }
             }
 
-            let num_str = Self::toc_item_book_page(s, item).to_string();
+            let num_str = Self::toc_item_book_page(s, toc_idx, item).to_string();
             let num_sz = 38.0;
             let num_w = fonts.measure_text(&num_str, num_sz);
             let num_x = right_edge as f32 - num_w;
@@ -6753,6 +6813,7 @@ mod tests {
             toc_expanded: HashSet::new(),
             toc_pending_scroll_px: None,
             book_page_counts: None,
+            book_toc_offsets: None,
             jump_back: None,
             word_card: None,
             selection: None,
@@ -9048,6 +9109,40 @@ mod tests {
         assert!(app.page_cache.is_empty(), "failed load must not write pagecache");
         if let Screen::Reader(ref s) = app.screen {
             assert_eq!(s.book_page_counts.as_ref().map(|c| c.len()), Some(2));
+        } else {
+            panic!("expected Reader screen");
+        }
+    }
+
+    #[test]
+    fn toc_item_book_page_uses_cached_offsets_for_other_chapters_and_reflow_invalidates() {
+        let mut app = mock_app(Vec::new());
+        let mut sess = mock_session();
+        sess.chapter_idx = 0;
+        sess.book.spine = vec!["ch1.xhtml".to_string(), "ch2.xhtml".to_string()];
+        let s1 = TocItem {
+            title: "Section 1".to_string(),
+            chapter_idx: 1,
+            anchor: Some("s1".to_string()),
+            level: 1,
+        };
+        let s2 = TocItem {
+            title: "Section 2".to_string(),
+            chapter_idx: 1,
+            anchor: Some("s2".to_string()),
+            level: 1,
+        };
+        sess.book.toc = vec![s1.clone(), s2.clone()];
+        sess.book_page_counts = Some(vec![5, 10]);
+        sess.book_toc_offsets = Some(vec![2, 7]);
+        assert_eq!(App::toc_item_book_page(&sess, 0, &s1), 8);
+        assert_eq!(App::toc_item_book_page(&sess, 1, &s2), 13);
+
+        app.screen = Screen::Reader(sess);
+        app.reflow_current_chapter(None);
+        if let Screen::Reader(ref s) = app.screen {
+            assert!(s.book_page_counts.is_none());
+            assert!(s.book_toc_offsets.is_none());
         } else {
             panic!("expected Reader screen");
         }
